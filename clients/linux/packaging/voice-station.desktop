@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Voice Station
+Comment=Open-source computer-use agent: full screen by default, Private mode for one app
+Exec=voice-station
+Icon=voice-station
+Terminal=true
+Categories=Utility;
