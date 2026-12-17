@@ -119,57 +119,73 @@ struct SpeechRecognitionSection: View {
     @StateObject private var models = SpeechModels()
 
     var body: some View {
-        Section(header: FormHeader("Speech recognition")) {
-            Picker("Understand speech with", selection: $state.speechModel) {
-                Text("Cloud").tag("")
-                ForEach(LocalSpeechModel.all.filter { models.state($0.id) == .ready || $0.id == state.speechModel }) {
-                    Text($0.name + " (on this Mac)").tag($0.id)
+        VStack(alignment: .leading, spacing: 20) {
+            StationGroupCard(title: "Speech recognition") {
+                StationFieldRow(label: "Understand speech with", help: note, divider: false) {
+                    Picker("", selection: $state.speechModel) {
+                        Text("Cloud").tag("")
+                        ForEach(LocalSpeechModel.all.filter { models.state($0.id) == .ready || $0.id == state.speechModel }) {
+                            Text($0.name + " (on this Mac)").tag($0.id)
+                        }
+                    }
+                    .labelsHidden().frame(width: 210)
                 }
             }
-            Text(note).font(T.callout).foregroundStyle(P.ink2)
-        }
-        .onAppear { models.refresh() }
-        Section(header: FormHeader("Models on this Mac")) {
-            if models.available {
-                if models.needsRuntime {
-                    Text("On-device speech is not part of this brain. VoiceStation.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Voice Station folder: make app")
-                        .font(T.callout).foregroundStyle(P.ink2)
+            .onAppear { models.refresh() }
+
+            StationGroupCard(title: "Models on this Mac") {
+                if models.available {
+                    if models.needsRuntime {
+                        Text("On-device speech is not part of this brain. VoiceStation.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Voice Station folder: make app")
+                            .font(T.callout).foregroundStyle(P.ink3).padding(.vertical, 10)
+                        Divider().overlay(P.hairline)
+                    }
+                    ForEach(Array(LocalSpeechModel.all.enumerated()), id: \.1.id) { idx, m in
+                        row(m, divider: idx < LocalSpeechModel.all.count - 1)
+                    }
+                } else {
+                    Text("On-device speech needs Python 3.12 or 3.13. Install Python 3.13, delete the .venv folder in the Voice Station folder, then run: make app")
+                        .font(T.callout).foregroundStyle(P.ink3).padding(.vertical, 12)
                 }
-                ForEach(LocalSpeechModel.all) { row($0) }
-            } else {
-                Text("On-device speech needs Python 3.12 or 3.13. Install Python 3.13, delete the .venv folder in the Voice Station folder, then run: make app")
-                    .font(T.callout).foregroundStyle(P.ink2)
             }
         }
     }
 
-    func row(_ m: LocalSpeechModel) -> some View {
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 8) {
-                Text(m.name)
-                Text(m.size).font(T.caption).foregroundStyle(P.ink3)
-                Spacer()
-                switch models.state(m.id) {
-                case .checking, .unavailable: ProgressView().controlSize(.small)
-                case .missing, .failed:
-                    Button("Download") { models.install(m.id) { state.speechModel = m.id } }
-                        .disabled(models.working != nil || models.needsRuntime)
-                case .downloading(let p):
-                    ProgressView(value: p).frame(width: 110)
-                    Text("\(Int(p * 100)) %").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2)
-                    Button("Cancel") { models.cancel() }
-                case .ready:
-                    if state.speechModel == m.id { Text("In use").font(T.caption).foregroundStyle(P.landed) }
-                    Button("Remove") {
-                        if state.speechModel == m.id { state.speechModel = "" }
-                        models.remove(m.id)
+    func row(_ m: LocalSpeechModel, divider: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(m.name).font(.system(size: 13, weight: .medium)).foregroundStyle(P.ink)
+                    Text(m.size).font(T.caption).foregroundStyle(P.ink3)
+                    if state.speechModel == m.id && models.state(m.id) == .ready {
+                        StatusTag(text: "In use", tone: .good)
                     }
-                    .disabled(models.working != nil)
+                    Spacer()
+                    switch models.state(m.id) {
+                    case .checking, .unavailable: ProgressView().controlSize(.small)
+                    case .missing, .failed:
+                        Button("Download") { models.install(m.id) { state.speechModel = m.id } }
+                            .buttonStyle(SecondaryButton())
+                            .disabled(models.working != nil || models.needsRuntime)
+                    case .downloading(let p):
+                        ProgressView(value: p).frame(width: 100)
+                        Text("\(Int(p * 100))%").font(T.mono.monospacedDigit()).foregroundStyle(P.ink2)
+                        Button("Cancel") { models.cancel() }.buttonStyle(SecondaryButton())
+                    case .ready:
+                        Button("Remove") {
+                            if state.speechModel == m.id { state.speechModel = "" }
+                            models.remove(m.id)
+                        }
+                        .buttonStyle(SecondaryButton())
+                        .disabled(models.working != nil)
+                    }
                 }
+                Text(m.note).font(T.callout).foregroundStyle(P.ink3)
+                if case .failed(let why) = models.state(m.id) { Text(why).font(T.callout).foregroundStyle(P.danger) }
+                if let why = models.removalErrors[m.id] { Text(why).font(T.callout).foregroundStyle(P.danger) }
             }
-            Text(m.note).font(T.callout).foregroundStyle(P.ink2)
-            if case .failed(let why) = models.state(m.id) { Text(why).font(T.callout).foregroundStyle(.red) }
-            if let why = models.removalErrors[m.id] { Text(why).font(T.callout).foregroundStyle(.red) }
+            .padding(.vertical, 12)
+            if divider { Divider().overlay(P.hairline) }
         }
     }
 

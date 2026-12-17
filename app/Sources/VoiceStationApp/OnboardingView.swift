@@ -166,9 +166,12 @@ struct OnboardingView: View {
 
     var stepPage: some View {
         VStack(spacing: 0) {
-            topBar.padding(.horizontal, 28).padding(.top, 22).padding(.bottom, 12)
+            topBar.padding(.horizontal, 28).padding(.top, 20).padding(.bottom, 12)
+                .background(OB.chrome)
+            Rectangle().fill(OB.line).frame(height: 1).accessibilityHidden(true)
             if heroHeight > 0 {
                 hero.frame(height: heroHeight).frame(maxWidth: .infinity).clipped().accessibilityHidden(true)
+                Rectangle().fill(OB.line).frame(height: 1).accessibilityHidden(true)
             }
             scrolling {
                 VStack(alignment: .leading, spacing: 0) {
@@ -176,12 +179,13 @@ struct OnboardingView: View {
                     stepBody.padding(.top, 14)
                 }
                 .padding(.horizontal, 40)
-                .padding(.top, 14)
+                .padding(.top, 18)
                 .padding(.bottom, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
             }
             Rectangle().fill(OB.line).frame(height: 1).accessibilityHidden(true)
             footer.padding(.horizontal, 40).padding(.vertical, 14)
+                .background(OB.chrome)
         }
     }
 
@@ -198,15 +202,16 @@ struct OnboardingView: View {
     /// "Voice Station" and the three steps, as pills. The step in progress is
     /// filled; finished ones carry a check (never colour alone).
     var topBar: some View {
-        HStack(spacing: 12) {
-            Text("Voice Station").font(.system(.title3, weight: .bold)).foregroundStyle(OB.ink)
+        HStack(spacing: 10) {
+            DropMark(size: 20)
+            Text("Voice Station").font(.system(.headline, weight: .semibold)).foregroundStyle(OB.ink)
                 .accessibilityHidden(true)
             Spacer()
             HStack(spacing: 2) {
                 ForEach(OnboardingTab.allCases, id: \.self) { tab in tabPill(tab) }
             }
             .padding(3)
-            .background(Capsule().fill(OB.card))
+            .background(Capsule().fill(OB.surface))
             .overlay(Capsule().stroke(OB.line, lineWidth: 1))
             .accessibilityElement(children: .ignore)
             .obLabel(progressLabel)
@@ -218,14 +223,14 @@ struct OnboardingView: View {
         let done = flow.step.tab.map { tab.rawValue < $0.rawValue } ?? true
         return HStack(spacing: 5) {
             if done && !current {
-                Image(systemName: "checkmark").font(.system(size: 10, weight: .bold))
+                Image(systemName: "checkmark").font(.system(size: 10, weight: .bold)).foregroundStyle(OB.ok)
             } else {
-                Text("\(tab.number)").font(.system(.callout, weight: .bold)).monospacedDigit()
+                Text("\(tab.number)").font(.system(.callout, weight: .semibold)).monospacedDigit()
             }
             Text(tab.name).font(.system(.callout, weight: current ? .semibold : .medium))
         }
         .foregroundStyle(current ? OB.actionText : OB.ink2)
-        .padding(.horizontal, 12).frame(minHeight: 28)
+        .padding(.horizontal, 11).frame(minHeight: 26)
         .background(Capsule().fill(current ? OB.action : Color.clear))
     }
 
@@ -327,11 +332,12 @@ struct OnboardingView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .textSelection(.enabled)
                 .obLabel(state.disclosureText)
-                .padding(16)
+                .padding(.vertical, 14).padding(.leading, 18).padding(.trailing, 14)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .background(RoundedRectangle(cornerRadius: 14).fill(OB.card))
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OB.card))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(OB.line, lineWidth: 1))
                 .overlay(alignment: .leading) {
-                    RoundedRectangle(cornerRadius: 2).fill(OB.action).frame(width: 4).padding(.vertical, 14)
+                    RoundedRectangle(cornerRadius: 1.5).fill(OB.action).frame(width: 3).padding(.vertical, 12)
                         .accessibilityHidden(true)
                 }
             Text(Disclosure.onDeviceSpeech)
@@ -527,7 +533,8 @@ struct OnboardingView: View {
                          isOn: $state.companion.memoryEnabled, hint: "Memory of your recent tasks and stated preferences")
             }
             .padding(12)
-            .background(RoundedRectangle(cornerRadius: 14).fill(OB.card))
+            .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OB.card))
+            .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(OB.line, lineWidth: 1))
             openLine
         }
     }

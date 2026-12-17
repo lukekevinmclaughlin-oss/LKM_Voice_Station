@@ -13,7 +13,7 @@ enum DrawMetrics {
     static let cardWidth: CGFloat = 260
     static let answerWidth: CGFloat = 380
     static let answerMaxHeight: CGFloat = 420
-    /// The Voice Station mark (an "F" disc) that starts every label, pill and text,
+    /// The Voice Station mark (a "VS" disc) that starts every label, pill and text,
     /// so no drawn word passes for the system's or another app's. Its width
     /// with the gap after it.
     static let mark: CGFloat = 14
@@ -105,7 +105,7 @@ enum DrawMetrics {
 extension DrawItem {
     var color: Color {
         if let c = DrawColor.rgba(spec.color) { return Color(.sRGB, red: c.r, green: c.g, blue: c.b, opacity: c.a) }
-        return Theme.Palette.canopy
+        return Theme.Palette.brandCobalt
     }
 
     var lineWidth: CGFloat {
@@ -310,12 +310,12 @@ enum DrawRenderer {
                at: CGPoint(x: p.x + DrawMetrics.markSpan, y: p.y), anchor: .leading)
     }
 
-    /// The Voice Station mark: a small disc with an "F", the same on every drawn word.
+    /// The Voice Station mark: a small disc with "VS", the same on every drawn word.
     static func mark(at p: CGPoint, disc: Color, ink: Color, in c: inout GraphicsContext) {
         let d = DrawMetrics.mark
         let r = CGRect(x: p.x - d / 2, y: p.y - d / 2, width: d, height: d)
         c.fill(Path(ellipseIn: r), with: .color(disc))
-        let f = c.resolve(Text("F").font(.system(size: 9.5, weight: .heavy, design: .rounded)).foregroundColor(ink))
+        let f = c.resolve(Text("VS").font(.system(size: 7.2, weight: .heavy, design: .rounded)).foregroundColor(ink))
         c.draw(f, at: p)
     }
 
@@ -372,7 +372,7 @@ enum DrawRenderer {
     }
 }
 
-/// A small capsule button on the answer card.
+/// A small flat bordered button on the answer card.
 struct CardButton: View {
     let title: String?
     let symbol: String
@@ -382,14 +382,15 @@ struct CardButton: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            Image(systemName: symbol).font(.system(size: 10, weight: .bold))
+            Image(systemName: symbol).font(.system(size: 10, weight: .semibold))
             if let title { Text(title).font(Theme.Typography.caption) }
         }
-        .foregroundStyle(Theme.Palette.ink2)
+        .foregroundStyle(hover ? Theme.Palette.ink : Theme.Palette.ink2)
         .padding(.horizontal, title == nil ? 6 : 8)
         .frame(height: 22)
-        .background(Capsule().fill(Theme.Palette.ink.opacity(hover ? 0.12 : 0.06)))
-        .contentShape(Capsule())
+        .background(RoundedRectangle(cornerRadius: 6, style: .continuous).fill(hover ? Theme.Palette.surfaceMuted : Theme.Palette.surface))
+        .overlay(RoundedRectangle(cornerRadius: 6, style: .continuous).stroke(Theme.Palette.hairlineStrong, lineWidth: 1))
+        .contentShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
         .onHover { hover = $0 }
         .onTapGesture(perform: action)
         .help(help)
@@ -400,7 +401,7 @@ struct CardButton: View {
     }
 }
 
-/// A short glass note (`card`), headed "Voice Station" like the answer card so it
+/// A short matte note (`card`), headed "Voice Station" like the answer card so it
 /// never passes for a system alert or another app's.
 struct NoteCard: View {
     let text: String
@@ -410,7 +411,7 @@ struct NoteCard: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
                 Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 11, weight: .semibold))
-                Text("Voice Station").font(Theme.Typography.caption).foregroundStyle(Theme.Palette.ink2)
+                Text("Voice Station").font(Theme.Typography.caption).foregroundStyle(Theme.Palette.ink3)
             }
             .frame(height: DrawMetrics.cardHeader - 4)
             Text(text).font(Font(DrawMetrics.cardFont)).foregroundStyle(Theme.Palette.ink)
@@ -421,7 +422,7 @@ struct NoteCard: View {
         .padding(.horizontal, 14)
         .padding(.vertical, 11)
         .overlay(alignment: .leading) {
-            RoundedRectangle(cornerRadius: 2).fill(accent).frame(width: 3).padding(.vertical, 8).padding(.leading, 4)
+            RoundedRectangle(cornerRadius: 1.5).fill(accent).frame(width: 3).padding(.vertical, 9).padding(.leading, 4)
         }
         .floatingSurface(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
     }
@@ -439,7 +440,7 @@ struct AnswerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 12, weight: .semibold))
+                Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 11.5, weight: .semibold))
                 Text("Voice Station").font(Theme.Typography.caption).foregroundStyle(Theme.Palette.ink2)
                 Spacer()
                 // Plain SwiftUI taps (no AppKit buttons): the same in the panel and in offscreen renders.
@@ -451,8 +452,8 @@ struct AnswerCard: View {
                 CardButton(title: nil, symbol: "xmark", help: "Dismiss the answer (Esc)", action: onClose)
             }
             .padding(.horizontal, 14)
-            .padding(.top, 10)
-            .padding(.bottom, 4)
+            .padding(.vertical, 9)
+            Divider().overlay(Theme.Palette.hairline)
             ViewThatFits(in: .vertical) {
                 blocks
                 ScrollView(.vertical) { blocks }
@@ -460,7 +461,7 @@ struct AnswerCard: View {
             .frame(maxHeight: DrawMetrics.answerMaxHeight - 40)
         }
         .frame(width: DrawMetrics.answerWidth, alignment: .leading)
-        .floatingSurface(RoundedRectangle(cornerRadius: Theme.Radius.bubble, style: .continuous))
+        .floatingSurface(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous))
         .contentShape(Rectangle())
         .onTapGesture(perform: onClose)
         // Belt and braces with attributed(): no URL ever opens from the card.
@@ -514,9 +515,10 @@ struct AnswerCard: View {
             Text(t).font(Theme.Typography.mono).foregroundStyle(Theme.Palette.ink)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(8)
-                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.Palette.surfaceSunken))
+                .background(RoundedRectangle(cornerRadius: 6).fill(Theme.Palette.surfaceSubtle))
+                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Theme.Palette.hairline, lineWidth: 1))
         case .rule:
-            Divider()
+            Divider().overlay(Theme.Palette.hairline)
         }
     }
 }

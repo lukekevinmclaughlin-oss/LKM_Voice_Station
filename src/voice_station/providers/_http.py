@@ -133,45 +133,71 @@ async def sse_json(
     timing: StreamTiming | None = None,
     base_url: str = "",
     model_spec: str = "",
+    timeout_s: float = 0.0,
+    retries: int = 0,
 ) -> AsyncIterator[dict[str, Any]]:
     """POST `payload` and yield each SSE `data:` JSON object as it arrives.
     `model_spec` ("ollama:qwen2.5vl:7b") is named when the server answers 404."""
     c = client(base_url or _origin(url))
-    async with c.stream("POST", url, headers=headers, json=payload) as resp:
-        if timing:
-            timing.mark_headers()
-        if resp.status_code >= 400:
-            body = await resp.aread()
-            text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
-            if resp.status_code == 404 and model_spec:
-                text += model_not_found_hint(model_spec)
-            raise ProviderError(
-                text,
-                status=resp.status_code,
-                retry_after=parse_retry_after(resp.headers.get("retry-after")),
-            )
-        pending: list[str] = []
-        async for data in _sse_data(resp):
-            if data is None:
-                if not pending:
-                    continue
-                raw = "\n".join(pending)
-                pending.clear()
-            elif pending:
-                pending.append(data)
+    req_timeout = (
+        httpx.Timeout(connect=10.0, read=max(1.0, float(timeout_s)), write=30.0, pool=10.0)
+        if timeout_s and timeout_s > 0
+        else None
+    )
+    max_attempts = 1 + max(0, min(5, int(retries or 0)))
+    attempt = 0
+    while True:
+        attempt += 1
+        stream_kwargs: dict[str, Any] = {"headers": headers, "json": payload}
+        if req_timeout is not None:
+            stream_kwargs["timeout"] = req_timeout
+        try:
+            async with c.stream("POST", url, **stream_kwargs) as resp:
+                if timing:
+                    timing.mark_headers()
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    retry_after = parse_retry_after(resp.headers.get("retry-after"))
+                    if attempt < max_attempts and resp.status_code in (408, 429, 500, 502, 503, 504):
+                        delay = min(10.0, retry_after if retry_after is not None else (0.6 * attempt))
+                        await asyncio.sleep(delay)
+                        continue
+                    text = f"HTTP {resp.status_code} from {httpx.URL(url).host}: {_safe_error_text(body)}"
+                    if resp.status_code == 404 and model_spec:
+                        text += model_not_found_hint(model_spec)
+                    raise ProviderError(
+                        text,
+                        status=resp.status_code,
+                        retry_after=retry_after,
+                    )
+                pending: list[str] = []
+                async for data in _sse_data(resp):
+                    if data is None:
+                        if not pending:
+                            continue
+                        raw = "\n".join(pending)
+                        pending.clear()
+                    elif pending:
+                        pending.append(data)
+                        continue
+                    else:
+                        # Some compatible servers omit separators between complete objects.
+                        raw = data
+                    try:
+                        event = json.loads(raw)
+                    except json.JSONDecodeError as exc:
+                        # Only an incomplete first line can continue after a newline.
+                        if data is not None and exc.pos == len(raw):
+                            pending.append(data)
+                        continue
+                    if isinstance(event, dict):
+                        yield event
+                return
+        except (httpx.ConnectError, httpx.ReadTimeout, httpx.RemoteProtocolError) as exc:
+            if attempt < max_attempts:
+                await asyncio.sleep(0.6 * attempt)
                 continue
-            else:
-                # Some compatible servers omit separators between complete objects.
-                raw = data
-            try:
-                event = json.loads(raw)
-            except json.JSONDecodeError as exc:
-                # Only an incomplete first line can continue after a newline.
-                if data is not None and exc.pos == len(raw):
-                    pending.append(data)
-                continue
-            if isinstance(event, dict):
-                yield event
+            raise ProviderError(f"request to {httpx.URL(url).host} failed: {exc}") from exc
 
 
 async def post_json(

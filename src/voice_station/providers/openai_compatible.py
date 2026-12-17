@@ -53,6 +53,10 @@ class OpenAICompatibleProvider:
         vendor: str | None = None,
         think_off: bool = False,
         reasoning_effort: str = "",
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict | None = None,
+        timeout_s: float = 0.0,
+        retries: int = 0,
     ):
         if vendor:
             self.vendor = vendor
@@ -66,17 +70,26 @@ class OpenAICompatibleProvider:
         self.name = f"{self.vendor}:{model}"
         self._key = api_key
         self.base_url = base_url
+        self._extra_headers = dict(extra_headers or {})
+        self._extra_body = dict(extra_body or {})
+        self._timeout_s = float(timeout_s or 0.0)
+        self._retries = int(retries or 0)
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
 
     def headers(self) -> dict[str, str]:
-        h = {"content-type": "application/json"}
+        h = dict(self._extra_headers)
+        h["content-type"] = "application/json"
         if self._key:
             h["authorization"] = f"Bearer {self._key}"
         return h
 
     def payload(self, messages: list[Message], images: Sequence[Frame], max_tokens: int) -> dict:
         p = build_payload(self.model, messages, images, max_tokens)
+        if self._extra_body:
+            for k, v in self._extra_body.items():
+                if k not in ("model", "messages", "tools", "stream"):
+                    p[k] = v
         if self.think_off:
             p.update(OLLAMA_THINK_OFF)
         elif self.reasoning_effort:
@@ -101,6 +114,8 @@ class OpenAICompatibleProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            timeout_s=self._timeout_s,
+            retries=self._retries,
         ):
             if "error" in ev:
                 err = ev["error"]
@@ -142,4 +157,8 @@ def create(model: str, config, vendor: str = "openai-compatible") -> OpenAICompa
         vendor=vendor,
         think_off=think_off,
         reasoning_effort=config.reasoning_effort,
+        extra_headers=config.safe_extra_headers() if hasattr(config, "safe_extra_headers") else None,
+        extra_body=config.safe_extra_body() if hasattr(config, "safe_extra_body") else None,
+        timeout_s=getattr(config, "request_timeout_s", 0.0),
+        retries=getattr(config, "request_retries", 0),
     )

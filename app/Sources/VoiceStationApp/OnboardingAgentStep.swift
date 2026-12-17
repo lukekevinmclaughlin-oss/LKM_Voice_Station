@@ -240,7 +240,8 @@ extension OnboardingView {
                     }
                 }
                 .padding(14)
-                .background(RoundedRectangle(cornerRadius: 14).fill(OB.card))
+                .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OB.card))
+                .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).stroke(OB.line, lineWidth: 1))
             }
         }
     }

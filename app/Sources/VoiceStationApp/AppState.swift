@@ -208,6 +208,22 @@ final class AppState: ObservableObject {
     @Published var cursorSpeed: Theme.Buddy.Speed {
         didSet { defaults.set(cursorSpeed.rawValue, forKey: "cursorSpeed"); Theme.Buddy.speed = cursorSpeed }
     }
+    /// Theme & accent matching AI Station Alpha (`Manta Black`, `Light`, `System` + 7 accessible accents).
+    @Published var appearance: Theme.Appearance {
+        didSet {
+            defaults.set(appearance.rawValue, forKey: "appearance")
+            if defaults === UserDefaults.standard { applyAppearance() }
+        }
+    }
+    @Published var accent: Theme.Accent {
+        didSet {
+            defaults.set(accent.rawValue, forKey: "accent")
+            Theme.accent = accent
+        }
+    }
+    func applyAppearance() {
+        NSApp?.appearance = appearance.nsAppearance
+    }
     @Published var onboarded: Bool { didSet { defaults.set(onboarded, forKey: "onboarded") } }
     /// `screen` (default): the whole display goes to the model. `app`: Private
     /// mode, only `privateApp`'s windows.
@@ -232,6 +248,46 @@ final class AppState: ObservableObject {
     @Published var needsDisclosure = false
     /// Shows the disclosure window (set by the app delegate).
     var showDisclosure: () -> Void = {}
+
+    /// Saved API & local server connections (Cloud & accounts). Secrets stay in Keychain under `conn.keychainAccount`.
+    @Published var connections: [ProviderConnection] {
+        didSet {
+            if let data = try? JSONEncoder().encode(connections) {
+                defaults.set(data, forKey: "providerConnections")
+            }
+        }
+    }
+    /// Which planner drives Voice Station: legacy built-in, a saved API/server connection, or a directly loaded local LLM.
+    @Published var activePlanner: ActivePlannerSelection {
+        didSet {
+            if let data = try? JSONEncoder().encode(activePlanner) {
+                defaults.set(data, forKey: "activePlanner")
+            }
+        }
+    }
+    /// Local LLM discovery folders, download folder, context window, idle TTL, polite mode and OOM recovery.
+    @Published var localSettings: LocalRuntimeSettings {
+        didSet {
+            if let data = try? JSONEncoder().encode(localSettings) {
+                defaults.set(data, forKey: "localRuntimeSettings")
+            }
+        }
+    }
+    @Published var modelsDevEnabled: Bool {
+        didSet { defaults.set(modelsDevEnabled, forKey: "modelsDevEnabled") }
+    }
+    @Published var modelsDevMeta: ModelsDevCatalog.Metadata?
+    @Published var modelsDevLoading = false
+    @Published var modelsDevError: String?
+    @Published var localScan = LocalModelScanner.ScanResult(roots: [], models: [])
+    @Published var scanningLocal = false
+    @Published var refreshingConnectionIDs: Set<String> = []
+    @Published var localLoadError: String?
+
+    let localEngine: LocalEngineSupervisor
+    let hfDownloader = HuggingFaceClient()
+    private var localEngineSub: AnyCancellable?
+    private var hfDownloaderSub: AnyCancellable?
 
     @Published var autoStartBrain: Bool { didSet { defaults.set(autoStartBrain, forKey: "autoStartBrain") } }
     /// Settings > Startup: check GitHub for a signed newer release once a day.
@@ -449,6 +505,7 @@ final class AppState: ObservableObject {
         self.loginItem = loginItem
         self.microphones = microphones
         self.mic = mic
+        self.localEngine = LocalEngineSupervisor(autoDetect: store === UserDefaults.standard)
         let d = store
         // Not ⌃Space on a Mac where macOS switches the input source on it: the
         // default, and a saved ⌃Space once (the popover says so). Sample and
@@ -502,12 +559,24 @@ final class AppState: ObservableObject {
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
         drawingsVisible = d.object(forKey: "drawingsVisible") as? Bool ?? true
         cursorSpeed = Theme.Buddy.Speed(rawValue: d.string(forKey: "cursorSpeed") ?? "") ?? .normal
+        appearance = Theme.Appearance(rawValue: d.string(forKey: "appearance") ?? "") ?? .dark
+        accent = Theme.Accent(rawValue: d.string(forKey: "accent") ?? "") ?? .blue
         onboarded = d.bool(forKey: "onboarded")
         captureMode = CaptureMode(rawValue: d.string(forKey: "captureMode") ?? "") ?? .defaultMode
         privateApp = d.string(forKey: "privateApp") ?? ""
         consent = Disclosure.Consent()
         speechModel = LocalSpeechModel.named(d.string(forKey: "speechModel"))?.id ?? ""
         liveProvider = LiveProviders.forApp(d.string(forKey: "liveProvider"))
+        connections = d.data(forKey: "providerConnections")
+            .flatMap { try? JSONDecoder().decode([ProviderConnection].self, from: $0) } ?? []
+        activePlanner = d.data(forKey: "activePlanner")
+            .flatMap { try? JSONDecoder().decode(ActivePlannerSelection.self, from: $0) } ?? .builtin
+        localSettings = d.data(forKey: "localRuntimeSettings")
+            .flatMap { try? JSONDecoder().decode(LocalRuntimeSettings.self, from: $0) } ?? LocalRuntimeSettings()
+        modelsDevEnabled = d.object(forKey: "modelsDevEnabled") as? Bool ?? true
+        if store === UserDefaults.standard {
+            modelsDevMeta = ModelsDevCatalog.loadCache()
+        }
         autoStartBrain = d.object(forKey: "autoStartBrain") as? Bool ?? true
         updateDaily = d.bool(forKey: "updateDailyCheck")  // off unless turned on
         voiceLocal = d.bool(forKey: "voiceLocal")
@@ -531,8 +600,15 @@ final class AppState: ObservableObject {
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
         Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
+        Theme.accent = accent
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }
+        localEngineSub = localEngine.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.objectWillChange.send() }
+        }
+        hfDownloaderSub = hfDownloader.objectWillChange.sink { [weak self] _ in
+            DispatchQueue.main.async { self?.objectWillChange.send() }
+        }
     }
 
     /// macOS's own shortcut table and enabled keyboards (read-only preferences).
@@ -544,7 +620,22 @@ final class AppState: ObservableObject {
             UserDefaults(suiteName: "com.apple.HIToolbox")?.array(forKey: "AppleEnabledInputSources") as? [[String: Any]])
     }
 
-    var providerSpec: String { BrainLaunch.spec(provider: provider, model: model) }
+    var providerSpec: String {
+        switch activePlanner {
+        case .builtin:
+            return BrainLaunch.spec(provider: provider, model: model)
+        case .connection(let cid, let mid):
+            if let conn = connections.first(where: { $0.id == cid }) {
+                return conn.brainLaunch(modelId: mid, apiKey: nil).spec
+            }
+            return BrainLaunch.spec(provider: provider, model: model)
+        case .localModel:
+            if let loaded = localEngine.loaded {
+                return loaded.brainLaunch.spec
+            }
+            return BrainLaunch.spec(provider: provider, model: model)
+        }
+    }
 
     /// Voice flags for the brain we start (a brain someone else runs keeps its own).
     /// The voice is set to stay on this Mac: the Whisper server or a speech
@@ -580,11 +671,43 @@ final class AppState: ObservableObject {
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
-        Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
-                              openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
-                              voiceLocal: voiceStaysLocal, decider: deciderSpec,
-                              brainSpecs: brainReportsSpecs,
-                              baseURL: { self.brainBaseURL(vendor: $0) })
+        switch activePlanner {
+        case .builtin:
+            return Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive ? LiveProviders.forApp(liveProvider) : nil,
+                                         openAIKey: KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                                         voiceLocal: voiceStaysLocal, decider: deciderSpec,
+                                         brainSpecs: brainReportsSpecs,
+                                         baseURL: { self.brainBaseURL(vendor: $0) })
+        case .connection(let cid, let mid):
+            var out: [String] = []
+            func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
+            if let conn = connections.first(where: { $0.id == cid }), let hostName = conn.disclosureRecipient {
+                if let routed = Disclosure.modelCompany(mid), routed != hostName {
+                    add("\(hostName) (\(routed) model)")
+                } else {
+                    add(hostName)
+                }
+            }
+            if !voiceStaysLocal, includeLive,
+               let vendor = LiveProviders.forApp(liveProvider).split(separator: ":").first {
+                add(Disclosure.company(vendor: String(vendor)))
+            }
+            add(Disclosure.deciderCompany(deciderSpec))
+            if KeychainStore.has(account: "OPENAI_API_KEY") { add("OpenAI") }
+            brainReportsSpecs.forEach { add(Disclosure.recipient(spec: $0, baseURL: { self.brainBaseURL(vendor: $0) })) }
+            return out
+        case .localModel:
+            var out: [String] = []
+            func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
+            if !voiceStaysLocal, includeLive,
+               let vendor = LiveProviders.forApp(liveProvider).split(separator: ":").first {
+                add(Disclosure.company(vendor: String(vendor)))
+            }
+            add(Disclosure.deciderCompany(deciderSpec))
+            if KeychainStore.has(account: "OPENAI_API_KEY") { add("OpenAI") }
+            brainReportsSpecs.forEach { add(Disclosure.recipient(spec: $0, baseURL: { self.brainBaseURL(vendor: $0) })) }
+            return out
+        }
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
@@ -615,7 +738,14 @@ final class AppState: ObservableObject {
 
     /// Who receives per-app notes (the planner only), named like the disclosure.
     var notesRecipient: String? {
-        Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        switch activePlanner {
+        case .builtin:
+            return Disclosure.notesRecipient(provider: provider, model: model, localBaseURL: localBaseURL)
+        case .connection(let cid, _):
+            return connections.first(where: { $0.id == cid })?.disclosureRecipient
+        case .localModel:
+            return nil
+        }
     }
 
     var disclosureText: String {
@@ -676,14 +806,22 @@ final class AppState: ObservableObject {
 
     /// What the session gets: Demo forces dry run whatever the mode switch says.
     var effectiveMode: InputMode {
-        BrainLaunch.effectiveMode(requested: forcedMode ?? mode, provider: provider, driveConsent: driveConsent)
+        if activePlanner != .builtin {
+            let requested = forcedMode ?? mode
+            return requested == .drive && !driveConsent ? .background : requested
+        }
+        return BrainLaunch.effectiveMode(requested: forcedMode ?? mode, provider: provider, driveConsent: driveConsent)
     }
 
     /// Keychain accounts handed to the brain we start, as environment variables
     /// of that process only: the selected provider's, the Live model's, and
     /// OpenAI's (speech-to-text, safety checker). Read only for our own brain.
     var keyAccountsForBrain: [String] {
-        BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
+        if activePlanner != .builtin {
+            // Only pass Live + OpenAI (STT/safety) from legacy Keychain; the active connection's own key goes via brainExtraEnvironment().
+            return BrainLaunch.brainKeyAccounts(provider: "Demo", liveProvider: LiveProviders.forApp(liveProvider))
+        }
+        return BrainLaunch.brainKeyAccounts(provider: provider, liveProvider: LiveProviders.forApp(liveProvider))
     }
 
     /// What to say when the app uses a brain it did not start.
@@ -723,9 +861,19 @@ final class AppState: ObservableObject {
 
     /// Plain-words check before a real run: does the picked provider have a key?
     var missingKey: String? {
-        let p = BrainLaunch.provider(named: provider)
-        guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
-        return "\(p.name) needs a key. Paste it in Settings > Models."
+        switch activePlanner {
+        case .builtin:
+            let p = BrainLaunch.provider(named: provider)
+            guard let account = p.keyAccount, !KeychainStore.has(account: account) else { return nil }
+            return "\(p.name) needs a key. Paste it in Settings > Models."
+        case .connection(let cid, _):
+            guard let conn = connections.first(where: { $0.id == cid }) else { return nil }
+            if conn.keyless || keyIsSaved(conn.keychainAccount) { return nil }
+            return "\(conn.name) needs an API key. Add it in Settings > Cloud & accounts."
+        case .localModel(_, let name):
+            if localEngine.loaded != nil { return nil }
+            return "Local model \(name) is not loaded yet. Click Load & use in Settings > Models & folders."
+        }
     }
 
     var current: TaskRecord? { tasks.first { $0.state == "active" } }
@@ -812,8 +960,9 @@ final class AppState: ObservableObject {
     lazy var ensureBrain: (String, @escaping (BrainProcess.Outcome) -> Void) -> Void = { [unowned self] url, done in
         let accounts = self.brainAccounts
         let read = self.brainKeys
+        let extra = self.brainExtraEnvironment()
         self.brain.ensure(brainURL: url, providerSpec: self.brainProviderSpec, arguments: self.brainArguments,
-                          keys: { read(accounts) }, done: done)
+                          extraEnv: extra, keys: { read(accounts) }, done: done)
     }
 
     /// No session can open (the brain did not start, for example after a
@@ -865,6 +1014,7 @@ final class AppState: ObservableObject {
     /// ChatGPT plan restarts through `setUseChatGPTPlan`.
     func chooseModel(_ name: String) {
         providerPickedForMe = false  // the user chose, even the card the app had picked
+        activePlanner = .builtin
         if name == ChatGPTPlan.providerName { setUseChatGPTPlan(true); return }
         guard provider != name else { return }
         if name == "Demo" {
@@ -1054,6 +1204,7 @@ final class AppState: ObservableObject {
 
     /// Onboarding's "Use the Demo model": the scripted model, no key, no network.
     func useDemoModel() {
+        activePlanner = .builtin
         provider = "Demo"
         model = BrainLaunch.provider(named: "Demo").defaultModel
     }

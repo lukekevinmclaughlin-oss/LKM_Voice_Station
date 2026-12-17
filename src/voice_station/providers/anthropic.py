@@ -35,11 +35,25 @@ class AnthropicProvider:
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model: str, api_key: str | None, base_url: str):
+    def __init__(
+        self,
+        model: str,
+        api_key: str | None,
+        base_url: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict | None = None,
+        timeout_s: float = 0.0,
+        retries: int = 0,
+    ):
         self.model = model
         self.name = f"anthropic:{model}"
         self._key = api_key
         self.base_url = base_url
+        self._extra_headers = dict(extra_headers or {})
+        self._extra_body = dict(extra_body or {})
+        self._timeout_s = float(timeout_s or 0.0)
+        self._retries = int(retries or 0)
         self.timing = StreamTiming()
 
     async def stream(
@@ -53,8 +67,12 @@ class AnthropicProvider:
         if not self._key:
             raise ProviderError("no Anthropic API key (set ANTHROPIC_API_KEY)")
         self.timing = StreamTiming()
-        headers = {"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"}
+        headers = dict(self._extra_headers)
+        headers.update({"x-api-key": self._key, "anthropic-version": API_VERSION, "content-type": "application/json"})
         payload = build_payload(self.model, messages, images, max_tokens)
+        for k, v in self._extra_body.items():
+            if k not in ("model", "messages", "tools", "stream"):
+                payload[k] = v
         async for ev in sse_json(
             f"{self.base_url}/messages",
             headers=headers,
@@ -62,6 +80,8 @@ class AnthropicProvider:
             timing=self.timing,
             base_url=self.base_url,
             model_spec=self.name,
+            timeout_s=self._timeout_s,
+            retries=self._retries,
         ):
             kind = ev.get("type")
             if kind == "content_block_delta":
@@ -92,4 +112,12 @@ class AnthropicProvider:
 
 
 def create(model: str, config) -> AnthropicProvider:
-    return AnthropicProvider(model, config.api_key("anthropic"), config.base_url("anthropic"))
+    return AnthropicProvider(
+        model,
+        config.api_key("anthropic"),
+        config.base_url("anthropic"),
+        extra_headers=config.safe_extra_headers() if hasattr(config, "safe_extra_headers") else None,
+        extra_body=config.safe_extra_body() if hasattr(config, "safe_extra_body") else None,
+        timeout_s=getattr(config, "request_timeout_s", 0.0),
+        retries=getattr(config, "request_retries", 0),
+    )

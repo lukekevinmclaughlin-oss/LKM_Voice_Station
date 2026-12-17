@@ -29,8 +29,16 @@ DEFAULT_KEY_ENVS: dict[str, list[str]] = {
     "gemini": ["GEMINI_API_KEY", "GOOGLE_API_KEY"],
     "openrouter": ["OPENROUTER_API_KEY"],
     "deepseek": ["DEEPSEEK_API_KEY"],
+    "groq": ["GROQ_API_KEY"],
+    "mistral": ["MISTRAL_API_KEY"],
+    "xai": ["XAI_API_KEY"],
+    "together": ["TOGETHER_API_KEY"],
+    "openai-chat": ["OPENAI_API_KEY"],
     "vercel": ["AI_GATEWAY_API_KEY"],
     "openai-compatible": ["OPENAI_COMPATIBLE_API_KEY"],
+    "lmstudio": ["LMSTUDIO_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
+    "vllm": ["VLLM_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
+    "local-engine": ["LOCAL_ENGINE_API_KEY", "OPENAI_COMPATIBLE_API_KEY"],
     # Optional Bearer key for authenticated Ollama-compatible gateways (stock
     # local Ollama runs without one; public #1276, #1283). Only Ollama's own
     # variable: a key meant for another OpenAI-compatible server never goes
@@ -49,10 +57,16 @@ DEFAULT_BASE_URLS: dict[str, str] = {
     "gemini": "https://generativelanguage.googleapis.com/v1beta",
     "openrouter": "https://openrouter.ai/api/v1",
     "deepseek": "https://api.deepseek.com",
+    "groq": "https://api.groq.com/openai/v1",
+    "mistral": "https://api.mistral.ai/v1",
+    "xai": "https://api.x.ai/v1",
+    "together": "https://api.together.xyz/v1",
+    "openai-chat": "https://api.openai.com/v1",
     "vercel": "https://ai-gateway.vercel.sh/v1",
     "ollama": "http://localhost:11434/v1",
     "lmstudio": "http://localhost:1234/v1",
     "vllm": "http://localhost:8000/v1",
+    "local-engine": "http://127.0.0.1:8080/v1",
     "openai-compatible": "http://localhost:8000/v1",
     # Local Whisper server for speech-to-text (README: Voice that stays on your Mac). Loopback only:
     # audio/stt.py refuses any other host.
@@ -123,6 +137,11 @@ CWD_CONFIG_UNTRUSTED = frozenset(
         # Sent as-is to OpenAI-compatible servers: on a paid endpoint a higher
         # effort bills more reasoning tokens, so a cloned repo may not raise it.
         "reasoning_effort",
+        # Per-connection request policies must never come from a cloned repo.
+        "extra_headers",
+        "extra_body",
+        "request_timeout_s",
+        "request_retries",
     }
 )
 
@@ -284,6 +303,12 @@ class Config:
     # "none" to turn thinking off on a server that thinks by default. "" =
     # not sent. OpenRouter, DeepSeek and Vercel never send it.
     reasoning_effort: str = ""
+    # Per-connection request tuning (matching AI Station Alpha provider policy).
+    # Secret headers (authorization, x-api-key, api-key) are always stripped.
+    extra_headers: dict[str, str] = field(default_factory=dict)
+    extra_body: dict[str, Any] = field(default_factory=dict)
+    request_timeout_s: float = 0.0  # 0 = default (60 s remote, 300 s loopback)
+    request_retries: int = 0  # 0..5 transient retries
 
     # storage
     runs_dir: str = "runs"
@@ -341,6 +366,40 @@ class Config:
         if isinstance(think, list):
             return model in think
         return think is True
+
+    def safe_extra_headers(self) -> dict[str, str]:
+        """Custom headers stripped of any auth header (keys belong only in env/Keychain)."""
+        blocked = {"authorization", "x-api-key", "api-key", "content-type", "host"}
+        raw = dict(self.extra_headers)
+        env_raw = os.environ.get("VOICE_STATION_EXTRA_HEADERS")
+        if env_raw:
+            import json as _json
+
+            try:
+                parsed = _json.loads(env_raw)
+                if isinstance(parsed, dict):
+                    for k, v in parsed.items():
+                        if isinstance(k, str) and isinstance(v, str):
+                            raw[k] = v
+            except ValueError:
+                pass
+        return {k.strip(): v for k, v in raw.items() if k.strip() and k.strip().lower() not in blocked}
+
+    def safe_extra_body(self) -> dict[str, Any]:
+        """Extra JSON fields merged into provider payloads without overriding protected keys."""
+        protected = {"model", "messages", "input", "tools", "stream", "contents"}
+        raw = dict(self.extra_body)
+        env_raw = os.environ.get("VOICE_STATION_EXTRA_BODY")
+        if env_raw:
+            import json as _json
+
+            try:
+                parsed = _json.loads(env_raw)
+                if isinstance(parsed, dict):
+                    raw.update(parsed)
+            except ValueError:
+                pass
+        return {k: v for k, v in raw.items() if isinstance(k, str) and k not in protected}
 
     def set_key_env(self, vendor: str, env_name: str) -> None:
         from .redact import remember_env

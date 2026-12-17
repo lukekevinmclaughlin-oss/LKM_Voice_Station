@@ -9,7 +9,7 @@ public enum Disclosure {
     public static func company(vendor: String) -> String? {
         switch vendor.lowercased() {
         case "openrouter": return "OpenRouter"
-        case "openai", "openai-responses", "openai-realtime", "realtime": return "OpenAI"
+        case "openai", "openai-chat", "openai-responses", "openai-realtime", "realtime": return "OpenAI"
         case "openai-decisions", "decisions": return "OpenAI"  // the safety check's Decisions API
         case "chatgpt", "codex": return "OpenAI"  // ChatGPT plan: screenshots go to OpenAI through the Codex CLI
         case "anthropic", "claude": return "Anthropic"
@@ -17,7 +17,10 @@ public enum Disclosure {
         case "deepseek": return "DeepSeek"
         case "dashscope", "qwen", "qwen-omni": return "Alibaba Cloud"
         case "vercel": return "Vercel"
-        case "groq": return "Groq"  // speech-to-text
+        case "groq": return "Groq"
+        case "mistral": return "Mistral"
+        case "xai": return "xAI"
+        case "together": return "Together AI"
         case "jev", "typesafe": return "TypeSafe"  // the Jev safety check
         default: return nil
         }
@@ -61,7 +64,8 @@ public enum Disclosure {
     ]
     /// Servers the user runs: named only when their address is not loopback.
     private static let selfHosted: [String: String] = [
-        "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM", "nemotron": "Nemotron", "openai-compatible": "model",
+        "ollama": "Ollama", "lmstudio": "LM Studio", "vllm": "vLLM", "nemotron": "Nemotron",
+        "openai-compatible": "model", "local-engine": "Local Engine",
     ]
 
     /// Stands in for the speech-to-text of an older brain that reports its

@@ -13,10 +13,11 @@ struct CodexLaunch: Equatable {
 /// "Use my ChatGPT plan" for Settings and onboarding. Off by default: it is
 /// on only while the provider is ChatGPT plan, which the user picks.
 extension AppState {
-    var useChatGPTPlan: Bool { provider == ChatGPTPlan.providerName }
+    var useChatGPTPlan: Bool { activePlanner == .builtin && provider == ChatGPTPlan.providerName }
 
     func setUseChatGPTPlan(_ on: Bool) {
         guard on != useChatGPTPlan else { return }
+        activePlanner = .builtin
         if on {
             defaults.set(provider, forKey: "providerBeforeChatGPT")
             defaults.set(model, forKey: "modelBeforeChatGPT")
@@ -36,7 +37,8 @@ extension AppState {
     /// (the Demo model, or a provider with no key): the ChatGPT plan when the
     /// Codex CLI is signed in, else a provider whose key is saved, else Settings.
     var modelOffer: ModelChoice.Offer? {
-        ModelChoice.offer(provider: provider, chatgpt: chatgptSignIn, keySaved: keyIsSaved)
+        if activePlanner != .builtin { return nil }
+        return ModelChoice.offer(provider: provider, chatgpt: chatgptSignIn, keySaved: keyIsSaved)
     }
 
     /// The offer's button. Returns false when there is nothing to switch to
@@ -60,7 +62,7 @@ extension AppState {
     /// key's provider, so Demo never silently stays on; then the brain restarts.
     func keySaved(account: String) {
         AppState.keyPresence.clear()
-        if let name = ModelChoice.providerAfterSavingKey(current: provider, account: account) {
+        if activePlanner == .builtin, let name = ModelChoice.providerAfterSavingKey(current: provider, account: account) {
             provider = name
             model = ModelChoice.preselectedModel(provider: name)
         }
@@ -294,11 +296,9 @@ struct ChatGPTPlanRow: View {
             .accessibilityHint(ChatGPTPlan.explainer)
             Text(ChatGPTPlan.explainer).font(T.callout).foregroundStyle(P.ink2)
                 .fixedSize(horizontal: false, vertical: true)
-            HStack(spacing: 6) {
-                Image(systemName: state.chatgptSignIn.usable ? "checkmark.circle.fill" : "info.circle")
-                    .foregroundStyle(state.chatgptSignIn.usable ? P.landed : P.ink3).font(.system(size: 11))
-                Text(state.chatgptSignIn.summary).font(T.caption).foregroundStyle(P.ink3)
-                Button("Check again") { state.checkChatGPTPlan() }.buttonStyle(LinkButton())
+            HStack(spacing: 8) {
+                StatusTag(text: state.chatgptSignIn.summary, tone: state.chatgptSignIn.usable ? .good : .neutral, showDot: true)
+                Button("Check again") { state.checkChatGPTPlan() }.buttonStyle(LinkButton(color: P.action))
             }
             ChatGPTSignInControls(state: state)
         }

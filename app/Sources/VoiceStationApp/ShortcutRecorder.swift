@@ -19,13 +19,15 @@ struct ShortcutRecorder: View {
     var body: some View {
         VStack(alignment: .trailing, spacing: 4) {
             HStack(spacing: 6) {
-                Keycap(text: recording ? "Press keys" : current?.display ?? "None")
+                Keycap(text: recording ? "Press keys" : current?.display ?? "None", lit: recording)
                 Button(recording ? "Cancel" : "Change") { recording ? stop() : start() }
+                    .buttonStyle(SecondaryButton())
                 if clearable, current != nil, !recording {
                     Button("Remove") {
                         problem = nil
                         onSet(nil)
                     }
+                    .buttonStyle(SecondaryButton())
                 }
             }
             if let p = problem ?? current.flatMap({ ShortcutRules.conflict($0, others: others.compactMap { $0 }) }) {

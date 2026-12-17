@@ -97,10 +97,16 @@ public enum BrainLaunch {
     /// leaves a brain with stale keys behind. A brain started by hand keeps
     /// its own environment; this is only the app's launch.
     public static func childEnvironment(base: [String: String], keys: [String: String],
-                                        ownerToken: String? = nil) -> [String: String] {
+                                        ownerToken: String? = nil,
+                                        extraEnv: [String: String] = [:]) -> [String: String] {
         var env = base.filter { !isInheritedAPIKeyEnv($0.key) }
         env.removeValue(forKey: ownerTokenEnv)  // only the token made for this launch
-        let given = keys.filter { !$0.value.isEmpty }
+        let reserved: Set<String> = [ownerTokenEnv, "VOICE_STATION_APP_KEYS", "VOICE_STATION_EXIT_WITH_APP"]
+        var given = keys.filter { !$0.value.isEmpty }
+        for (k, v) in extraEnv where !v.isEmpty && !reserved.contains(k) {
+            env[k] = v
+            if isInheritedAPIKeyEnv(k) { given[k] = v }
+        }
         for (k, v) in given { env[k] = v }
         if let ownerToken { env[ownerTokenEnv] = ownerToken }
         env["VOICE_STATION_APP_KEYS"] = given.keys.sorted().joined(separator: ",")

@@ -31,11 +31,23 @@ class OpenAIResponses:
     supports_images = True
     supports_audio_in = False
 
-    def __init__(self, model="gpt-6-luna", *, api_key=None, base_url="https://api.openai.com/v1"):
+    def __init__(
+        self,
+        model="gpt-6-luna",
+        *,
+        api_key=None,
+        base_url="https://api.openai.com/v1",
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict | None = None,
+        timeout_s: float = 0.0,
+    ):
         self.model = model
         self.name = f"openai:{model}"
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
+        self._extra_headers = dict(extra_headers or {})
+        self._extra_body = dict(extra_body or {})
+        self._timeout_s = float(timeout_s or 0.0)
 
     async def stream(self, messages: list[Message], *, images=(), tools=(), max_tokens=800):
         self.timing = StreamTiming()
@@ -46,16 +58,22 @@ class OpenAIResponses:
             "store": False,
             "max_output_tokens": max_tokens,
         }
+        for k, v in self._extra_body.items():
+            if k not in ("model", "input", "tools", "stream"):
+                body[k] = v
         if tools:
             body["tools"] = [{"type": "function", **asdict(t)} for t in tools]
         key = self.api_key or os.environ.get("OPENAI_API_KEY")
         if not key:
             raise ProviderError("no OpenAI API key (set OPENAI_API_KEY)")
-        async with httpx.AsyncClient(timeout=60) as client:
+        headers = dict(self._extra_headers)
+        headers["Authorization"] = f"Bearer {key}"
+        timeout = max(1.0, self._timeout_s) if self._timeout_s > 0 else 60
+        async with httpx.AsyncClient(timeout=timeout) as client:
             async with client.stream(
                 "POST",
                 f"{self.base_url}/responses",
-                headers={"Authorization": f"Bearer {key}"},
+                headers=headers,
                 json=body,
             ) as response:
                 self.timing.mark_headers()
@@ -122,4 +140,7 @@ def create(model, config):
         model,
         api_key=config.api_key("openai"),
         base_url=config.base_url("openai") or "https://api.openai.com/v1",
+        extra_headers=config.safe_extra_headers() if hasattr(config, "safe_extra_headers") else None,
+        extra_body=config.safe_extra_body() if hasattr(config, "safe_extra_body") else None,
+        timeout_s=getattr(config, "request_timeout_s", 0.0),
     )

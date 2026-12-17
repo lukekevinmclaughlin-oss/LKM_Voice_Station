@@ -113,6 +113,96 @@ enum Shots {
         s.tasks = [current, t1, t2, t3, t4]
         return s
     }
+
+    /// Headless 2x PNG snapshots of Popover, Cloud & accounts, and Models & folders in Light and Manta Black Dark.
+    @MainActor
+    static func renderPanels(to dir: String) -> Bool {
+        KeychainStore.service = "com.lkm.voice-station.panel-render"
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+        let out = URL(fileURLWithPath: dir)
+        try? FileManager.default.createDirectory(at: out, withIntermediateDirectories: true)
+        isolateSettings()
+        let state = sample()
+        // Populate realistic sample connections & local models for visual verification
+        if let orPreset = ProviderPreset.named("openrouter"),
+           let antPreset = ProviderPreset.named("anthropic"),
+           let lmPreset = ProviderPreset.named("lmstudio") {
+            var c1 = ProviderConnection.from(preset: orPreset)
+            c1.models = [ProviderModelInfo(id: "anthropic/claude-haiku-5.5", contextLength: 200_000, vision: true),
+                         ProviderModelInfo(id: "google/gemini-2.5-flash", contextLength: 1_000_000, vision: true)]
+            var c2 = ProviderConnection.from(preset: antPreset)
+            c2.models = [ProviderModelInfo(id: "claude-sonnet-4-5", contextLength: 200_000, vision: true)]
+            var c3 = ProviderConnection.from(preset: lmPreset)
+            c3.models = [ProviderModelInfo(id: "qwen2.5-vl-7b-instruct", contextLength: 32_768, vision: true)]
+            state.connections = [c1, c2, c3]
+            state.activePlanner = .connection(connectionID: c1.id, modelID: "anthropic/claude-haiku-5.5")
+        }
+        let sampleMLX = LocalModelEntry(
+            id: "mlx:/Users/demo/Models/Qwen2.5-VL-7B-Instruct-4bit",
+            displayName: "Qwen2.5-VL-7B-Instruct-4bit",
+            path: "/Users/demo/Models/Qwen2.5-VL-7B-Instruct-4bit",
+            folderPath: "/Users/demo/Models/Qwen2.5-VL-7B-Instruct-4bit",
+            format: .mlx, source: .custom, sizeBytes: 4_850_000_000, quantization: "4BIT", isVision: true
+        )
+        let sampleGGUF = LocalModelEntry(
+            id: "gguf:/Users/demo/.ai-station-alpha/models/Llama-3.2-11B-Vision-Q4_K_M.gguf",
+            displayName: "Llama-3.2-11B-Vision-Q4_K_M",
+            path: "/Users/demo/.ai-station-alpha/models/Llama-3.2-11B-Vision-Q4_K_M.gguf",
+            folderPath: "/Users/demo/.ai-station-alpha/models",
+            format: .gguf, source: .aiStation, sizeBytes: 6_720_000_000, quantization: "Q4_K_M",
+            isVision: true, mmprojPath: "/Users/demo/.ai-station-alpha/models/mmproj-f16.gguf"
+        )
+        state.localScan = LocalModelScanner.ScanResult(
+            roots: [
+                LocalModelRoot(path: "/Users/demo/Models/Qwen2.5-VL-7B-Instruct-4bit", source: .custom, exists: true, enabled: true, modelCount: 1),
+                LocalModelRoot(path: "/Users/demo/.ai-station-alpha/models", source: .aiStation, exists: true, enabled: true, modelCount: 1),
+                LocalModelRoot(path: "/Users/demo/.lmstudio/models", source: .lmStudio, exists: true, enabled: true, modelCount: 0),
+            ],
+            models: [sampleMLX, sampleGGUF]
+        )
+
+        let items: [(String, AnyView, CGSize)] = [
+            ("popover", AnyView(PopoverView(state: state)), CGSize(width: 360, height: 690)),
+            ("settings-cloud", AnyView(SettingsView(state: state, pane: .cloud)), CGSize(width: 820, height: 580)),
+            ("settings-local", AnyView(SettingsView(state: state, pane: .localModels)), CGSize(width: 820, height: 580)),
+        ]
+        var ok = true
+        for (name, content, fallbackSize) in items {
+            for scheme in [ColorScheme.dark, .light] {
+                let appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                app.appearance = appearance
+                let host = NSHostingView(rootView: content.environment(\.colorScheme, scheme))
+                host.appearance = appearance
+                let fit = host.fittingSize
+                let size = CGSize(width: fit.width > 10 ? fit.width : fallbackSize.width,
+                                  height: fit.height > 10 ? fit.height : fallbackSize.height)
+                host.setFrameSize(size)
+                let win = NSWindow(contentRect: NSRect(origin: .zero, size: size),
+                                   styleMask: [.borderless], backing: .buffered, defer: false)
+                win.appearance = appearance
+                win.contentView = host
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+                host.layoutSubtreeIfNeeded()
+                let bounds = host.bounds
+                guard let rep = host.bitmapImageRepForCachingDisplay(in: bounds) else {
+                    ok = false
+                    continue
+                }
+                host.cacheDisplay(in: bounds, to: rep)
+                let file = out.appendingPathComponent("\(name)-\(scheme == .dark ? "dark" : "light").png")
+                guard let png = rep.representation(using: .png, properties: [:]),
+                      (try? png.write(to: file)) != nil else {
+                    ok = false
+                    continue
+                }
+                win.orderOut(nil)
+                print(file.path)
+            }
+        }
+        return ok
+    }
 }
 
 struct VisualEffect: NSViewRepresentable {

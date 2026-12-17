@@ -76,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         updates = u
         installMenu()
         u.start()
+        state.applyAppearance()
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         item.button?.image = StatusIcon.image(running: false)
         item.button?.target = self
@@ -165,9 +166,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func commandView(on screen: NSScreen) -> PopoverView {
-        PopoverView(state: state, openSettings: { [weak self] in self?.show("settings") },
+        PopoverView(state: state,
+                    openSettings: { [weak self] in self?.show("settings") },
+                    openSettingsPane: { [weak self] pane in self?.showSettings(pane: pane) },
                     openHistory: { [weak self] in self?.show("history") },
                     maximumHeight: CommandBox.maxHeight(visibleFrame: screen.visibleFrame))
+    }
+
+    func showSettings(pane: SettingsView.Pane) {
+        show("settings")
+        DispatchQueue.main.async {
+            NotificationCenter.default.post(name: SettingsView.selectPaneNotification, object: pane)
+        }
     }
 
     /// Watches the shown popover's window; AppKit can move or grow it after
@@ -323,6 +333,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.brain.stop()  // only stops a brain this app started
+        state.localEngine.stopSync()  // cleanly stop any spawned llama-server or MLX engine
         SecureFieldMask.restoreManualAccessibility()  // Electron apps and browsers go back as they were
     }
 
@@ -463,7 +474,7 @@ enum AppWindows {
     }
 }
 
-/// Menu-bar icon: template outline, with an orange dot during tasks or microphone capture.
+/// Menu-bar icon: template outline, with a cobalt dot (#174BFF) during tasks or microphone capture.
 enum StatusIcon {
     static func image(running: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
@@ -480,7 +491,7 @@ enum StatusIcon {
             NSColor.black.setStroke()
             p.stroke()
             if running {
-                NSColor(srgbRed: 1, green: 0.384, blue: 0.2, alpha: 1).setFill()
+                NSColor(hex: 0x174BFF).setFill()
                 NSBezierPath(ovalIn: NSRect(x: 13, y: 13, width: 4, height: 4)).fill()
             }
             return true
@@ -535,6 +546,8 @@ let argv = CommandLine.arguments
 let app = NSApplication.shared
 if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
     exit(MainActor.assumeIsolated { OnboardingRender.run(to: argv[i + 1]) } ? 0 : 1)
+} else if let i = argv.firstIndex(of: "--render-panels"), i + 1 < argv.count {
+    exit(MainActor.assumeIsolated { Shots.renderPanels(to: argv[i + 1]) } ? 0 : 1)
 } else if let i = argv.firstIndex(of: "--shot"), i + 1 < argv.count {
     Shots.run(name: argv[i + 1], argv: argv)
 } else if let i = argv.firstIndex(of: "--self-test"), i + 1 < argv.count {

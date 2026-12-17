@@ -1,5 +1,6 @@
 #!/usr/bin/env swift
-// Generate Voice Station's macOS AppIcon.icns from the brand Drop geometry.
+// Generate Voice Station's macOS AppIcon.icns aligned with AI Station Alpha:
+// flat white Drop mark with cobalt acoustic bars on AI Station Alpha's solid #174BFF tile.
 // Usage: swift app/scripts/make_icon.swift [output.icns]
 import AppKit
 import CoreGraphics
@@ -37,68 +38,25 @@ func drawIcon(size px: Int) -> NSBitmapImageRep {
 
     NSGraphicsContext.saveGraphicsState()
     let ctx = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
-    let cs = CGColorSpace(name: CGColorSpace.sRGB)!
 
     // Flip to top-left origin so DropShape coordinates match SwiftUI directly.
     ctx.translateBy(x: 0, y: s)
     ctx.scaleBy(x: 1, y: -1)
 
-    // Standard macOS Big Sur+ icon inset (~9.7% margin, continuous-feel rounded rect).
+    // Matching AI Station Alpha's `scripts/make-icon.mjs` plate geometry:
+    // inset 100 / 1024, corner radius 182 / 1024, solid #174BFF cobalt tile.
     let inset = s * (100.0 / 1024.0)
-    let box = CGRect(x: inset, y: inset, width: s - 2 * inset, height: s - 2 * inset)
-    let radius = box.width * 0.225
+    let plate = s - 2 * inset
+    let box = CGRect(x: inset, y: inset, width: plate, height: plate)
+    let radius = s * (182.0 / 1024.0)
     let squircle = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
 
-    // Subtle outer elevation shadow.
-    ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.018), blur: s * 0.032, color: color(0x000000, alpha: 0.32))
     ctx.addPath(squircle)
-    ctx.setFillColor(color(0x0E1222))
+    ctx.setFillColor(color(0x174BFF))
     ctx.fillPath()
-    ctx.restoreGState()
-
-    // Clip to squircle for background + glow + rim.
-    ctx.saveGState()
-    ctx.addPath(squircle)
-    ctx.clip()
-
-    // Stratos midnight gradient background.
-    let bgGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [color(0x1C233B), color(0x12172A), color(0x0B0E1A)] as CFArray,
-        locations: [0.0, 0.55, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        bgGrad,
-        start: CGPoint(x: box.minX, y: box.minY),
-        end: CGPoint(x: box.maxX, y: box.maxY),
-        options: []
-    )
-
-    // Soft warm canopy ambient glow behind the Drop.
-    let glowGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [color(0xFF6233, alpha: 0.34), color(0xFF6233, alpha: 0.10), color(0xFF6233, alpha: 0.0)] as CFArray,
-        locations: [0.0, 0.45, 1.0]
-    )!
-    let glowCenter = CGPoint(x: box.midX + box.width * 0.04, y: box.midY + box.height * 0.06)
-    ctx.drawRadialGradient(
-        glowGrad,
-        startCenter: glowCenter,
-        startRadius: 0,
-        endCenter: glowCenter,
-        endRadius: box.width * 0.58,
-        options: []
-    )
-
-    // Subtle crisp glass inner rim.
-    ctx.addPath(squircle)
-    ctx.setStrokeColor(color(0xFFFFFF, alpha: 0.14))
-    ctx.setLineWidth(max(1.0, s * 0.008))
-    ctx.strokePath()
 
     // Official Voice Station DropShape geometry (28x28 box: tip (3,3), tangent (18.43,7.34), circle (16,16) r=9).
-    let dropBoxSize = box.width * 0.72
+    let dropBoxSize = plate * 0.68
     let dropOrigin = CGPoint(
         x: box.midX - dropBoxSize * 0.50,
         y: box.midY - dropBoxSize * 0.50
@@ -117,49 +75,26 @@ func drawIcon(size px: Int) -> NSBitmapImageRep {
     dropPath.addArc(center: c, radius: 9.0 * k, startAngle: a0, endAngle: a1, clockwise: false)
     dropPath.closeSubpath()
 
-    // Drop shadow under the Drop mark.
-    ctx.saveGState()
-    ctx.setShadow(offset: CGSize(width: 0, height: -s * 0.02), blur: s * 0.045, color: color(0xFF4514, alpha: 0.42))
     ctx.addPath(dropPath)
-    ctx.setFillColor(color(0xFF6233))
+    ctx.setFillColor(color(0xFFFFFF))
     ctx.fillPath()
-    ctx.restoreGState()
 
-    // Canopy gradient fill on the Drop.
-    ctx.saveGState()
-    ctx.addPath(dropPath)
-    ctx.clip()
-    let dropGrad = CGGradient(
-        colorsSpace: cs,
-        colors: [color(0xFF9666), color(0xFF6233), color(0xDF4216)] as CFArray,
-        locations: [0.0, 0.52, 1.0]
-    )!
-    ctx.drawLinearGradient(
-        dropGrad,
-        start: pt(3, 3),
-        end: pt(23, 24),
-        options: []
-    )
+    // Three clean cobalt voice bars centred in the Drop's circle (16, 16).
+    ctx.setStrokeColor(color(0x174BFF))
+    ctx.setLineWidth(max(1.0, 2.0 * k))
+    ctx.setLineCap(.round)
+    let bars: [(CGFloat, CGFloat, CGFloat)] = [
+        (13.0, 13.5, 18.5),
+        (16.0, 11.2, 20.8),
+        (19.0, 13.5, 18.5),
+    ]
+    for (x, y0, y1) in bars {
+        ctx.beginPath()
+        ctx.move(to: pt(x, y0))
+        ctx.addLine(to: pt(x, y1))
+        ctx.strokePath()
+    }
 
-    // Signature tilted specular highlight pill (matching assets/voice-station-logo-light.png).
-    ctx.saveGState()
-    let specCenter = pt(13.6, 13.8)
-    ctx.translateBy(x: specCenter.x, y: specCenter.y)
-    ctx.rotate(by: -CGFloat.pi / 4.0)
-    let specRect = CGRect(x: -4.2 * k, y: -2.4 * k, width: 8.4 * k, height: 4.8 * k)
-    ctx.setFillColor(color(0xFFFFFF, alpha: 0.34))
-    ctx.fillEllipse(in: specRect)
-    ctx.restoreGState()
-
-    ctx.restoreGState()  // unclip drop
-
-    // Subtle crisp edge around the Drop for legibility at 16px/32px.
-    ctx.addPath(dropPath)
-    ctx.setStrokeColor(color(0xFFFFFF, alpha: 0.25))
-    ctx.setLineWidth(max(0.75, s * 0.005))
-    ctx.strokePath()
-
-    ctx.restoreGState()  // unclip squircle
     NSGraphicsContext.restoreGraphicsState()
     return rep
 }
@@ -169,7 +104,6 @@ let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent
 try? fm.removeItem(at: tmpDir)
 try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
 
-// iconset names: icon_<pt>x<pt>.png and the 2x variant with an "@2x" suffix.
 let specs: [(String, Int)] = [16, 32, 128, 256, 512].flatMap { pt in
     [1, 2].map { scale in ("icon_\(pt)x\(pt)\(scale == 2 ? "@" + "2x" : "").png", pt * scale) }
 }
@@ -193,7 +127,6 @@ guard proc.terminationStatus == 0 else {
     exit(1)
 }
 
-// Keep a 512px preview copy only if VOICE_STATION_ICON_PREVIEW is set.
 if let preview = ProcessInfo.processInfo.environment["VOICE_STATION_ICON_PREVIEW"], !preview.isEmpty {
     try? fm.removeItem(atPath: preview)
     try fm.copyItem(at: tmpDir.appendingPathComponent("icon_512x512.png"), to: URL(fileURLWithPath: preview))

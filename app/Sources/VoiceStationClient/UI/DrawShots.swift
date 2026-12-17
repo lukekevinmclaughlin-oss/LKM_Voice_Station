@@ -96,8 +96,8 @@ public enum DrawShots {
             tip = c
         }
         let view = ZStack(alignment: .topLeading) {
-            LinearGradient(colors: s.dark ? [Color(white: 0.16), Theme.Palette.stratos] : [Color(red: 0.80, green: 0.86, blue: 0.95),
-                                                                                         Color(red: 0.97, green: 0.84, blue: 0.75)],
+            LinearGradient(colors: s.dark ? [Color(nsColor: NSColor(hex: 0x111111)), Color(nsColor: NSColor(hex: 0x060606))]
+                                          : [Color(nsColor: NSColor(hex: 0xF7F8FA)), Color(nsColor: NSColor(hex: 0xEEF1F6))],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             FixtureWindow(image: fixture, scale: scale, dark: s.dark)
                 .offset(x: windowOrigin.x, y: windowOrigin.y)
@@ -127,7 +127,7 @@ public enum DrawShots {
             if let background {
                 Image(decorative: background, scale: scale).resizable().frame(width: size.width, height: size.height)
             } else {
-                Rectangle().fill(dark ? Color(white: 0.12) : Color(white: 0.96))
+                Rectangle().fill(dark ? Color(nsColor: NSColor(hex: 0x0B0B0B)) : Color(nsColor: NSColor(hex: 0xF7F8FA)))
             }
             DrawLayerContent(items: items, time: time, bounds: bounds, hover: hover, pointer: CGPoint(x: size.width - 40, y: 40),
                              reduceMotion: reduceMotion)
