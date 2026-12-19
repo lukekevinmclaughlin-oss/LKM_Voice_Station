@@ -15,7 +15,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from PySide6.QtCore import QPointF, QRectF, QProcess, QProcessEnvironment, QSettings, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QKeySequence, QLinearGradient, QPainter, QPen, QShortcut, QRadialGradient
+from PySide6.QtGui import QColor, QIcon, QKeySequence, QLinearGradient, QPainter, QPen, QPixmap, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -31,7 +31,6 @@ from PySide6.QtWidgets import (
     QPlainTextEdit,
     QPushButton,
     QSystemTrayIcon,
-    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -293,6 +292,34 @@ class BarControl(QPushButton):
                 p.drawEllipse(QPointF(x, 0), 0.7, 0.7)
 
 
+def draw_halo(painter, center, size):
+    """Use the same open ring and fixed dot as the Mac cursor."""
+    painter.save()
+    painter.setRenderHint(QPainter.Antialiasing)
+    painter.translate(center)
+    painter.scale(size / 28, size / 28)
+    for color, stroke, radius in (("#ffffff", 4.65, 3.5), ("#174bff", 2.25, 2.3)):
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(QColor(color), stroke))
+        painter.drawEllipse(QPointF(), 10.1, 10.1)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor(color))
+        painter.drawEllipse(QPointF(), radius, radius)
+    painter.restore()
+
+
+def halo_icon():
+    icon = QIcon()
+    for size in (16, 20, 24, 32, 48, 64, 128, 256):
+        pixels = QPixmap(size, size)
+        pixels.fill(Qt.transparent)
+        painter = QPainter(pixels)
+        draw_halo(painter, QPointF(size / 2, size / 2), size)
+        painter.end()
+        icon.addPixmap(pixels)
+    return icon
+
+
 class Controls(QWidget):
     """The entire live connection, including microphone ownership, ends on Stop."""
 
@@ -302,6 +329,7 @@ class Controls(QWidget):
         super().__init__(None, Qt.Tool | Qt.FramelessWindowHint | Qt.WindowStaysOnTopHint)
         self.setAttribute(Qt.WA_TranslucentBackground)
         self.setWindowTitle("Voice Station")
+        self.setWindowIcon(halo_icon())
         self.platform = platform
         self.layers = []
         self.tokens = 0
@@ -355,7 +383,7 @@ class Controls(QWidget):
         self.fold = QTimer(self)
         self.fold.setSingleShot(True)
         self.fold.timeout.connect(self.collapse)
-        self.tray = QSystemTrayIcon(self.style().standardIcon(QStyle.SP_MediaVolume), self)
+        self.tray = QSystemTrayIcon(self.windowIcon(), self)
         self.tray.setToolTip("Voice Station")
         self.tray.activated.connect(lambda reason: self.reveal() if reason == QSystemTrayIcon.Trigger else None)
         tray_menu = QMenu(self)
@@ -430,12 +458,7 @@ class Controls(QWidget):
         r = self.height() / 2
         painter.drawRoundedRect(self.rect().adjusted(1, 1, -1, -1), r, r)
         if not self.label.isHidden():
-            glow = QRadialGradient(QPointF(15, 11), 24)
-            glow.setColorAt(0, QColor("white"))
-            glow.setColorAt(0.5, QColor("#87c1ff"))
-            glow.setColorAt(1, QColor("#544fee"))
-            painter.setBrush(glow)
-            painter.drawEllipse(QPointF(21, r), 11, 11)
+            draw_halo(painter, QPointF(21, r), 25)
 
     def keyPressEvent(self, event):
         if event.key() == Qt.Key_Escape and not event.isAutoRepeat():

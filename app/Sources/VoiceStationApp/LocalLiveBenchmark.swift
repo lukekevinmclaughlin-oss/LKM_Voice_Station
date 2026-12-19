@@ -29,8 +29,27 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         "What number do you see?", "What color is it?", "What changed on the screen?",
         "What was the previous number?", "What was the very first number?", "What number do you see now?"
     ]
-    private var spokenStep: Bool { useMic && (sustained ? cards.indices.contains(step) : (step == 1 || (conversation && step == 3))) }
+    private let practiceQuestions = [
+        "Which project is about packaging?",
+        "Which project is about photography?",
+        "What changed on the screen?",
+        "What was the first answer?",
+        "Which filter is selected?",
+        "Which project is about brand identity?",
+        "What changed here?",
+        "What was my first question?",
+        "Which filter is selected now?",
+        "And now?",
+        "How about now?",
+        "What did I ask you first?",
+    ]
+    private var projectReplay: Bool { replay && practicePages != nil }
+    private var turnCount: Int { projectReplay ? practiceQuestions.count : cards.count }
+    private var spokenStep: Bool {
+        useMic && (sustained ? (0..<turnCount).contains(step) : (step == 1 || (conversation && step == 3)))
+    }
     private var question: String {
+        if projectReplay && practiceQuestions.indices.contains(step) { return practiceQuestions[step] }
         if sustained { return questions[step % questions.count] }
         if conversation && step == 3 { return "Compare this screen with the previous one." }
         return "What changed on the screen?"
@@ -101,7 +120,8 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             exit(2)
         }
         if let index = args.firstIndex(of: "--practice-pages") {
-            guard index + 1 < args.count, !microphone, !test.replay, !test.windowCapture, !args.contains("--check-watch")
+            guard index + 1 < args.count, !microphone, !test.windowCapture, !args.contains("--check-watch"),
+                  !(test.replay && (test.checkResume || test.longReplay || test.extended || args.contains("--check-follow")))
             else { test.log("Practice pages require a directory and no mic, window capture or label watch"); exit(2) }
             test.practicePages = URL(fileURLWithPath: args[index+1], isDirectory: true)
         }
@@ -134,14 +154,14 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         engine.stopSync()
         try? FileManager.default.removeItem(at: brain.logURL)
         if sustained {
-            log(String(format: "sustained exact=%d/%d longest PCM gap=%.3fs", matches, cards.count, maxGap))
+            log(String(format: "sustained exact=%d/%d longest PCM gap=%.3fs", matches, turnCount, maxGap))
             if !onsetSamples.isEmpty {
                 let sorted = onsetSamples.sorted()
                 let median = (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
                 log(String(format: "cue end to playback median=%.3fs samples=%d", median, sorted.count))
             }
         }
-        log("end code=\(code) errors=\(errors) mic_match=\(!replay && matches == (sustained ? cards.count : conversation ? 2 : 1)) variants=\(variants) frames=\(frames)")
+        log("end code=\(code) errors=\(errors) mic_match=\(!replay && matches == (sustained ? turnCount : conversation ? 2 : 1)) variants=\(variants) frames=\(frames)")
         exit(code)
     }
 
@@ -212,6 +232,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             let speaker = Speech.make(SpeechSettings(enabled: true), openAIKey: { nil })
             if let neural = speaker as? NeuralSpeech {
                 log("neural voice selected")
+                neural.predictionMatched = { [weak self] in self?.log("prepared speech matched final") }
                 neural.playback = { [weak self] playing in
                     guard let self else { return }
                     if playing {
@@ -323,61 +344,69 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             self.log(String(format: "reply +%.3fs ", self.now-start) + String(line.prefix(350)))
         }
         client.events.localAnswerCompleted = {
-            // The test asks for screen observations. An honest "no history"
-            // is still a missed answer, and has no planner completion event.
             guard self.submitted != nil, self.sustained else { return }
-            self.submitted = nil
-            self.log("conversation_check=false (missing history)")
-            self.errors += 1
-            DispatchQueue.main.asyncAfter(deadline: .now()+0.8) { self.next() }
+            self.log("local history reply")
+            // Apply the same content checks as a planner reply. A missing
+            // observation still fails even if the app explained why.
+            self.completeTurn(done: true)
         }
         client.events.task = { task in
             if self.step == -1 { self.log("unexpected planner task while watching"); self.finish(11); return }
             self.log("task \(task.state)")
             guard ["done", "stopped", "failed"].contains(task.state), self.submitted != nil else { return }
-            let digits = self.reply.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
-            let correct: Bool
-            if self.practicePages != nil {
-                let text = self.reply.lowercased()
-                correct = self.step == 0 ? text.contains("orchard") :
-                    text.contains("bluebird") && text.contains("star")
-            } else if self.sustained {
-                // The second set changes values and direction without resetting
-                // the conversation. First always refers to the original view.
-                let index = self.step % self.questions.count
-                switch index {
-                case 1: correct = self.reply.lowercased().contains("blue")
-                case 2: correct = digits.starts(with: self.cards[self.step])
-                case 3: correct = digits.first == self.cards[self.step - 1].first
-                case 4: correct = digits.first == self.cards.first?.first
-                default: correct = digits.first == self.cards[self.step].first
-                }
-            } else if self.step == 4 {
-                correct = digits.contains(150) && !self.reply.lowercased().contains("decreas")
-            } else {
-                let pair = self.cards[self.step]
-                let delta = abs(pair.last! - pair[0])
-                correct = digits == pair || (pair.count == 2 && digits == pair + [delta])
-            }
-            let check = self.sustained ? "conversation_check" :
-                (self.practicePages == nil ? "numeric_check" : "practice_keyword_check")
-            self.log("\(check)=\(correct)")
-            if task.state != "done" || !self.firstReply || !correct { self.errors += 1 }
-            self.submitted = nil
-            if self.checkResume && self.step == 0 {
-                self.resumedCheck = true
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 800_000_000)
-                    guard await self.followFrame(1) else { self.finish(9); return }
-                    self.followStart = self.now
-                    try? await Task.sleep(nanoseconds: 35_000_000_000)
-                    if self.followStart != nil { self.log("follow did not resume"); self.finish(12) }
-                }
-            } else {
-                DispatchQueue.main.asyncAfter(deadline: .now()+0.8) { self.next() }
-            }
+            self.completeTurn(done: task.state == "done")
         }
         client.start()
+    }
+
+    private func completeTurn(done: Bool) {
+        let digits = self.reply.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
+        let correct: Bool
+        let line = self.reply.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if line.hasPrefix("$say ") || line.hasPrefix("$answer ") {
+            self.log("unexpected speech label")
+            correct = false
+        } else if self.projectReplay {
+            correct = self.projectAnswerMatches()
+        } else if self.practicePages != nil {
+            let text = self.reply.lowercased()
+            correct = self.step == 0 ? text.contains("orchard") :
+                text.contains("bluebird") && text.contains("star")
+        } else if self.sustained {
+            // The second set changes values and direction without resetting
+            // the conversation. First always refers to the original view.
+            let index = self.step % self.questions.count
+            switch index {
+            case 1: correct = self.reply.lowercased().contains("blue")
+            case 2: correct = digits.starts(with: self.cards[self.step])
+            case 3: correct = digits.first == self.cards[self.step - 1].first
+            case 4: correct = digits.first == self.cards.first?.first
+            default: correct = digits.first == self.cards[self.step].first
+            }
+        } else if self.step == 4 {
+            correct = digits.contains(150) && !self.reply.lowercased().contains("decreas")
+        } else {
+            let pair = self.cards[self.step]
+            let delta = abs(pair.last! - pair[0])
+            correct = digits == pair || (pair.count == 2 && digits == pair + [delta])
+        }
+        let check = self.sustained ? "conversation_check" :
+            (self.practicePages == nil ? "numeric_check" : "practice_keyword_check")
+        self.log("\(check)=\(correct)")
+        if !done || !self.firstReply || !correct { self.errors += 1 }
+        self.submitted = nil
+        if self.checkResume && self.step == 0 {
+            self.resumedCheck = true
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 800_000_000)
+                guard await self.followFrame(1) else { self.finish(9); return }
+                self.followStart = self.now
+                try? await Task.sleep(nanoseconds: 35_000_000_000)
+                if self.followStart != nil { self.log("follow did not resume"); self.finish(12) }
+            }
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now()+0.8) { self.next() }
+        }
     }
 
     private func followFrame(_ index: Int) async -> Bool {
@@ -425,6 +454,25 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         firstReply = false
         sawPreview = false
         if let practicePages {
+            if projectReplay {
+                guard step < turnCount else { finish(errors == 0 ? 0 : 8); return }
+                log("project trial \(step)")
+                let views: [String]
+                switch step {
+                case 2: views = ["before.png", "after.png"]
+                case 6: views = ["after.png", "before.png"]
+                case 3...5, 9: views = ["after.png"]
+                default: views = ["before.png"]
+                }
+                Task { @MainActor in
+                    for (i, view) in views.enumerated() {
+                        if i > 0 { try? await Task.sleep(nanoseconds: 350_000_000) }
+                        guard !finished, practiceFrame(practicePages, name: view) else { finish(9); return }
+                    }
+                    listen()
+                }
+                return
+            }
             guard step < 2 else { finish(errors == 0 ? 0 : 8); return }
             Task { @MainActor in await practice(practicePages) }
             return
@@ -438,6 +486,24 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 guard await show(card) else { finish(9); return }
             }
             if spokenStep { listen() } else { typePrompt() }
+        }
+    }
+
+    // The test uses known renders. Only the scorer sees the answer key.
+    // Reject ambiguous lists on a question asking for a single project.
+    private func projectAnswerMatches() -> Bool {
+        let text = reply.lowercased()
+        let names = ["bluebird", "orchard", "summit"].filter { text.contains($0) }
+        switch step {
+        case 0, 3: return names == ["orchard"]
+        case 1: return names == ["summit"]
+        case 2: return text.contains("bluebird") && text.contains("star")
+        case 4, 9: return text.contains("starred") && !text.contains("unstarred") && !text.contains("all projects")
+        case 8, 10: return text.contains("all projects") && !text.contains("starred")
+        case 5: return names == ["bluebird"]
+        case 6: return text.contains("all projects") || (text.contains("orchard") && text.contains("summit"))
+        case 7, 11: return text.contains("packaging")
+        default: return false
         }
     }
 
@@ -567,6 +633,13 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             levels.removeAll()
             peak = -100
             lastSound = 0
+            mic.onDiscontinuity = { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self, self.mic.running, self.sustained || self.step == currentStep else { return }
+                    self.log("input timeline reset")
+                    self.session?.localInputDiscontinuity()
+                }
+            }
             mic.onChunk = { [weak self] data in
                 let capturedAt = ProcessInfo.processInfo.systemUptime
                 DispatchQueue.main.async { [weak self] in
@@ -639,7 +712,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private func replayAudio(_ index: Int) async {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--spoken-fixtures"), i + 1 < args.count else { finish(2); return }
-        let fileIndex = longReplay ? index : index % questions.count
+        let fileIndex = longReplay || projectReplay ? index : index % questions.count
         let url = URL(fileURLWithPath: args[i+1], isDirectory: true).appendingPathComponent("prompt\(fileIndex).wav")
         guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true),
               file.processingFormat.sampleRate == 24000, file.processingFormat.channelCount == 1,
@@ -718,6 +791,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         guard mic.running else { return }
         mic.stop()
         mic.onChunk = nil
+        mic.onDiscontinuity = nil
         if !levels.isEmpty {
             let sorted = levels.sorted()
             log("level percentiles (10,50,90) in dBFS: \([1,5,9].map { sorted[sorted.count * $0 / 10] })")

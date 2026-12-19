@@ -1,6 +1,5 @@
 #!/usr/bin/env swift
-// Generate Voice Station's macOS AppIcon.icns aligned with AI Station Alpha:
-// flat white Drop mark with cobalt acoustic bars on AI Station Alpha's solid #174BFF tile.
+// Generate a transparent Halo with the same geometry as Theme.Buddy.
 // Usage: swift app/scripts/make_icon.swift [output.icns]
 import AppKit
 import CoreGraphics
@@ -39,61 +38,24 @@ func drawIcon(size px: Int) -> NSBitmapImageRep {
     NSGraphicsContext.saveGraphicsState()
     let ctx = NSGraphicsContext(bitmapImageRep: rep)!.cgContext
 
-    // Flip to top-left origin so DropShape coordinates match SwiftUI directly.
-    ctx.translateBy(x: 0, y: s)
-    ctx.scaleBy(x: 1, y: -1)
-
-    // Matching AI Station Alpha's `scripts/make-icon.mjs` plate geometry:
-    // inset 100 / 1024, corner radius 182 / 1024, solid #174BFF cobalt tile.
-    let inset = s * (100.0 / 1024.0)
-    let plate = s - 2 * inset
-    let box = CGRect(x: inset, y: inset, width: plate, height: plate)
-    let radius = s * (182.0 / 1024.0)
-    let squircle = CGPath(roundedRect: box, cornerWidth: radius, cornerHeight: radius, transform: nil)
-
-    ctx.addPath(squircle)
-    ctx.setFillColor(color(0x174BFF))
-    ctx.fillPath()
-
-    // Official Voice Station DropShape geometry (28x28 box: tip (3,3), tangent (18.43,7.34), circle (16,16) r=9).
-    let dropBoxSize = plate * 0.68
-    let dropOrigin = CGPoint(
-        x: box.midX - dropBoxSize * 0.50,
-        y: box.midY - dropBoxSize * 0.50
-    )
-    let k = dropBoxSize / 28.0
-    func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-        CGPoint(x: dropOrigin.x + x * k, y: dropOrigin.y + y * k)
+    // The full mark occupies 83% of the icon. Keep the centre open at
+    // every native resolution and leave space for the soft cursor shadow.
+    let scale = s * 0.94 / 28
+    func circle(_ diameter: CGFloat) -> CGRect {
+        let d = diameter * scale
+        return CGRect(x: (s - d) / 2, y: (s - d) / 2, width: d, height: d)
     }
-
-    let dropPath = CGMutablePath()
-    dropPath.move(to: pt(3, 3))
-    dropPath.addLine(to: pt(18.43, 7.34))
-    let c = pt(16, 16)
-    let a0 = atan2(7.34 - 16.0, 18.43 - 16.0)
-    let a1 = atan2(18.43 - 16.0, 7.34 - 16.0)
-    dropPath.addArc(center: c, radius: 9.0 * k, startAngle: a0, endAngle: a1, clockwise: false)
-    dropPath.closeSubpath()
-
-    ctx.addPath(dropPath)
-    ctx.setFillColor(color(0xFFFFFF))
-    ctx.fillPath()
-
-    // Three clean cobalt voice bars centred in the Drop's circle (16, 16).
-    ctx.setStrokeColor(color(0x174BFF))
-    ctx.setLineWidth(max(1.0, 2.0 * k))
-    ctx.setLineCap(.round)
-    let bars: [(CGFloat, CGFloat, CGFloat)] = [
-        (13.0, 13.5, 18.5),
-        (16.0, 11.2, 20.8),
-        (19.0, 13.5, 18.5),
-    ]
-    for (x, y0, y1) in bars {
-        ctx.beginPath()
-        ctx.move(to: pt(x, y0))
-        ctx.addLine(to: pt(x, y1))
-        ctx.strokePath()
+    ctx.setShadow(offset: CGSize(width: 0, height: -0.5 * scale), blur: 1.65 * scale,
+                  color: color(0x061535, alpha: 0.32))
+    ctx.beginTransparencyLayer(auxiliaryInfo: nil)
+    for (ink, stroke, dot) in [(color(0xFFFFFF), 4.65, 7.0), (color(0x174BFF), 2.25, 4.6)] {
+        ctx.setStrokeColor(ink)
+        ctx.setLineWidth(stroke * scale)
+        ctx.strokeEllipse(in: circle(20.2))
+        ctx.setFillColor(ink)
+        ctx.fillEllipse(in: circle(dot))
     }
+    ctx.endTransparencyLayer()
 
     NSGraphicsContext.restoreGraphicsState()
     return rep
@@ -103,6 +65,7 @@ let fm = FileManager.default
 let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("Voice Station-\(ProcessInfo.processInfo.processIdentifier).iconset")
 try? fm.removeItem(at: tmpDir)
 try fm.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+defer { try? fm.removeItem(at: tmpDir) }
 
 let specs: [(String, Int)] = [16, 32, 128, 256, 512].flatMap { pt in
     [1, 2].map { scale in ("icon_\(pt)x\(pt)\(scale == 2 ? "@" + "2x" : "").png", pt * scale) }
@@ -124,7 +87,7 @@ try proc.run()
 proc.waitUntilExit()
 guard proc.terminationStatus == 0 else {
     fputs("iconutil failed with status \(proc.terminationStatus)\n", stderr)
-    exit(1)
+    throw CocoaError(.fileWriteUnknown)
 }
 
 if let preview = ProcessInfo.processInfo.environment["VOICE_STATION_ICON_PREVIEW"], !preview.isEmpty {
@@ -132,5 +95,4 @@ if let preview = ProcessInfo.processInfo.environment["VOICE_STATION_ICON_PREVIEW
     try fm.copyItem(at: tmpDir.appendingPathComponent("icon_512x512.png"), to: URL(fileURLWithPath: preview))
 }
 
-try? fm.removeItem(at: tmpDir)
 print("wrote \(outURL.path)")

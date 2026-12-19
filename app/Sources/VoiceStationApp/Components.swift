@@ -5,35 +5,6 @@ import SwiftUI
 typealias P = Theme.Palette
 typealias T = Theme.Typography
 
-/// Voice Station brand mark: white directional Drop with cobalt voice bars on a
-/// solid `#174BFF` rounded tile, matching AI Station Alpha's `BrandMark` in both
-/// Light and Manta Black modes.
-struct DropMark: View {
-    var size: CGFloat = 18
-    var body: some View {
-        let radius = size * 0.22
-        let inset = size * 0.16
-        let inner = size - inset * 2
-        ZStack {
-            RoundedRectangle(cornerRadius: radius, style: .continuous)
-                .fill(P.brandCobalt)
-            ZStack {
-                DropShape().fill(Color.white)
-                HStack(spacing: max(1, inner * 0.085)) {
-                    Capsule().frame(width: max(1.1, inner * 0.075), height: inner * 0.18)
-                    Capsule().frame(width: max(1.1, inner * 0.075), height: inner * 0.30)
-                    Capsule().frame(width: max(1.1, inner * 0.075), height: inner * 0.18)
-                }
-                .foregroundStyle(P.brandCobalt)
-                .position(x: inner * (16.0 / 28.0), y: inner * (16.0 / 28.0))
-            }
-            .frame(width: inner, height: inner)
-        }
-        .frame(width: size, height: size)
-        .accessibilityHidden(true)
-    }
-}
-
 /// One preference for the setup window, task controls, bar and native menus.
 struct CursorFollowToggle: View {
     static let title = "Follow my cursor"

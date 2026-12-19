@@ -166,12 +166,73 @@ package struct SpeechHighPass {
     }
 }
 
+/// Each installed tap owns its converter, filters and PCM tail. A final
+/// callback from a removed tap cannot write into its successor's buffers.
+final class MicrophoneTap {
+    private let lock = NSLock()
+    private var finished = false
+    private var converter: PCMConverter?
+    private var chunker = PCMChunker()
+    private var highPass = SpeechHighPass()
+    private var noiseReducer: SpeechNoiseReducer?
+    private let filterRumble: Bool
+    private var nextSample: Double?
+
+    init(converter: PCMConverter?, filterRumble: Bool, processing: Bool) {
+        self.converter = converter
+        self.filterRumble = filterRumble
+        noiseReducer = filterRumble && !processing ? SpeechNoiseReducer() : nil
+    }
+
+    func finish() -> Data? {
+        lock.withLock {
+            finished = true
+            return chunker.flush()
+        }
+    }
+
+    func receive(_ buffer: AVAudioPCMBuffer, sampleTime: AVAudioFramePosition?,
+                 discontinuity: (() -> Void)?, level: ((Double) -> Void)?, chunk: ((Data) -> Void)?) {
+        guard buffer.frameLength > 0, buffer.format.sampleRate.isFinite, buffer.format.sampleRate > 0,
+              buffer.format.channelCount > 0 else { return }
+        // stop() may run on main. Never call out while holding the tap lock.
+        let result: (reset: Bool, level: Double?, chunks: [Data]) = lock.withLock {
+            guard !finished else { return (false, nil, []) }
+            let rate = buffer.format.sampleRate
+            var reset = converter.map { $0.converter.inputFormat != buffer.format } ?? false
+            // The input timeline can jump even while callbacks are delivered
+            // on time. Ignore rounding jitter, but discard a missing syllable
+            // or a clock restart. Invalid timestamps break the comparison.
+            if let sampleTime, let nextSample {
+                let delta = Double(sampleTime) - nextSample
+                if delta >= rate * 0.12 || delta < -rate * 0.01 { reset = true }
+            }
+            nextSample = sampleTime.map { Double($0) + Double(buffer.frameLength) }
+            if reset {
+                chunker = PCMChunker()
+                highPass = SpeechHighPass()
+                if noiseReducer != nil { noiseReducer = SpeechNoiseReducer() }
+            }
+            if reset || converter == nil { converter = PCMConverter(from: buffer.format) }
+            guard var samples = converter?.convert(buffer), !samples.isEmpty else { return (reset, nil, []) }
+            if filterRumble {
+                highPass.process(&samples)
+                noiseReducer?.process(&samples)
+            }
+            return (reset, AudioLevel.level(samples), chunker.push(samples))
+        }
+        if result.reset { discontinuity?() }
+        if let value = result.level { level?(value) }
+        for data in result.chunks { chunk?(data) }
+    }
+}
+
 /// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
 /// prompt for permission); nothing starts it until the user holds the talk key.
 public final class MicStreamer: MicrophoneStreaming {
     let engine = AVAudioEngine()
-    var converter: PCMConverter?
-    var chunker = PCMChunker()
+    private var tap: MicrophoneTap?
+    public var onDiscontinuity: (() -> Void)?
     public var onChunk: ((Data) -> Void)?
     public var onLevel: ((Double) -> Void)?
     public private(set) var running = false
@@ -181,8 +242,6 @@ public final class MicStreamer: MicrophoneStreaming {
     /// nodes, so it must never override an explicitly selected input.
     public var processVoice = false
     public var filterRumble = false
-    private var highPass = SpeechHighPass()
-    private var noiseReducer: SpeechNoiseReducer?
 
     public init() {}
 
@@ -219,19 +278,21 @@ public final class MicStreamer: MicrophoneStreaming {
             throw NSError(domain: "VoiceStation.Microphone", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "The microphone format cannot be converted to speech audio."])
         }
-        converter = fresh
-        noiseReducer = filterRumble && !processing ? SpeechNoiseReducer() : nil
-        highPass = SpeechHighPass()
-        chunker = PCMChunker()
-        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
+        let pipeline = MicrophoneTap(converter: fresh, filterRumble: filterRumble, processing: processing)
+        input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [onChunk, onLevel, onDiscontinuity] buf, when in
+            pipeline.receive(buf, sampleTime: when.isSampleTimeValid ? when.sampleTime : nil,
+                             discontinuity: onDiscontinuity, level: onLevel, chunk: onChunk)
+        }
         do {
             try engine.start()
         } catch {
             // Left in place, this tap makes the next start install a second
             // one on bus 0, and AVAudioEngine raises an uncaught exception.
             input.removeTap(onBus: 0)
+            _ = pipeline.finish()
             throw error
         }
+        tap = pipeline
         running = true
     }
 
@@ -253,29 +314,15 @@ public final class MicStreamer: MicrophoneStreaming {
             try? engine.inputNode.setVoiceProcessingEnabled(false)
         }
         running = false
-        noiseReducer = nil
-        if let tail = chunker.flush() { onChunk?(tail) }
+        let previous = tap
+        tap = nil
+        if let tail = previous?.finish() { onChunk?(tail) }
     }
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
-        guard buf.frameLength > 0, buf.format.sampleRate.isFinite, buf.format.sampleRate > 0,
-              buf.format.channelCount > 0 else { return }
-        if converter?.converter.inputFormat != buf.format {
-            // A device can renegotiate its rate without stopping the tap.
-            // Never feed a stale converter or splice its tail into a new route.
-            converter = PCMConverter(from: buf.format)
-            if noiseReducer != nil { noiseReducer = SpeechNoiseReducer() }
-            highPass = SpeechHighPass()
-            chunker = PCMChunker()
-        }
-        guard var samples = converter?.convert(buf), !samples.isEmpty else { return }
-        if filterRumble {
-            highPass.process(&samples)
-            noiseReducer?.process(&samples)
-        }
-        onLevel?(AudioLevel.level(samples))
-        for c in chunker.push(samples) { onChunk?(c) }
+        if tap == nil { tap = MicrophoneTap(converter: nil, filterRumble: filterRumble, processing: processVoice) }
+        tap?.receive(buf, sampleTime: nil, discontinuity: onDiscontinuity, level: onLevel, chunk: onChunk)
     }
 }
 

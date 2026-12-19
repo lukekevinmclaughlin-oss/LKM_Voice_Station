@@ -534,30 +534,26 @@ enum AppWindows {
     }
 }
 
-/// Menu-bar icon: template outline, with a cobalt dot (#174BFF) during tasks or microphone capture.
+/// Keep Halo visible on light and dark menu bars. Activity adds a
+/// separate badge so the centre dot always stays in the same place.
 enum StatusIcon {
     static func image(running: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
-        let img = NSImage(size: size, flipped: true) { _ in
-            let k: CGFloat = 14 / 28
-            let p = NSBezierPath()
-            func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint { NSPoint(x: 2 + x * k, y: 2 + y * k) }
-            p.move(to: pt(3, 3))
-            p.line(to: pt(18.43, 7.34))
-            p.appendArc(withCenter: pt(16, 16), radius: 9 * k, startAngle: atan2(7.34 - 16, 18.43 - 16) * 180 / .pi,
-                        endAngle: atan2(18.43 - 16, 7.34 - 16) * 180 / .pi, clockwise: false)
-            p.close()
-            p.lineWidth = 1.4
-            NSColor.black.setStroke()
-            p.stroke()
+        let image = NSImage(size: size, flipped: true) { rect in
+            guard let context = NSGraphicsContext.current?.cgContext else { return false }
+            HaloMark.draw(in: context, rect: rect, template: !running)
             if running {
+                let badge = NSBezierPath(ovalIn: NSRect(x: 12.5, y: 12.5, width: 5, height: 5))
+                NSColor.white.setStroke()
+                badge.lineWidth = 1
+                badge.stroke()
                 NSColor(hex: 0x174BFF).setFill()
-                NSBezierPath(ovalIn: NSRect(x: 13, y: 13, width: 4, height: 4)).fill()
+                badge.fill()
             }
             return true
         }
-        img.isTemplate = !running
-        return img
+        image.isTemplate = !running
+        return image
     }
 }
 

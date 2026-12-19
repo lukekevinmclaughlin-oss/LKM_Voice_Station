@@ -178,7 +178,7 @@ struct SettingsView: View {
 
             Divider().overlay(P.hairline)
             HStack(spacing: 8) {
-                DropMark(size: 16)
+                HaloMark(size: 16)
                 Text("Voice Station").font(.system(size: 11.5, weight: .medium)).foregroundStyle(P.ink2)
                 Spacer()
                 Text("v\(VoiceStation.version)").font(T.mono).foregroundStyle(P.ink3)
@@ -839,7 +839,7 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 20) {
             StationGroupCard(title: "Voice Station") {
                 HStack(spacing: 14) {
-                    DropMark(size: 38)
+                    HaloMark(size: 38)
                     VStack(alignment: .leading, spacing: 2) {
                         Text("Voice Station").font(.system(size: 15, weight: .semibold)).foregroundStyle(P.ink)
                         Text("Version \(VoiceStation.version). Open source, model-agnostic voice & screen agent.")

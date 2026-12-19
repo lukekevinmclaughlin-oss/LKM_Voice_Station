@@ -96,11 +96,23 @@ _DETAIL = re.compile(
 )
 
 
+# Selection questions are about a visible state. Keep them separate from
+# open-ended overview requests so only bounded readings can be repeated.
+_SELECTION = re.compile(
+    r"(?:(?:can|could|would) you (?:please )?tell me )?(?:please )?"
+    r"(?:which|what) (?:filter|tab|view|option|category|section) is (?:currently )?"
+    r"(?:active|selected|applied|open)(?: (?:right )?now| here)?[.?!]*"
+)
+_REFRESH_READING = re.compile(
+    r"(?:and (?:now|this one)|(?:what|how) about (?:now|this one)|now)[.?!]*"
+)
+
 _RECALL = re.compile(
     r"(?:(?:can|could|would) you (?:tell me |remind me )?)?(?:please )?"
-    r"(?:what (?:was|were) (?:the |my |our )?(?:very first|first|initial|original|earlier|previous|last) "
+    r"(?:what (?:was|were) (?:the |my |our |your )?(?:very first|first|initial|original|earlier|previous|last) "
     r"(?:numbers?|values?|prices?|scores?|totals?|colou?rs?|names?|labels?|titles?|questions?|answers?|requests?)"
-    r"|what did (?:i|you|we) (?:ask|say|see|mention|discuss|read) (?:first|before|earlier|last|initially|at first))"
+    r"|what did (?:i|you|we) (?:ask|say|see|mention|discuss|read) (?:first|before|earlier|last|initially|at first)"
+    r"|what did (?:i ask you|you tell me|you say to me) (?:first|last|earlier|at first))"
     r"[.?!]*"
 )
 _BRIEF_READING = re.compile(
@@ -133,11 +145,30 @@ def asks_for_brief_reading(text: str) -> bool:
     return _literal_question(_BRIEF_READING, text)
 
 
+def asks_for_selection(text: str) -> bool:
+    return _literal_question(_SELECTION, text)
+
+
+def refreshed_reading(text: str, history: list[tuple[str, str]]) -> str | None:
+    """Resolve consecutive short follow-ups only back to an explicit visual reading."""
+    if not _literal_question(_REFRESH_READING, text):
+        return None
+    for question, answer in reversed(history):
+        if not answer or answer == "(nothing)":
+            return None
+        if _literal_question(_REFRESH_READING, question):
+            continue
+        if asks_for_selection(question) or asks_for_brief_reading(question):
+            return " ".join(question.split())
+        break
+    return None
+
+
 def asks_for_overview(text: str) -> bool:
     if len(text) > 160 or any(c in text.strip() for c in "\r\n"):
         return False
     question = " ".join(text.casefold().replace("’", "'").split())
-    return bool(_OVERVIEW.fullmatch(question) and not _DETAIL.search(question))
+    return asks_for_selection(text) or bool(_OVERVIEW.fullmatch(question) and not _DETAIL.search(question))
 
 
 def asks_for_screen_sequence(text: str) -> bool:

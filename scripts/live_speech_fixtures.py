@@ -17,6 +17,20 @@ QUESTIONS = (
     "What was the very first number?",
     "What number do you see now?",
 )
+PRACTICE_QUESTIONS = (
+    "Which project is about packaging?",
+    "Which project is about photography?",
+    "What changed on the screen?",
+    "What was the first answer?",
+    "Which filter is selected?",
+    "Which project is about brand identity?",
+    "What changed here?",
+    "What was my first question?",
+    "Which filter is selected now?",
+    "And now?",
+    "How about now?",
+    "What did I ask you first?",
+)
 SPEAKERS = (2, 14, 10, 3)  # Bella, Fenrir, Sky, Heart
 
 
@@ -46,15 +60,16 @@ def decode(data: bytes, count: int) -> list[bytes]:
     return clips
 
 
-def generate(app: Path, destination: Path) -> None:
+def generate(app: Path, destination: Path, *, practice: bool = False) -> None:
     if destination.exists():
         raise FileExistsError(destination)
     root = app.resolve(strict=True) / "Contents/Resources/brain"
-    requests = [
-        json.dumps({"text": text, "speaker": speaker, "speed": 1.0}) + "\n"
-        for speaker in SPEAKERS
-        for text in QUESTIONS
-    ]
+    prompts = (
+        [(text, SPEAKERS[i % len(SPEAKERS)]) for i, text in enumerate(PRACTICE_QUESTIONS)]
+        if practice
+        else [(text, speaker) for speaker in SPEAKERS for text in QUESTIONS]
+    )
+    requests = [json.dumps({"text": text, "speaker": speaker, "speed": 1.0}) + "\n" for text, speaker in prompts]
     data = subprocess.check_output(
         [root / "python/bin/python3", "-I", "-B", root / "kokoro/voice_worker.py"],
         input="".join(requests).encode(),
@@ -70,6 +85,7 @@ def generate(app: Path, destination: Path) -> None:
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("app", type=Path, help="Trusted local VoiceStation.app with the bundled neural voice")
-    parser.add_argument("destination", type=Path, help="New directory for the 24 prompts")
+    parser.add_argument("destination", type=Path, help="New directory for the prompts")
+    parser.add_argument("--practice", action="store_true", help="Generate the twelve project library questions")
     args = parser.parse_args()
-    generate(args.app, args.destination)
+    generate(args.app, args.destination, practice=args.practice)

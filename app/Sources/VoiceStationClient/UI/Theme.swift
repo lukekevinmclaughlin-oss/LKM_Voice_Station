@@ -234,6 +234,10 @@ public enum Theme {
     public enum Buddy {
         public static let size: CGFloat = 28
         public static let ringDiameter: CGFloat = 20.2
+        static let ringWidth: CGFloat = 2.25
+        static let keylineWidth: CGFloat = 4.65
+        static let dotDiameter: CGFloat = 4.6
+        static let dotOutline: CGFloat = 7
         public static let tip = CGPoint(x: size / 2, y: size / 2)
         public static let tipToCenter = CGSize.zero
         public static let restOffset = CGSize(width: 24, height: 20)

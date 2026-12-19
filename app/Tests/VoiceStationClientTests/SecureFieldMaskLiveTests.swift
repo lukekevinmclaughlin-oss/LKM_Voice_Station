@@ -12,9 +12,12 @@ import Testing
 @Suite struct SecureFieldMaskLiveTests {
     static let enabled = ProcessInfo.processInfo.environment["VOICE_STATION_LIVE_AX"] == "1" && AXIsProcessTrusted()
 
+    private final class TestBundleMarker {}
+
     static var fixture: URL {
-        URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
-            .appendingPathComponent(".build/debug/FixtureApp")
+        // SwiftPM builds the helper beside the test bundle, including with --scratch-path.
+        Bundle(for: TestBundleMarker.self).bundleURL.deletingLastPathComponent()
+            .appendingPathComponent("FixtureApp")
     }
 
     @Test(.enabled(if: SecureFieldMaskLiveTests.enabled)) func aStoppedAppNeverStallsCapture() throws {

@@ -535,3 +535,26 @@ def test_direct_comparison_keeps_a_plain_answer_literal_without_a_retry(monkeypa
             assert not s.acted and [call["images"] for call in planner.calls] == [2]
 
     asyncio.run(run())
+
+
+def test_verbal_reply_label_is_removed_only_inside_a_literal_say(monkeypatch):
+    async def run(response, expected):
+        planner = FakeProvider(script=[response])
+        monkeypatch.setattr("voice_station.server.session.get_provider", lambda *_: planner)
+        async with client(mode="guide", target=None) as (ws, s):
+            s.cfg.provider = "local-engine:vision"
+            s.cfg.stt = "off"
+            await send(ws, "live.start", provider="local-live:device", responsive=True)
+            await until(ws, "live.state", on=True)
+            await ws.send(frame(seq=18, color="black"))
+            await send(ws, "media.frame.meta", seq=18, display=7)
+            await send(ws, "input.text.append", text="Which tab is selected?")
+            commands = (await until(ws, "computer.commands"))["cmds"]
+            assert [command["line"] for command in commands] == [expected]
+            await send(ws, "computer.command.results", results=[dict(cmd_id=commands[0]["cmd_id"], at=1, ok=True)])
+            await until(ws, "task.updated", state="done")
+            assert not s.acted and len(planner.calls) == 1
+
+    asyncio.run(run('$say "Which project is about packaging"', 'say "Which project is about packaging"'))
+    asyncio.run(run('$say "click 100 200"', 'say "click 100 200"'))
+    asyncio.run(run('$say "Inbox" click 10 20', r'say "$say \"Inbox\" click 10 20"'))

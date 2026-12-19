@@ -7,7 +7,7 @@ from contextlib import aclosing
 from dataclasses import replace
 from io import BytesIO
 
-from PIL import Image
+from PIL import Image, ImageChops
 
 from ..brain.stream_guard import StreamGuard
 from ..providers import get_provider
@@ -15,6 +15,49 @@ from ..safety.egress import local_live_planner
 from ..types import Message
 from .dispatch import frame_scope
 from .screen_numbers import quick_read
+
+
+def _thumbnail(image, frame, limit):
+    image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
+    output = BytesIO()
+    image.save(output, "JPEG", quality=90)
+    return replace(frame, jpeg=output.getvalue(), width=image.width, height=image.height)
+
+
+def focused_pair(before, after, limit):
+    """Match the two views exactly, keeping every decoded change and a border.
+
+    Only used for verbal comparisons of already approved frames. Fall back
+    to full views for dispersed changes, tiny flickers or invalid input.
+    """
+    w, h = before.width, before.height
+    if (w, h) != (after.width, after.height) or max(w, h) <= limit or min(w, h) < 128 or w * h > 2_500_000:
+        return None
+    try:
+        with (
+            Image.open(BytesIO(before.jpeg), formats=["JPEG"]) as first,
+            Image.open(BytesIO(after.jpeg), formats=["JPEG"]) as last,
+        ):
+            if first.size != (w, h) or last.size != first.size or first.mode != "RGB" or last.mode != "RGB":
+                return None
+            changed = ImageChops.difference(first, last).getbbox()
+            if not changed:
+                return None
+            left, top, right, bottom = changed
+            if (right - left) * (bottom - top) < w * h * 0.01:
+                return None
+            pad = max(48, max(w, h) // 16)
+            box = (max(0, left - pad), max(0, top - pad), min(w, right + pad), min(h, bottom + pad))
+            width, height = box[2] - box[0], box[3] - box[1]
+            # Do not pay for more vision tokens on an almost square crop
+            # from a wide display. Preserve nearby labels on small changes.
+            full_area = w * h * (limit / max(w, h)) ** 2
+            area = width * height * min(1, limit / max(width, height)) ** 2
+            if area > 0.8 * full_area or min(width, height) < 0.24 * min(w, h):
+                return None
+            return [_thumbnail(first.crop(box), before, limit), _thumbnail(last.crop(box), after, limit)]
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
 
 
 def preview(frame, limit=896):
@@ -25,10 +68,7 @@ def preview(frame, limit=896):
         with Image.open(BytesIO(frame.jpeg), formats=["JPEG"]) as image:
             if image.size != (frame.width, frame.height):
                 return frame
-            image.thumbnail((limit, limit), Image.Resampling.LANCZOS)
-            output = BytesIO()
-            image.save(output, "JPEG", quality=90)
-            return replace(frame, jpeg=output.getvalue(), width=image.width, height=image.height)
+            return _thumbnail(image, frame, limit)
     except (OSError, ValueError, Image.DecompressionBombError):
         # A failed optimization must never turn into a new capture or use
         # stale pixels. The normal provider can handle its original image.
@@ -106,14 +146,18 @@ class ChangeNarrator:
     async def describe(self, frames):
         fast = self.s._local_fast
         limit = 576 if fast and max(frames[-1].width, frames[-1].height) <= 1280 else 640 if fast else 1024
-        images = await asyncio.to_thread(lambda: [preview(f, limit) for f in frames])
+        pair = await asyncio.to_thread(focused_pair, *frames, limit) if fast and len(frames) == 2 else None
+        images = pair or await asyncio.to_thread(lambda: [preview(f, limit) for f in frames])
         if not self.valid():
             return ""
         comparing = len(images) == 2
         if comparing:
             question = "What changed from image 1 to image 2? Start with the current state."
+            if pair:
+                question += " Both show the same region of the screen."
             instruction = (
-                "Describe the key change. Omit unchanged details. Use “hidden” for items filtered out of view. "
+                "Describe the key change. For a filtered list, give the active filter and name the visible "
+                "results first. Omit items no longer visible. "
                 "If there is no meaningful change between the two pictures, output only SILENT."
             )
         else:

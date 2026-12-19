@@ -111,6 +111,14 @@ def _spoken_number(text: str) -> str:
     return match[2] if match else text
 
 
+def _spoken_prose(text: str) -> str:
+    """Remove a stray model label only on a complete, literal verbal reply."""
+    wrapped = re.fullmatch(r'\$(?:say|answer) +"([^"\\\r\n]+)"', text, flags=re.IGNORECASE)
+    if wrapped and wrapped[1].isprintable() and wrapped[1].strip():
+        return wrapped[1]
+    return _spoken_number(text)
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
@@ -2038,7 +2046,7 @@ class Brain:
                         if (answer == guard.text.strip() and answer.isprintable() and len(answer) <= 320
                                 and not answer.startswith(("<", "#", "`", "{", "["))):
                             if self._verbal_only:
-                                answer = _spoken_number(answer)
+                                answer = _spoken_prose(answer)
                             literal = parse_line("say " + quote(answer))
                             if isinstance(literal, Command) and literal.verb == "say":
                                 handle([literal], self.clock.now(), line_start)

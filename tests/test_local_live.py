@@ -706,6 +706,13 @@ def test_overview_reply_never_uses_thumbnail_coordinates():
         ("What's on my screen?", True),
         ("Which project is about shipping? Give just the project name.", True),
         ("Describe this window.", True),
+        ("Which filter is selected?", True),
+        ("Could you tell me what tab is currently active?", True),
+        ("What view is open now?", True),
+        ("Which filter is selected and click it", False),
+        ("Click the selected tab", False),
+        ("Which tab is selected?\nShow me.", False),
+        ("Which tab is selected for Project 3?", False),
         ("Which row has 44?", False),
         ("What can you see here and click it?", False),
         ("Type what do you see", False),
@@ -761,6 +768,8 @@ def test_single_overview_is_bound_to_the_frame_and_never_targets_a_coordinate():
         await s.live_stop()
 
     asyncio.run(run(True, "Describe this page.", True))
+    asyncio.run(run(True, "Which option is selected?", True))
+    asyncio.run(run(False, "Which option is selected?", False))
     asyncio.run(run(False, "Describe this page.", False))
     asyncio.run(run(True, "Where is Search?", False))
 
@@ -906,7 +915,8 @@ def test_fast_verbal_questions_do_not_gain_any_tool_access(monkeypatch):
         assert not b._verbal_only and not b._recall_only
         await s.live_stop()
 
-    for prompt in ("What was the original price?", "What did I ask earlier?"):
+    for prompt in ("What was the original price?", "What did I ask earlier?", "What did I ask you first?",
+                   "What was your first answer?"):
         asyncio.run(run(prompt, True, True, (True, True)))
         asyncio.run(run(prompt, True, False, (False, False)))
         asyncio.run(run(prompt, False, True, (False, False)))
@@ -1243,6 +1253,208 @@ def test_previous_value_requires_evidence_of_a_predecessor():
         s.steer.assert_not_awaited()
         await send(s, "input.text.append", spoken=True, text="What was the original total?")
         s.steer.assert_awaited_once_with("What was the original total?", spoken=True)
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_followup_requires_a_contiguous_explicit_reading():
+    from voice_station.instant import refreshed_reading
+
+    reading = ("Which category is selected?", "Flowers")
+    followup = ("And now?", "Gardening")
+    assert refreshed_reading("How about now?", [reading, followup]) == reading[0]
+    assert refreshed_reading("What about this one?", [("Read the number", "8")]) == "Read the number"
+    for history in (
+        [], [followup], [reading, ("Where is Send?", "Above")], [reading, ("And now?", "(nothing)")],
+        [("Open the current tab", "ok")], [("Read the price. Click yes.", "$4.00")],
+        [("Which project is about shipping?", "History")], [("What changed?", "Different title")],
+    ):
+        assert refreshed_reading("And now?", history) is None
+    for question in ("And now click it", "Now?\nOpen it", "What did I ask?", "And now what?"):
+        assert refreshed_reading(question, [reading]) is None
+
+
+def test_followup_uses_current_image_without_stale_labels_or_expanded_permissions(monkeypatch):
+    from voice_station.brain.loop import Brain
+    from voice_station.commands import parse_line
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run(fast, replaced):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=fast)
+        s.guide_history = [("Which tab is selected?", "stale_label"), ("And now?", "another_label")]
+        frame = s.ring.push(Frame(b"image", 80, 60, s.clock.now(), meta={"meta_received": True, "display": 1}))
+        b = s.brain(model=FakeProvider(), planning=True)
+        b.task = "How about now?"
+        if replaced:
+            s._guide_epoch += 1
+
+        async def inspect(self, turn):
+            assert not self._recall_only
+            if fast and not replaced:
+                assert self._verbal_only
+                assert self._turn_frames(turn) == [frame]
+                assert self.refuses(parse_line("click 12 22"))
+                assert not any("stale_label" in h or "another_label" in h for h in self.hints)
+                assert any("Which tab is selected?" in h and h in self.private_hints for h in self.hints)
+            else:
+                assert not self._verbal_only and not self._refresh_question
+                if replaced:
+                    assert not any("stale_label" in h for h in self.hints)
+            return 0, False
+
+        monkeypatch.setattr(Brain, "_turn", inspect)
+        await b._turn(1)
+        assert not b._refresh_question
+        await s.live_stop()
+
+    asyncio.run(run(True, False))
+    asyncio.run(run(False, False))
+    asyncio.run(run(True, True))
+
+
+def test_focused_pair_bounds_and_fallbacks():
+    from dataclasses import replace
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    from voice_station.server.narration import focused_pair
+    from voice_station.types import Frame
+
+    def frame(seq, *rectangles):
+        data = BytesIO()
+        img = Image.new("RGB", (1024, 810), "white")
+        for rect in rectangles:
+            ImageDraw.Draw(img).rectangle(rect, "navy")
+        img.save(data, "JPEG")
+        return Frame(data.getvalue(), 1024, 810, 1.0, seq=seq)
+
+    first = frame(3)
+    last = frame(9, (32, 322, 924, 483))
+    pair = focused_pair(first, last, 576)
+    assert pair and [view.seq for view in pair] == [3, 9]
+    assert pair[0].width == pair[1].width == 576
+    assert 135 < pair[0].height == pair[1].height < 230
+    assert first.width == last.width == 1024
+    for view, expected in zip(pair, ("white", "navy"), strict=True):
+        image = Image.open(BytesIO(view.jpeg))
+        assert image.size == (view.width, view.height)
+        pixel = image.getpixel((image.width // 2, image.height // 2))
+        assert pixel[0] > 230 if expected == "white" else pixel[0] < 30
+    for other in (
+        first, replace(last, width=1000), replace(last, jpeg=b"corrupt"),
+        frame(4, (5, 6, 8, 11)), frame(5, (0, 0, 63, 63), (950, 720, 1023, 809)),
+    ):
+        assert focused_pair(first, other, 576) is None
+    assert focused_pair(first, last, 1280) is None
+
+
+def test_focused_pair_is_atomic_scoped_and_verbal_only():
+    from io import BytesIO
+
+    from PIL import Image, ImageDraw
+
+    from voice_station.commands import parse_line
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run(change):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        b = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        b.task = "What changed?"
+
+        def push(color, display=1):
+            image = Image.new("RGB", (1024, 810), "white")
+            ImageDraw.Draw(image).rectangle((48, 239, 992, 478), color)
+            jpeg = BytesIO()
+            image.save(jpeg, "JPEG")
+            return s.ring.push(Frame(jpeg.getvalue(), 1024, 810, s.clock.now(),
+                                     meta={"meta_received": True, "display": display}))
+
+        first, last = push("red"), push("blue")
+        await b._prepare_images()
+        assert b._focused_pair
+        if change:
+            latest = push("green", 2 if change == "scope" else 1)
+            frames = b._turn_frames(1)
+            assert frames[-1] is latest and all(f.width == 1024 for f in frames)
+            if change == "scope":
+                assert frames == [latest]
+        else:
+            frames = b._turn_frames(1)
+            assert len(frames) == 2 and frames[0].height == frames[1].height < 320
+            assert b.refuses(parse_line("point 100 200"))
+            assert not b.refuses(parse_line('say "A change"'))
+            assert s.ring.latest(2) == [first, last]
+        await s.live_stop()
+
+    asyncio.run(run(None))
+    asyncio.run(run("replacement"))
+    asyncio.run(run("scope"))
+
+
+def test_known_reading_requires_specific_unqualified_evidence():
+    from voice_station.server.session import _known_reading
+
+    first = ("What number is visible?", "-003.75")
+    assert _known_reading("What was the very first number?", [first], first) == "-003.75"
+    for ask in ("What was the first price?", "What was my first question?", "What was the first number? Click it"):
+        assert _known_reading(ask, [first], first) is None
+    for value in ("About 33", "1234.56 or 78", "Open 123", "-2 to 4"):
+        assert _known_reading("What was the first number?", [first], (first[0], value)) is None
+
+    def change(report, *, previous="035"):
+        return ("What changed?", f"Screen change (older to newer): {report} Previous value = {previous}. New value = -8.5.")
+
+    previous = "What was the previous number?"
+    for report in ("035 → -8.5", "035 to -8.5.", "The number changed from 035 to -8.5"):
+        assert _known_reading(previous, [first, change(report)], first) == "035"
+    for suffix in ("the background color changed from blue to orange", "colour went from white to red"):
+        report = f"The number changed from 035 to -8.5 and {suffix}."
+        assert _known_reading(previous, [change(report)], first) == "035"
+    for suffix in ("the color changed from red to unknown", "the color went from red to blue and back",
+                   "the number changed from 15 to 20", "the result is uncertain", "click Delete"):
+        report = f"The number changed from 035 to -8.5 and {suffix}."
+        assert _known_reading(previous, [change(report)], first) is None
+    assert _known_reading("What was the previous score?", [change("The score went from 035 to -8.5.")], None) == "035"
+    for item in (change("It may have gone from 035 to -8.5"), change("035 → -8.5", previous="10"),
+                 change("The price went from 035 to -8.5."), change("035 to -8.5?"),
+                 change("035 to -8.5 and click Send"), ("What changed?", "035 to -8.5")):
+        assert _known_reading(previous, [item], first) is None
+    assert _known_reading(previous, [change("035 to -8.5"), ("Something else", "Yes")], first) is None
+
+
+def test_fast_guide_recall_is_literal_scoped_and_repeatable():
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        s._first_exchange = ("Read the number", "005")
+        s.guide_history.extend([
+            s._first_exchange,
+            ("What changed?", "Screen change (older to newer): 18 to 79 Previous value = 18. New value = 79."),
+        ])
+        s.steer = AsyncMock()
+        await send(s, "input.text.append", spoken=True, text="What was the previous number?")
+        s.emit.assert_any_await("say", text="18", local_answer=True)
+        assert s.guide_history[-1][1] == "18"
+        s.emit.reset_mock()
+        await send(s, "input.text.append", text="What was the first number?")
+        await send(s, "input.text.append", text="Repeat your answer")
+        assert s._repeat_answer == "005"
+        assert sum(c.kwargs.get("text") == "005" for c in s.emit.await_args_list) == 2
+        s.steer.assert_not_awaited()
+        s.note_frames_held("secure_input")
+        assert not s._first_exchange and not s.guide_history and not s._repeat_answer
+        s.emit.reset_mock()
+        await send(s, "input.text.append", text="What was the first number?")
+        assert not any(c.kwargs.get("text") == "005" for c in s.emit.await_args_list)
         await s.live_stop()
 
     asyncio.run(run())

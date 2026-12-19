@@ -49,6 +49,8 @@ def test_long_speech_replay_matches_swift_and_rejects_bad_audio(tmp_path):
     swift = (SCRIPTS.parent / "app/Sources/VoiceStationApp/LocalLiveBenchmark.swift").read_text(encoding="utf-8")
     questions = swift.split("private let questions = [", 1)[1].split("]", 1)[0]
     assert [line.strip().strip('"') for line in questions.split(",")] == list(fixtures["QUESTIONS"])
+    projects = swift.split("private let practiceQuestions = [", 1)[1].split("]", 1)[0]
+    assert [line.strip().strip('"') for line in projects.split(",") if line.strip()] == list(fixtures["PRACTICE_QUESTIONS"])
     assert len(set(fixtures["SPEAKERS"])) == 4
     with pytest.raises(FileExistsError):
         fixtures["generate"](tmp_path, tmp_path)

@@ -534,7 +534,7 @@ final class AppState: ObservableObject {
     /// Writes what the app found for `voice-station-client doctor`; replaced in tests so no file is written.
     var recordReadiness: (InputReadiness.Status) -> Void = { InputReadiness.write($0) }
     /// `--self-test` sessions: no screen capture (plain gray frames instead),
-    /// no input tap, no Drop flight and no voice, so its dry run asks for no
+    /// no input tap, no Halo flight and no voice, so its dry run asks for no
     /// permission, records nothing, draws nothing on screen and stays silent.
     var quietSessions = false
     @Published var pendingText: [PendingText] = []
@@ -1656,6 +1656,13 @@ final class AppState: ObservableObject {
             }
         }
         let local = requiresLive && usesLocalLive
+        (mic as? MicStreamer)?.onDiscontinuity = { [weak self] in
+            guard local else { return }
+            DispatchQueue.main.async {
+                guard let self, self.audioGeneration == gen, self.live, !self.liveMuted else { return }
+                self.session?.localInputDiscontinuity()
+            }
+        }
         (mic as? MicStreamer)?.filterRumble = local
         (mic as? MicStreamer)?.processVoice = local && filterLocalMic && companion.microphoneUID == nil
         mic.onChunk = { [weak self] c in

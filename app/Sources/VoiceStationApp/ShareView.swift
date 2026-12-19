@@ -67,7 +67,7 @@ struct DisclosureView: View {
         let _ = state.accent
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 10) {
-                DropMark(size: 24)
+                HaloMark(size: 24)
                 Text("Before Voice Station starts").font(T.title).foregroundStyle(P.ink)
             }
             .padding(.bottom, 16)

@@ -1,8 +1,61 @@
 # Voice Station · Local Live on Qwen
 
-19 December 2026 · macOS · M1 Max with 64 GB unified memory
+19–20 December 2026 · macOS · M1 Max with 64 GB unified memory
 
-## Local Live update
+## Local Live on the development Mac, 19–20 December 2026 · v6
+
+The signed debug benchmark loaded **Qwen4-35B-A3B-abliterated-UD-Q5_K_XL** with its local projector. Fast Guide used Apple on-device speech and the offline Heart voice. The separate release app contains the same local service. Benchmark switches are debug-only. The table covers generated English questions. No human conversation was recorded.
+
+| Test | Exact questions | Answer checks | Median to playback | Longest wait |
+| --- | ---: | ---: | ---: | ---: |
+| Baseline, six prompts through MacBook speakers and mic at 60% | 6/6 | 6/6 | 2.084 s | 3.854 s |
+| Before the microphone adjustment, same speaker and mic settings | 2/6 | 2/6 | 2.966 s | 3.843 s |
+| After the microphone adjustment, same speaker and mic settings | 6/6 | 5/6 | 3.110 s | 6.995 s |
+| Four voices, 24-turn direct replay on an intermediate build | 24/24 | 24/24 | 2.228 s | 3.790 s |
+| Before the microphone adjustment, four voices, 24-turn replay | 24/24 | 24/24 | 2.060 s | 2.763 s |
+| After the microphone adjustment, four voices, 24-turn direct replay | 24/24 | 24/24 | 3.255 s | 7.089 s |
+| Before the microphone adjustment, four voices, 24 turns with added noise | 24/24 | 24/24 | 1.971 s | 4.545 s |
+| After the microphone adjustment, six turns with added noise | 6/6 | 6/6 | 2.327 s | 3.571 s |
+| Before the microphone adjustment, four voices, 12-turn project conversation | 12/12 | 12/12 | 2.659 s | 4.345 s |
+| Halo, six turns with added noise | 6/6 | 6/6 | 3.323 s | 5.463 s |
+| Halo, 12-turn project conversation | 12/12 | 12/12 | 2.714 s | 5.715 s |
+| Halo, built-in microphone, variable volume | 5/6 | 5/6 | 1.720 s | 2.586 s |
+
+The microphone stayed open across the six physical questions. The benchmark captured only its test panel. It blocked unrecognized speech, made no keyboard retries and kept no room recordings or room transcripts. When four questions were missed the measured background before each question ranged from −52 to −42 dBFS. Fast Guide now allows up to 160 ms longer for soft endings in moderate noise. The next physical run had a quieter background (−60 to −49 dBFS) and used zero whole-utterance rechecks. It cannot isolate the effect of this change. In that run, the longest interval between audio callbacks was 188 ms, with no sample-clock reset or unprompted submission. The speaker level returned to 12% after that run. The timing columns cover only questions with playback.
+
+For replay, the app sent generated mono PCM to the recognizer. The noise challenge attenuates the clips and mixes two tones and repeatable broadband noise. The longer runs rotate speakers after every six turns and change the visible numbers without starting a new conversation. The first reading is tested beyond the twelve-exchange history window. Of the 24 checks in the clean replay before the microphone adjustment, eight answers used exact local history. Seven did in the noisy replay. All other answers used Qwen.
+
+Playback time starts at the end of each prompt and stops at the first audio playback callback. It includes recognition, inference and synthesis startup. It excludes model loading and cannot measure when sound reaches a listener. The timing report uses millisecond-rounded samples, so a median can differ from the benchmark log by 1 ms. Some builds and tests ran concurrently. These small runs do not establish a typical latency or a controlled speedup.
+
+### Following a changing project list
+
+For the baseline and the run just before the microphone adjustment, the first eight clips used identical audio and the same two 1024 × 810 renders of the practice library. The Halo retest uses new renders with the updated logo. The median for those eight was 2.90 seconds before and 2.825 seconds after. The last four turns added a new selection, two consecutive follow-ups and another recall question.
+
+| Prompt | Baseline | Updated |
+| --- | ---: | ---: |
+| Which filter is selected? | 5.835 s | 2.727 s |
+| What changed on the screen? | 5.120 s | 4.345 s |
+| What changed here? | 4.778 s | 3.932 s |
+| What was my first question? | 2.338 s | 1.768 s |
+
+The 12-turn comparison used the build immediately before the microphone adjustment. The app answered “All projects”, “Starred” and “All projects” as the filter changed. It answered “Orchard” when asked for the first answer and repeated the original question about packaging when asked for the first question. Fast Guide can send matching crops for broad comparisons when they include every changed pixel plus a margin and save at least 20% of the preview area. Original frames are retained for detail and targeting.
+
+### Failures and verification
+
+- The first noisy 24-turn run recognized 24 prompts and passed 23 answer checks. Qwen reported “438 to 762” and later gave 762 as the previous number. Fast Guide now uses the earlier value directly for a simple recorded transition. It can also return the first numeric answer if its original question and the requested type match. Other recall questions stay with the model. The report identifies direct history replies separately.
+- In the physical run just after the microphone adjustment, Qwen reported both a number and a colour change and then incorrectly recalled 762 instead of 438. The service now accepts a second clause describing a single change between known colour names, while rejecting uncertain text, commands and extra numbers. This case passed regression tests. The six-question Halo replay answered 438 correctly after a number-only comparison. The Halo microphone check also returned 438 correctly. It missed the last question after recognising three of the six words. Speaker output started at 60% and was 39% when the run ended. The test preserved that intervening adjustment. Its exact timing and the reason for the miss are unknown.
+- An intermediate run included a stray `$say` before the correct question. Its keyword check passed, but the timing report counts the answer as a failure. The verbal path now strips this complete wrapper and keeps the text literal. The 12-turn retest passed the stricter check.
+- One intermediate automatic caption after a question described the hidden projects and omitted the remaining project. The caption instructions now prioritize visible results. On retest, all three change captions and both question checks passed. The resumed caption took 1.358 seconds.
+- The intermediate three-view response “Screen 1 showed 410, then 762, and now 230.” contained the correct sequence. The integer check counted the screen index as an extra number and failed. The retest passed all six checks through ScreenCaptureKit and detected the watched word.
+- The Swift suites reported 326, 373 and 124 tests across the three targets, with five skips. The live accessibility test now finds its helper next to the test bundle and passed with a temporary build directory. Before the logo and colour-recall changes, Python reported 5,153 passed and 49 skipped. After those changes, 259 focused Python tests and three Qt checks passed. The two Qt tests requiring native Windows and Linux fixture clients were skipped. The Guide and background fixture checks passed with a scripted planner, with 0.00% lit pixels outside the fixture.
+- The development-signed app passed deep signature verification and its bundled-service self-test. Gatekeeper rejected an earlier ad hoc disk image. The delivery contains only the development-signed build for this Mac and its supporting files.
+- All ten icon representations passed the checks for an open ring, a visible centre dot and transparency. The Swift tests cover the four header sizes and both menu states. The Qt tray and window use the same icon at eight sizes.
+
+The delivered folder includes a sortable **Qwen-Local-Live.html** report, its CSV, and **VoiceStation-Practice.html**. In Fast Local Live Guide, ask “Which filter is selected?”, change the filter, then ask “And now?”
+
+The one-second simple and three-second complex playback targets remain open. Real human voices, different microphones, all-day operation and a matched comparison with ChatGPT Skydive remain unverified.
+
+## Earlier Local Live update
 
 The **Qwen4-35B-A3B-abliterated-UD-Q5_K_XL** model, its vision projector, Apple on-device speech and the offline Heart voice ran on the development Mac. The signed debug app used synthetic cards, an offline practice page and six generated Bella questions. The benchmark accepts only exact matches to these known questions. It counts every miss, allows no keyboard retry during a sustained run and saves no mic recordings or room transcripts.
 

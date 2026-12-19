@@ -1,21 +1,46 @@
 import AppKit
 import SwiftUI
 
-/// The teardrop in the app logo. The desktop pointer has its own geometry.
-public struct DropShape: Shape {
-    public init() {}
-    public func path(in rect: CGRect) -> Path {
-        let k = rect.width / 28
-        func p(_ x: CGFloat, _ y: CGFloat) -> CGPoint { CGPoint(x: rect.minX + x * k, y: rect.minY + y * k) }
-        var path = Path()
-        path.move(to: p(3, 3))
-        path.addLine(to: p(18.43, 7.34))
-        let c = p(16, 16)
-        let a0 = atan2(7.34 - 16, 18.43 - 16)
-        let a1 = atan2(18.43 - 16, 7.34 - 16)
-        path.addArc(center: c, radius: 9 * k, startAngle: .radians(a0), endAngle: .radians(a1), clockwise: false)
-        path.closeSubpath()
-        return path
+/// The same open ring and fixed centre are used by the desktop pointer,
+/// the menu bar, window headers and drawn annotations.
+public struct HaloMark: View {
+    public let size: CGFloat
+    public init(size: CGFloat = 18) { self.size = size }
+
+    public var body: some View {
+        Canvas { context, bounds in
+            context.withCGContext { Self.draw(in: $0, rect: CGRect(origin: .zero, size: bounds)) }
+        }
+        .frame(width: size, height: size)
+        .shadow(color: .black.opacity(0.20), radius: size / 22, y: size / 36)
+        .accessibilityHidden(true)
+    }
+
+    /// The square includes room for the white outline on dark surfaces.
+    public static func draw(in context: CGContext, rect: CGRect, template: Bool = false) {
+        let scale = min(rect.width, rect.height) / Theme.Buddy.size
+        guard scale > 0 else { return }
+        func circle(_ diameter: CGFloat) -> CGRect {
+            let d = diameter * scale
+            return CGRect(x: rect.midX - d / 2, y: rect.midY - d / 2, width: d, height: d)
+        }
+        let ring = circle(Theme.Buddy.ringDiameter)
+        context.saveGState()
+        defer { context.restoreGState() }
+        func layer(_ color: NSColor, stroke: CGFloat, dot: CGFloat) {
+            context.setStrokeColor(color.cgColor)
+            context.setLineWidth(stroke * scale)
+            context.strokeEllipse(in: ring)
+            context.setFillColor(color.cgColor)
+            context.fillEllipse(in: circle(dot))
+        }
+        // macOS uses only alpha for idle menu templates, so a white
+        // keyline would thicken the ring and close the gap around the dot.
+        if !template {
+            layer(.white, stroke: Theme.Buddy.keylineWidth, dot: Theme.Buddy.dotOutline)
+        }
+        layer(template ? .black : NSColor(hex: 0x174BFF),
+              stroke: Theme.Buddy.ringWidth, dot: Theme.Buddy.dotDiameter)
     }
 }
 
@@ -78,14 +103,14 @@ public struct BuddyView: View {
             if Theme.Accessibility.increaseContrast {
                 Circle().stroke(.black.opacity(0.85), lineWidth: 6.4)
             }
-            Circle().stroke(.white, lineWidth: 4.65)
-            Circle().stroke(state.dot, lineWidth: 2.25)
+            Circle().stroke(.white, lineWidth: Theme.Buddy.keylineWidth)
+            Circle().stroke(state.dot, lineWidth: Theme.Buddy.ringWidth)
         }
         .frame(width: diameter, height: diameter)
         .overlay {
             if state == .thinking && !Theme.Motion.reduce {
                 ShimmerBand(time: time)
-                    .mask(Circle().stroke(.white, lineWidth: 2.25).frame(width: diameter, height: diameter))
+                    .mask(Circle().stroke(.white, lineWidth: Theme.Buddy.ringWidth).frame(width: diameter, height: diameter))
             }
         }
     }
@@ -106,8 +131,8 @@ public struct BuddyView: View {
                     .opacity(0.55 * (1 - b / 0.6))
             }
             ring.scaleEffect(reduce ? 1 : 1 + 0.03 * breath)
-            Circle().fill(.white).frame(width: 7, height: 7)
-            Circle().fill(state.dot).frame(width: 4.6, height: 4.6)
+            Circle().fill(.white).frame(width: Theme.Buddy.dotOutline, height: Theme.Buddy.dotOutline)
+            Circle().fill(state.dot).frame(width: Theme.Buddy.dotDiameter, height: Theme.Buddy.dotDiameter)
             switch state {
             case .listening, .waiting, .paused, .done, .error:
                 BuddyGlyph(state: state)

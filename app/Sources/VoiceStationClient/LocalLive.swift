@@ -19,6 +19,7 @@ struct LocalUtterance {
     // Enabled only for local Guide with an installed full-clip recognizer.
     var protectNoisySpeech = false
     private(set) var noisyRoom = false
+    private(set) var moderateRoom = false
     private var recentLevels = [Double]()
     var awaitingGuideFinal = false
     // Estimate a sustained voice peak and the level before it. Some Mac
@@ -78,6 +79,7 @@ struct LocalUtterance {
             if recentLevels.count == 12 && (!recording || !calibrated) {
                 let sorted = recentLevels.sorted()
                 noisyRoom = sorted[2] > -48 && sorted[8] < -27
+                moderateRoom = !noisyRoom && sorted[2] > -56 && sorted[8] < -30
             }
         }
         // An open microphone keeps its noise estimate across replies. A
@@ -93,6 +95,7 @@ struct LocalUtterance {
                 calibrated = true
                 let ordered = startupLevels.sorted()
                 noisyRoom = protectNoisySpeech && ordered[2] > -48 && ordered[7] < -27
+                moderateRoom = protectNoisySpeech && !noisyRoom && ordered[2] > -56 && ordered[7] < -30
                 if ordered[2] > -47, ordered[7] < -28, ordered[7] - ordered[2] < 4.5,
                    ordered[9] - ordered[2] < 8 {
                     noise = ordered[4]
@@ -243,7 +246,10 @@ struct LocalUtterance {
         let extensionBytes = softTail >= 80 * Self.ms ? min(softTail, 160 * Self.ms) : 0
         // In a loud room a quiet syllable can look like background for
         // the entire fast pause. Preserve it for full-utterance recognition.
-        let protectedPause = noisyRoom ? max(pause + 240 * Self.ms, 640 * Self.ms) : pause
+        // In the middle band the floor can mask a soft ending even when
+        // the onset was clear. Allow four more 40 ms packets in Fast Guide.
+        let protectedPause = noisyRoom ? max(pause + 240 * Self.ms, 640 * Self.ms)
+            : moderateRoom ? max(pause, 480 * Self.ms) : pause
         guard quiet >= protectedPause + extensionBytes, quietTail >= 120 * Self.ms else { return .waiting }
         defer {
             // After a loud-room endpoint, learn the background so it
@@ -421,7 +427,12 @@ final class LocalDictation {
             let joined = !prefix.isEmpty
             let pcm = joined ? prefix + tail : tail
             prefix = Data()
-            if detector.noisyRoom || (joined && guideTranscriber != nil) { recognizeBuffer(pcm); return }
+            // Moderate background noise alone must never initiate a second
+            // recognition. Require words from the stream on this utterance.
+            if detector.noisyRoom || (detector.moderateRoom && hasSpeechPreview) || (joined && guideTranscriber != nil) {
+                recognizeBuffer(pcm)
+                return
+            }
             guard let stream else { recognizeBuffer(pcm); return }
             endBuffer = pcm
             let token = revision
@@ -494,12 +505,13 @@ final class LocalDictation {
         }
     }
 
+    private var hasSpeechPreview: Bool { lastPartial.contains { $0.isLetter || $0.isNumber } }
+
     private func recognizeBuffer(_ pcm: Data, retry: Bool = true) {
         // A quiet-room noise burst can cross the energy threshold without
         // producing a single word. Don't ask a second model to turn that
         // silence into a new request. Keep the original local failure path.
-        let corroborated = lastPartial.contains { $0.isLetter || $0.isNumber }
-        let recovery = retry && (detector.noisyRoom || corroborated) ? guideTranscriber : nil
+        let recovery = retry && (detector.noisyRoom || hasSpeechPreview) ? guideTranscriber : nil
         discardRecognition()
         endBuffer = pcm
         let token = revision

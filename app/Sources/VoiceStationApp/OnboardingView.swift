@@ -204,7 +204,7 @@ struct OnboardingView: View {
     /// filled; finished ones carry a check (never colour alone).
     var topBar: some View {
         HStack(spacing: 10) {
-            DropMark(size: 20)
+            HaloMark(size: 20)
             Text("Voice Station").font(.system(.headline, weight: .semibold)).foregroundStyle(OB.ink)
                 .accessibilityHidden(true)
             CursorFollowToggle(isOn: $state.followCursor)

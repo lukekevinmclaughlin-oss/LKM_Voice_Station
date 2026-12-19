@@ -106,3 +106,22 @@ def test_local_live_checks_desktop_config_before_capture(monkeypatch):
     cfg.base_urls["lmstudio"] = "https://remote.example/v1"
     with pytest.raises(ValueError, match="loopback"):
         local_live_arguments()
+
+
+def test_window_and_tray_share_the_halo_icon(tmp_path):
+    program = """
+from voice_station.desktop import Controls, QApplication
+app = QApplication([])
+controls = Controls("linux", fake=True)
+assert controls.windowIcon().cacheKey() == controls.tray.icon().cacheKey()
+for size in (16, 20, 24, 32, 48, 64, 128, 256):
+    image = controls.windowIcon().pixmap(size, size).toImage()
+    center = image.width() // 2
+    for x in (center, round(center * 0.28), int(center * 1.72)):
+        color = image.pixelColor(x, center)
+        assert color.alpha() > 200 and color.blue() > color.red() + 70
+    assert image.pixelColor(int(center * 0.55), center).alpha() < 50
+controls.stop()
+"""
+    env = dict(os.environ, QT_QPA_PLATFORM="offscreen", VOICE_STATION_DATA_DIR=str(tmp_path))
+    subprocess.run([sys.executable, "-c", program], check=True, env=env, timeout=30)

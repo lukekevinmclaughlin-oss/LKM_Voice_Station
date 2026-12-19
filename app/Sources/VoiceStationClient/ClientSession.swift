@@ -1242,6 +1242,25 @@ public final class ClientSession {
         send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive, responsive: responsive ? true : nil))
     }
 
+    /// Call on main before the first chunk from a restarted input timeline.
+    /// Flush both local recognition and the planner's partial audio, without
+    /// reopening a muted mic or clearing the conversation.
+    public func localInputDiscontinuity() {
+        guard let route = localRoute, live?.provider == route.rawValue, !localMuted, !closed, !stopped else { return }
+        if route == .planner {
+            // The service owns the recognizer on this route.
+            muteLocalLive(true)
+            muteLocalLive(false)
+        } else {
+            // An input glitch alone should not turn off screen following.
+            lastLocalPCM = nil
+            suppressingMic = false
+            replyDetector = LocalUtterance(fast: true)
+            dictation?.reset()
+            dictation?.prepare()
+        }
+    }
+
     /// Called only on the main queue. A local mic never falls through to
     /// sendAudio while the ownership or Live response is still pending.
     public func localLiveAudio(_ chunk: Data, seq: UInt32, capturedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -1251,8 +1270,7 @@ public final class ClientSession {
         if let last = lastLocalPCM, delayed || capturedAt - last >= 0.8 || capturedAt < last {
             // A suspended tap or congested UI must not splice a stale
             // command into the next utterance. Both routes discard PCM.
-            muteLocalLive(true)
-            muteLocalLive(false)
+            localInputDiscontinuity()
         }
         guard !delayed else { return }
         lastLocalPCM = capturedAt
@@ -1261,8 +1279,7 @@ public final class ClientSession {
             headphoneOutput = nil
             // Flush the partial utterance on both speech paths. Otherwise
             // words from two different routes can become a single request.
-            muteLocalLive(true)
-            muteLocalLive(false)
+            localInputDiscontinuity()
             events.outputChanged()
             return
         }
@@ -1657,7 +1674,7 @@ public final class ClientSession {
         case EventType.say:
             if let s = try? env.payload(SayEvent.self) {
                 say(s.text)
-                // Repeat and empty-history answers have no task.updated.
+                // Direct history answers have no task.updated.
                 // Only resume an existing, unexpired through-questions grant.
                 if s.local_answer == true, localRoute != nil {
                     if followPaused, followQuestion == nil, !planning {

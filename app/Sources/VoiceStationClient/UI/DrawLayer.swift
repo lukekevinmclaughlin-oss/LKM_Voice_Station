@@ -13,7 +13,7 @@ enum DrawMetrics {
     static let cardWidth: CGFloat = 260
     static let answerWidth: CGFloat = 380
     static let answerMaxHeight: CGFloat = 420
-    /// The Voice Station mark (a "VS" disc) that starts every label, pill and text,
+    /// The Halo mark that starts every label, pill and text,
     /// so no drawn word passes for the system's or another app's. Its width
     /// with the gap after it.
     static let mark: CGFloat = 14
@@ -291,7 +291,7 @@ enum DrawRenderer {
         }
         c.stroke(shape, with: .color(.white.opacity(0.85)), lineWidth: 1)
         var x = r.minX + 8
-        mark(at: CGPoint(x: x + DrawMetrics.mark / 2, y: r.midY), disc: .white, ink: color, in: &c)
+        mark(at: CGPoint(x: x + DrawMetrics.mark / 2, y: r.midY), in: &c)
         x += DrawMetrics.markSpan + 2
         if let icon {
             let img = c.resolve(Image(systemName: icon))
@@ -303,20 +303,17 @@ enum DrawRenderer {
     }
 
     static func text(_ s: String, at p: CGPoint, color: Color, in c: inout GraphicsContext) {
-        mark(at: CGPoint(x: p.x + DrawMetrics.mark / 2, y: p.y), disc: color, ink: .white, in: &c)
+        mark(at: CGPoint(x: p.x + DrawMetrics.mark / 2, y: p.y), in: &c)
         var l = c
         l.addFilter(.shadow(color: .black.opacity(0.55), radius: 2))
         l.draw(l.resolve(Text(s).font(Font(DrawMetrics.textFont)).foregroundColor(color)),
                at: CGPoint(x: p.x + DrawMetrics.markSpan, y: p.y), anchor: .leading)
     }
 
-    /// The Voice Station mark: a small disc with "VS", the same on every drawn word.
-    static func mark(at p: CGPoint, disc: Color, ink: Color, in c: inout GraphicsContext) {
+    static func mark(at p: CGPoint, in c: inout GraphicsContext) {
         let d = DrawMetrics.mark
         let r = CGRect(x: p.x - d / 2, y: p.y - d / 2, width: d, height: d)
-        c.fill(Path(ellipseIn: r), with: .color(disc))
-        let f = c.resolve(Text("VS").font(.system(size: 7.2, weight: .heavy, design: .rounded)).foregroundColor(ink))
-        c.draw(f, at: p)
+        c.withCGContext { HaloMark.draw(in: $0, rect: r) }
     }
 
     static func badge(_ item: DrawItem, in c: inout GraphicsContext, progress k: Double, reduce: Bool, bounds: CGRect? = nil) {
@@ -410,7 +407,10 @@ struct NoteCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 5) {
-                Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 11, weight: .semibold))
+                HaloMark(size: DrawMetrics.mark)
+                if let icon {
+                    Image(systemName: icon).foregroundStyle(accent).font(.system(size: 11, weight: .semibold))
+                }
                 Text("Voice Station").font(Theme.Typography.caption).foregroundStyle(Theme.Palette.ink3)
             }
             .frame(height: DrawMetrics.cardHeader - 4)
@@ -440,7 +440,10 @@ struct AnswerCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
             HStack(spacing: 6) {
-                Image(systemName: icon ?? "text.bubble.fill").foregroundStyle(accent).font(.system(size: 11.5, weight: .semibold))
+                HaloMark(size: DrawMetrics.mark)
+                if let icon {
+                    Image(systemName: icon).foregroundStyle(accent).font(.system(size: 11.5, weight: .semibold))
+                }
                 Text("Voice Station").font(Theme.Typography.caption).foregroundStyle(Theme.Palette.ink2)
                 Spacer()
                 // Plain SwiftUI taps (no AppKit buttons): the same in the panel and in offscreen renders.

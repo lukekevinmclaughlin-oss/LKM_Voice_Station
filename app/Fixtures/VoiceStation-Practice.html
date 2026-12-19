@@ -12,7 +12,7 @@ main{width:min(920px,92vw);margin:0 auto 60px}
 header,.row,.toolbar,.tools,.brand,.filters{display:flex;align-items:center;gap:14px}
 header{height:92px;border-bottom:1px solid #dfe4ef;justify-content:space-between}
 .brand{font-weight:680;gap:11px;letter-spacing:-.3px}
-.logo{background:#244ddd;color:white;width:36px;height:36px;border-radius:12px;display:grid;place-items:center}
+.logo{width:36px;height:36px;filter:drop-shadow(0 1px 2px #06153533)}
 h1{font-size:clamp(34px,5vw,47px);line-height:1.16;letter-spacing:-1.9px;margin:6px 0 12px}
 h2{font-size:18px;margin:0;font-weight:650;letter-spacing:-.25px}
 .eyebrow{margin-top:30px;text-transform:uppercase;letter-spacing:1.65px;font-size:12px;font-weight:750;color:#254abc}
@@ -51,7 +51,7 @@ li{margin:8px 0}
 <body>
 <main>
 <header>
-<div class="brand"><div class="logo"><svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><path stroke="currentColor" stroke-linecap="round" stroke-width="2.6" d="M5 12v4m6-10v16m6-13v10m6-7v4"/></svg></div>Voice Station</div>
+<div class="brand"><div class="logo"><svg width="36" height="36" viewBox="0 0 28 28" aria-hidden="true"><circle cx="14" cy="14" r="10.1" fill="none" stroke="#fff" stroke-width="4.65"/><circle cx="14" cy="14" r="10.1" fill="none" stroke="#174BFF" stroke-width="2.25"/><circle cx="14" cy="14" r="3.5" fill="#fff"/><circle cx="14" cy="14" r="2.3" fill="#174BFF"/></svg></div>Voice Station</div>
 <button id="reset">Reset practice</button>
 </header>
 <div class="eyebrow">Local Live practice</div>
@@ -88,6 +88,7 @@ li{margin:8px 0}
 <li>Show this page to your local vision model in <strong>Guide</strong>. Ask “Where do I search for a project?” Look for a pointer or explanation.</li>
 <li>Mute with <strong>⌘D</strong> in the bar. Type “Which one is about packaging?” The answer should be Orchard.</li>
 <li>In the Live-Guide build, ask “Where is Bluebird?” Look for a brief highlight. Then star Bluebird yourself and immediately ask “What just changed on the screen?”</li>
+<li>In <strong>Fast</strong> Guide, ask “Which filter is selected?” Switch to <strong>Starred</strong> and ask “And now?” Switch back to <strong>All projects</strong> and ask “How about now?”</li>
 <li>To test controls, reset practice and select an acting mode with this browser as the target. Ask “Star the Bluebird project.” Check for the gold star. Then ask “Show only starred projects.”</li>
 <li>Choose <strong>Stop</strong> in Voice Station and <strong>Reset practice</strong> here.</li>
 </ol>

@@ -3,6 +3,7 @@
 import asyncio
 import json
 import math
+import re
 import struct
 import sys
 import time
@@ -276,11 +277,62 @@ def _missing_predecessor(history, first):
     return len(observations) == 1 and observations[0].isascii() and observations[0].isdecimal()
 
 
+_READING_VALUE = r"-?[0-9]{1,12}(?:\.[0-9]{1,6})?"
+_READING_KIND = r"number|value|score|price|total"
+
+
+def _known_reading(text: str, history, first) -> str | None:
+    """Reuse only unambiguous, already answered readings in this sharing scope."""
+    if not history or not instant.asks_for_recall(text):
+        return None
+    requested = re.search(rf"\b(first|initial|original|previous)\s+({_READING_KIND})[.?!]*$", text.strip(), re.I)
+    if not requested:
+        return None
+    position, kind = (part.casefold() for part in requested.groups())
+    if position != "previous":
+        if first:
+            question, answer = first
+            if (instant.asks_for_brief_reading(question) and re.search(rf"\b{kind}\b", question, re.I)
+                    and re.fullmatch(_READING_VALUE, answer)):
+                return answer
+        return None
+
+    # Only the immediately preceding, completed comparison qualifies.
+    # Require the service's ordered annotation as well as a literal pair
+    # or unqualified sentence. Never replay arbitrary model prose.
+    question, answer = history[-1]
+    prefix = "Screen change (older to newer): "
+    if not instant.asks_for_screen_change(question) or not answer.startswith(prefix):
+        return None
+    report, _, annotation = answer[len(prefix):].partition(" Previous value = ")
+    pair = _reported_transition(report)
+    if not pair or annotation != f"{pair[0]}. New value = {pair[1]}.":
+        return None
+    change = re.fullmatch(
+        rf"(?:the )?({_READING_KIND}) (?:changed|went|increased|decreased) from "
+        rf"{_READING_VALUE} to {_READING_VALUE}"
+        r"(?: and (?:the )?(?:background(?: colou?r)?|text colou?r|colou?r) "
+        r"(?:also )?(?:changed|went) from ([a-z]+) to ([a-z]+))?[.!]?", report, re.I
+    )
+    if change:
+        # A separate visual change does not qualify the numeric claim.
+        # Keep the suffix closed to real colour names, never arbitrary prose.
+        if change[2]:
+            from PIL.ImageColor import colormap
+
+            if any(name.casefold() not in colormap for name in change.groups()[1:]):
+                return None
+        return pair[0] if kind in (change[1].casefold(), "value") else None
+    if kind in ("number", "value") and re.fullmatch(
+        rf"{_READING_VALUE}(?:\s+to\s+|\s*→\s*){_READING_VALUE}[.!]?", report, re.I
+    ):
+        return pair[0]
+    return None
+
+
 def _reported_transition(answer: str):
     """Label one reported numerical transition without doing arithmetic or parsing arbitrary OCR."""
-    import re
-
-    value = r"-?[0-9]{1,12}(?:\.[0-9]{1,6})?"
+    value = _READING_VALUE
     match = re.search(rf"\bfrom ({value}) to ({value})(?=[.!?]?(?:\s|$))", answer, re.IGNORECASE)
     if not match:
         # Compact answers may omit "from". Only accept an entire ordered
@@ -912,6 +964,15 @@ class Session:
                         local_answer=True,
                     )
                 return
+            if (self.owner and self.mode == "guide" and self._local_fast and not self.turn_busy()
+                    and not self.frame_hold() and not self._pending_confirm_id):
+                reading = _known_reading(text, self.guide_history, self._first_exchange)
+                if reading is not None:
+                    self._repeat_answer = reading
+                    self.guide_history.append((text[:300], reading))
+                    del self.guide_history[:-LIVE_GUIDE_HISTORY]
+                    await self.emit("say", text=reading, local_answer=True)
+                    return
             # A current screenshot cannot establish what the user asked or
             # saw before this conversation. Don't infer a past observation
             # from the current pixels after a reset or missed first question.
@@ -1637,6 +1698,7 @@ class Session:
                     "\nFor follow-ups, previous means immediately before the most recent change. "
                     "First means the earliest observation. Do not mix them."
                 )
+            b.guide_history_hint = hint
             b.hints.append(hint)
             b.private_hints.append(hint)
         return b

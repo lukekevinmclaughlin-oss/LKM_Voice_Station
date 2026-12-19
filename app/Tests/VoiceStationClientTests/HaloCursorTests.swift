@@ -6,6 +6,26 @@ import Testing
 /// Check the visible pointer in addition to the model's target coordinates.
 @MainActor
 struct HaloCursorTests {
+    @Test func brandMarkUsesTheCursorRingAndDotAtEveryHeaderSize() throws {
+        for side in [16, 20, 24, 38] {
+            let size = CGSize(width: side, height: side)
+            let image = try #require(DrawShots.render(HaloMark(size: CGFloat(side)), size: size, scale: 2))
+            let bitmap = NSBitmapImageRep(cgImage: image)
+            func pixel(_ dx: Double) throws -> NSColor {
+                let x = Int(Double(side) * (1 + dx / 14))
+                return try #require(bitmap.colorAt(x: x, y: side)?.usingColorSpace(.sRGB))
+            }
+            for dx in [-10.1, 0, 10.1] {
+                let color = try pixel(dx)
+                #expect(color.alphaComponent > 0.9 && color.blueComponent > color.redComponent + 0.5)
+            }
+            for dx in [-6.0, 6.0] {
+                let gap = try pixel(dx)
+                #expect(gap.alphaComponent < 0.20)
+            }
+        }
+    }
+
     @Test func openRingAndFixedDotAcrossStates() throws {
         #expect(Theme.Buddy.tip == CGPoint(x: 14, y: 14))
         #expect(Theme.Buddy.tipToCenter == .zero)

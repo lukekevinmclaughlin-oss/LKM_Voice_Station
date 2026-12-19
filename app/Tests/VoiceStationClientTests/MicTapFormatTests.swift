@@ -26,6 +26,8 @@ import Testing
 
     @Test func aNewInputFormatDoesNotReuseThePreviousConverterOrItsTail() throws {
         let mic = MicStreamer()
+        var resets = 0
+        mic.onDiscontinuity = { resets += 1 }
         var received = [Data]()
         mic.onChunk = { received.append($0) }
         for (rate, channels, duration, level) in [(48_000.0, 1, 0.02, Float(0.25)),
@@ -39,6 +41,7 @@ import Testing
             }
             for _ in 0..<(channels == 1 ? 1 : 8) { mic.handle(buf) }
         }
+        #expect(resets == 1)
         #expect(received.count >= 3)
         #expect(received.allSatisfy { $0 == Data(count: 1920) })
     }
@@ -56,5 +59,36 @@ import Testing
         let samples = try #require(PCMConverter(from: tap)).convert(input)
         #expect(samples.count >= 960)  // at least one 40 ms packet at 24 kHz
         #expect(AudioLevel.rms(samples) > 0.1)
+    }
+}
+
+extension MicTapFormatTests {
+    @Test func sampleClockGapsDiscardPartialPCMBeforeEmittingNewAudio() throws {
+        let fmt = try format(48_000, 1)
+        let tap = MicrophoneTap(converter: nil, filterRumble: false, processing: false)
+        var events = [String]()
+        func feed(_ time: Int64?, _ length: UInt32, _ level: Float = 0) throws {
+            let buffer = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: length))
+            buffer.frameLength = length
+            let data = try #require(buffer.floatChannelData)
+            for i in 0..<Int(length) { data[0][i] = level }
+            tap.receive(buffer, sampleTime: time, discontinuity: { events.append("reset") }, level: nil) {
+                events.append($0 == Data(count: 1920) ? "silence" : "audio")
+            }
+        }
+        try feed(0, 960, 0.6)
+        try feed(9_600, 4_800)
+        #expect(events == ["reset", "silence", "silence"])
+        events.removeAll()
+        try feed(14_401, 960)
+        try feed(nil, 960)
+        try feed(92_000, 960)
+        #expect(!events.contains("reset"))
+        events.removeAll()
+        try feed(0, 960, 0.6)
+        #expect(events == ["reset"])
+        #expect(tap.finish() != nil)
+        try feed(50_000, 4_800)
+        #expect(events == ["reset"] && tap.finish() == nil)
     }
 }

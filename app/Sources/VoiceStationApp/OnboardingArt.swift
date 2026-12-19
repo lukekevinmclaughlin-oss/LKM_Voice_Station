@@ -135,7 +135,7 @@ struct PermissionsArt: View {
     }
 }
 
-/// The practice directory with the cobalt Drop doing the search (first try).
+/// The practice directory with Halo doing the search (first try).
 struct PracticeStage: View {
     let phase: GuidePhase
 

@@ -77,7 +77,9 @@ for a directly loaded model.
   Local Live reduces steady hum on the microphone path unless macOS voice
   processing is active. In Guide on macOS 26 or later, an installed Apple
   SpeechTranscriber language model can recheck a whole utterance after a
-  noisy or incomplete recognition. No speech pack is downloaded by the app.
+  noisy or incomplete recognition. In moderate noise, Fast Guide allows up
+  to 160 ms longer for soft endings. It asks for a second reading in this
+  range only when the stream has heard words. The app downloads no speech pack.
   When the on-device recognizer receives mostly loud
   audio for six seconds without recognizing words, the bar suggests moving
   closer. To check the levels, stop Live and open **Settings → Voice →
@@ -126,16 +128,27 @@ for a directly loaded model.
   On macOS, if each screen shows a single standalone number, Apple Vision can also
   show **Quick read** for one to three views before Qwen answers. In Fast mode,
   ask “What number do you see?” for a single view. With neural speech enabled,
-  the app can prepare the audio for a single numeric estimate in parallel.
-  It only plays that audio if the same task returns exactly those digits.
-  Check the original values before relying
+  the app can prepare speech for a single number or a change between two
+  numbers while the model checks the images. Playback waits for a matching
+  final answer from the same task. Check the original values before relying
   on an answer. Busy screens, OCR errors and model errors can affect results.
+- In **Fast** Local Live Guide, ask “Which filter is selected?” Switch filters
+  and ask “And now?” or “How about this one?” to read the new selection.
+  Consecutive follow-ups work for short readings such as a number, price
+  or active tab. After a different request, name the detail again. Ask
+  “What did I ask you first?” to recall the question itself.
+- Fast Guide can repeat an exact first numeric reading or the earlier value
+  from an unambiguous change it just reported. It uses the completed answer,
+  preserving signs, decimals and leading zeros. This does not recheck what
+  was on screen. Use **Start fresh conversation** to clear the readings.
 - In **Guide**, the bar can show the first words of the local model’s answer as
   it writes. A trailing ellipsis marks a draft. Only complete lines can be spoken.
   The bar menu shows times from task activation to the first words, when available,
   and the first complete answer. Both exclude speech recognition and speaker startup.
   A separate reading times the start of neural playback. After three answers, the
   menu also shows the median for up to 20 recent answers in the current session.
+- If the microphone changes format or its sample clock jumps, Local Live
+  drops unfinished speech. Repeat the whole question after a dropout.
 - **Command–D** mutes or resumes. You can still type while muted. **Stop** ends Live
   and cancels work. The idle unload timer resumes after Live ends. Leaving the bar
   minimised can keep the mic active.

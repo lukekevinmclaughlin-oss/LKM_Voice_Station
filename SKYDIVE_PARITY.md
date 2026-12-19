@@ -1,6 +1,6 @@
 # Voice Station desktop feature coverage
 
-**19 December 2026 · Apple silicon build 0.3.0**
+**20 December 2026 · Apple silicon build 0.3.0**
 
 The reference is the public [Skydive product overview](https://openai.com/index/meet-skydive/),
 [desktop guide](https://help.openai.com/en/articles/20001745-using-skydive-on-mac-and-windows)
@@ -10,10 +10,10 @@ Exact visual matching, live model quality and speed equivalence remain unverifie
 
 ## Getting started
 
-Open **Live-Conversation-v4/VoiceStation.app** from the delivered files on the development Mac.
+Open **Live-Conversation-v6/VoiceStation.app** from the delivered files on the development Mac.
 If you have the earlier version open, quit that copy before opening this one.
-The local build uses the Mac's existing development identity. The Apple silicon disk
-image is separately signed ad hoc and lacks notarization. Gatekeeper can block it.
+The local build uses the Mac's existing development identity. This delivery
+contains a signed app for this Mac. It has not been notarized for distribution.
 
 Setup skips desktop sign-in checks. It offers local files, a custom API, manual providers
 and the Demo model. Existing provider credentials and sign-ins stay unchanged.
@@ -32,6 +32,10 @@ Voice → Live conversation** and use **Command–D** in the bar. Local Live use
 active local planner. Apple on-device recognition needs Speech Recognition permission
 and a supported language. You can also select a downloaded speech model or a local
 Whisper server.
+
+**Recognise Voice Station.** The app icon, window headers and annotation
+labels use Halo’s ring and centre dot. The idle menu bar uses the macOS
+tint. A running task or an open microphone adds a badge and uses cobalt.
 
 **Find the pointer.** Halo marks the target with a centre dot. It rests near
 the lower right of the main display by default. Click **Follow** beside the
@@ -132,13 +136,39 @@ Apple Vision can display the sequence before Qwen answers. The preview is tempor
 and unspoken. It can be wrong. In Fast mode, a broad two-screen comparison
 uses images up to 672 pixels on the long edge and only returns text. For a sequence
 or a “how much did the …” comparison, the latest image keeps its resolution and
-older views use up to 896 pixels. Fast uses up to 640 pixels for automatic
+older views use up to 896 pixels. For a broad comparison or automatic caption,
+Fast can focus both views on the same region if it includes every changed
+pixel plus a margin and reduces the combined preview area by at least 20%.
+This applies only to descriptive answers. Original frames stay in the
+session buffer. Fast uses up to 640 pixels for automatic
 descriptions. Choose Standard for fine detail.
+
+**Reading a changing selection.** In Fast Local Live Guide, ask “Which filter
+is selected?” Then change it and ask “And now?” The app uses the current
+image and the last explicit reading question, without the previous label.
+You can repeat this after another change. A different question, missing
+answer, capture hold or new sharing scope breaks this chain. These short
+follow-ups also work for simple readings such as “What number do you see?”
+They cannot replay an action. Use “What did I ask you first?” for recall.
+
+**Exact numeric recall.** In Fast Guide, “What was the previous number?”
+can use the earlier value in the last reported transition. The service
+requires a complete ordered pair or a simple statement of the change and
+a matching record of the values. A separate change between named colours
+can accompany that statement. “What was the first number?” can use
+the first answer if it was a single number and the question asked for
+one. This also covers matching prices, scores and totals. Other questions
+still use the model or the existing missing-history response. A direct
+reading is speech only. It never uses provisional OCR, reads a new screen
+or triggers a desktop command.
 
 **Microphone recovery.** Apple on-device speech adapts to steady background sound
 and keeps a short lead-in for soft starts. It allows a brief pause after an
 unfinished phrase such as “what number do”. A microphone format change rebuilds
-the converter and discards residual data from the old format. An idle Local Live mic that stops delivering buffers gets
+the converter and discards residual data from the old format. A sample gap
+of at least 120 ms or a clock reversal of more than 10 ms also discards
+partial speech, even if callbacks arrive on time. An idle Local Live mic
+that stops delivering buffers gets
 one restart attempt on the chosen input after three seconds. The original
 twelve-second stop deadline remains in effect. Quiet rooms still produce buffers.
 If speech resumes while the recognizer finishes the previous phrase, the app joins
@@ -147,7 +177,9 @@ With speakers, the start of playback also discards unfinished Apple dictation
 so that words from before and after the reply cannot form a new request.
 On macOS 26 or newer, if the selected language already has an Apple
 SpeechTranscriber model installed, Guide uses a longer pause in noisy rooms
-and can check the entire utterance on device. An empty recognition issues
+and can check the entire utterance on device. With moderate background sound,
+Fast Guide allows up to 160 ms longer for soft endings. It requests a second
+reading in this range only if the stream detected words. An empty recognition issues
 no request. Changing to an acting mode keeps the existing speech path.
 
 **Reading a response.** While a Local Live Guide answer is arriving, the bar
@@ -159,10 +191,12 @@ has a separate timing from task activation. After three answers, the menu shows
 a rolling median over at most 20 completed answer lines. These numbers stay in
 memory until you end or reset the conversation.
 
-For one clear number, the local neural voice can prepare audio while the
-model checks the image. Only an exact final value from the same task can
-release it. A changed answer is synthesized afresh. Stop, mute and privacy
-holds clear any prepared number.
+For one clear number or a pair of different numbers, the local neural
+voice can prepare audio while the model checks the images. The final
+answer must match the single reading exactly or the predicted sentence
+“The number changed from X to Y” with an optional final period. Reversals,
+qualifications and other wording get fresh audio. Stop, mute and privacy
+holds clear prepared readings. No provisional answer is played.
 
 **Quiet and noisy rooms.** Local Live filters low-frequency rumble and adjusts
 its speech threshold to the input. Audio gaps of 800 ms or more discard any
@@ -199,7 +233,7 @@ one of the four supported streaming protocols.
 | Takeover | Pending actions are cancelled. Use Continue to recheck the current screen. Stop ends the task and microphone. | Late batches are blocked until the pause arrives. Stop closes the session and both child processes. |
 | Settings | Custom instructions, action pacing, Live update frequency, focus, history, privacy, memory and provider settings. | Custom instructions, pacing, voice mode, private app, update frequency, focus, recent transcript and selected Live provider. Other planner settings use the existing configuration. |
 | Usage | Provider-reported tokens and frames when available. Optional time budgets for five-hour and weekly windows on this Mac. | Reported Live token totals when available. No cross-device allowance. |
-| Delivery | Development app and self-contained disk image. | [Source setup](clients/README.md#desktop-controls). Existing MSI and AppImage builds are for the CLI. |
+| Delivery | Development-signed app for this Mac. | [Source setup](clients/README.md#desktop-controls). Existing MSI and AppImage builds are for the CLI. |
 
 ## Behaviour to keep in mind
 
@@ -379,7 +413,19 @@ in each group. To generate these files locally with Bella, Fenrir, Sky and
 Heart, run `python3 scripts/live_speech_fixtures.py /path/to/VoiceStation.app /tmp/live-prompts`
 using a trusted package with the bundled voice and a new output directory.
 Use that directory with `--spoken-fixtures`. The generator does not open the mic.
+
+For a separate 12-turn conversation about the practice page, run the same
+generator with a new destination and `--practice`. Start the signed debug
+benchmark with `--fast --sustained --replay-fixtures --spoken-fixtures DIR`
+and `--practice-pages PAGES`. Use the 1024 × 810 renders described below for
+PAGES. This alternates four voices across project names, two directions
+of a filter change, follow-up readings and recall. It uses no mouse or
+keyboard actions.
+
 Use `--room-noise` for a repeatable challenge with two tones and broadband noise.
+Combine it with `--long-replay` for a 24-turn noise test. The benchmark logs
+`local history reply` when an answer came directly from memory. It applies
+the same answer checks to these replies and model replies.
 Run again with both `--room-noise` and `--unfiltered-replay` to bypass the spectral
 filter while keeping the high-pass filter. Both paths count every missed prompt.
 Replay measures the software path. It cannot measure the Mac’s acoustic input.

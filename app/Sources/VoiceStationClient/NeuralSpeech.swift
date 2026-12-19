@@ -124,8 +124,28 @@ struct SpokenReading: Equatable {
         self.value = value
     }
 
+    private init(from: SpokenReading, to: SpokenReading) {
+        task = from.task
+        value = "The number changed from \(from.value) to \(to.value)."
+    }
+
+    /// The local reader can provide two ordered estimates while the model
+    /// is still checking the images. Predict one exact sentence in memory.
+    /// No audio is queued for playback until the model supplies that line.
+    static func prediction(_ text: String, task: String) -> SpokenReading? {
+        guard text.utf8.count <= 45 else { return nil }
+        let parts = text.components(separatedBy: " → ")
+        if parts.count == 1 { return SpokenReading(text, task: task) }
+        guard parts.count == 2, let from = SpokenReading(parts[0], task: task),
+              let to = SpokenReading(parts[1], task: task), from != to else { return nil }
+        return SpokenReading(from: from, to: to)
+    }
+
     func matches(_ text: String, task: String?) -> Bool {
-        self.task == task && value == text
+        guard self.task == task else { return false }
+        // Only a generated sentence can end in a period. Single readings
+        // still require identical digits, signs and decimal punctuation.
+        return value == text || (value.last == "." && value.dropLast() == text)
     }
 }
 
@@ -157,6 +177,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     var isPreparing: Bool { !work.isEmpty }
 #if DEBUG
     public var playback: ((Bool) -> Void)?
+    public var predictionMatched: (() -> Void)?
     public var fallbackUsed: (() -> Void)?
 #endif
 
@@ -175,9 +196,9 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     // verifies the screen. No Phrase exists until say supplies a final.
     func prepareReading(_ text: String, task: String) {
         guard !isSpeaking, !isPreparing, !failedRender, !fallbackActive,
-              reading == nil, let candidate = SpokenReading(text, task: task) else { return }
+              reading == nil, let candidate = SpokenReading.prediction(text, task: task) else { return }
         reading = candidate
-        render(text)
+        render(candidate.value)
     }
 
     func discardReading() {
@@ -194,6 +215,9 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     func speak(_ text: String, task: String? = nil, didStart: (() -> Void)?) {
         if reading?.matches(text, task: task) == true {
             reading = nil
+#if DEBUG
+            predictionMatched?()
+#endif
             work.append(Phrase(text: text, last: true, didStart: didStart))
             playReady() // An in-flight render will call playReady on completion.
             return

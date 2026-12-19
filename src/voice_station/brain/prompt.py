@@ -252,8 +252,8 @@ def _language_hint(language: str) -> str:
 
 def spoken_guide_prompt(language: str, *, recall: bool) -> str:
     source = (
-        "Use only conversation history. First means the original observation. "
-        "Previous means the FROM value of the last screen change, never its TO value. "
+        "Use only conversation history. For a question quote what the user asked, for an answer quote your reply. "
+        "For readings, first means the original observation and previous means the FROM value of the last change. "
         "If missing, say you don't know. "
         if recall
         else "Read the images in order. Use exact values. If unclear, say so. "

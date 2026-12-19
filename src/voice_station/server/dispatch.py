@@ -469,6 +469,9 @@ class SessionBrain(Brain):
             await s.emit("live.transcript", role="agent", text=text, final=False)
 
     _overview = False
+    _focused_pair = None
+    guide_history_hint: str | None = None
+    _refresh_question: str | None = None
 
     def refuses(self, cmd):
         # Comparison thumbnails have no desktop coordinates. Only text can
@@ -485,7 +488,7 @@ class SessionBrain(Brain):
         return image
 
     async def _prepare_images(self):
-        from .narration import preview
+        from .narration import focused_pair, preview
 
         s = self.executor.s
         if not (s.local_live and s._local_fast and self.cfg.guide and self.cfg.live_guide):
@@ -498,7 +501,7 @@ class SessionBrain(Brain):
 
             current = frames[-1]
             if (
-                not asks_for_overview(self.task)
+                not asks_for_overview(self._refresh_question or self.task)
                 or not current.meta.get("meta_received")
                 or current.meta.get("display") is None
                 or current.seq <= s.local_start_seq
@@ -524,6 +527,10 @@ class SessionBrain(Brain):
             # Keep full current detail for numbers, sequences and pointing.
             sources.append(frames[-1])
             limit = 576 if max(frames[-1].width, frames[-1].height) <= 1280 else 672
+            pair = await asyncio.to_thread(focused_pair, before, frames[-1], limit)
+            if pair:
+                self._focused_pair = (before, frames[-1], pair)
+                return
         large = [f for f in sources if max(f.width, f.height) > limit]
         if large:
             self._previews = await asyncio.to_thread(
@@ -580,10 +587,18 @@ class SessionBrain(Brain):
                         ))
                 return [self._prepared_image(first), self._prepared_image(earlier), current]
         if earlier is not None:
-            view = self._prepared_image(current)
+            # Crops only make sense as a pair. A replacement frame, even
+            # with identical geometry, must never inherit either crop.
+            focused = self._focused_pair
+            if focused and focused[0] is earlier and focused[1] is current:
+                previous, view = focused[2]
+                self.feedback.append("Both images show the same region of the screen.")
+            else:
+                previous, view = self._prepared_image(earlier), self._prepared_image(current)
             self._overview = view is not current
             response = (
-                "For a filtered list, name the remaining item and active filter. Describe visible changes briefly. Never infer deletion or clicks."
+                "Describe the change in up to 14 words. For a list name the current filter and visible items. "
+                "Never infer clicks or deletion."
                 if self._overview
                 else "Answer briefly. Give the requested difference or the old and new values in order."
                 if self._verbal_only
@@ -611,7 +626,7 @@ class SessionBrain(Brain):
                     s, earlier, current, readings=digits,
                     current=lambda: not self._draft_len and s.planning is self and not self._stopping(),
                 ))
-            return [self._prepared_image(earlier), view]
+            return [previous, view]
         self.feedback.append(
             "Only the current screen is available. Say you could not verify a recent change. Do not invent one."
         )
@@ -928,18 +943,31 @@ class SessionBrain(Brain):
 
             s = self.executor.s
             if s.local_live and s._local_fast and self.cfg.guide and s.mode == "guide":
-                self._recall_only = bool(
-                    instant.asks_for_recall(self.task) and s.guide_history
-                    and self.guide_epoch == s._guide_epoch and not s.frame_hold()
-                )
+                same_scope = self.guide_epoch == s._guide_epoch and not s.frame_hold()
+                self._recall_only = bool(same_scope and s.guide_history and instant.asks_for_recall(self.task))
+                if same_scope and not self.compare_recent_screen:
+                    self._refresh_question = instant.refreshed_reading(self.task, s.guide_history)
+                question = self._refresh_question or self.task
                 self._verbal_only = (
-                    self._recall_only or instant.asks_for_brief_reading(self.task)
-                    or instant.asks_for_overview(self.task) or self.compare_recent_screen
+                    self._recall_only or instant.asks_for_brief_reading(question)
+                    or instant.asks_for_overview(question) or self.compare_recent_screen
                 )
+                # Remove stale answers when reading a new selection, refreshing
+                # a value or when the sharing scope has changed since planning.
+                selection = instant.asks_for_selection(question)
+                if not same_scope or self._refresh_question or selection:
+                    self.hints = [h for h in self.hints if h is not self.guide_history_hint]
+                if self._refresh_question:
+                    hint = f"Read the CURRENT image again for this question: {question!r}"
+                    self.hints.append(hint)
+                    self.private_hints.append(hint)
+                if selection:
+                    self.feedback.append("Give only the currently active label. If unclear, say so.")
             if self.compare_recent_screen:
                 await asyncio.gather(self._check_numbers(), self._prepare_images())
-            elif self._verbal_only and instant.asks_for_brief_reading(self.task) and any(
-                word in self.task.casefold().split() for word in ("number", "price", "total", "score", "value")
+            elif self._verbal_only and instant.asks_for_brief_reading(self._refresh_question or self.task) and any(
+                word in (self._refresh_question or self.task).casefold().split()
+                for word in ("number", "price", "total", "score", "value")
             ):
                 await self._check_single_reading()
             elif self.executor.s._local_fast:
@@ -948,8 +976,10 @@ class SessionBrain(Brain):
             result = await super()._turn(turn)
         finally:
             self._previews = {}
+            self._focused_pair = None
             self._overview = False
             self._verbal_only = self._recall_only = False
+            self._refresh_question = None
             self._single_reading = None
             if self._reading:
                 self._reading.cancel()

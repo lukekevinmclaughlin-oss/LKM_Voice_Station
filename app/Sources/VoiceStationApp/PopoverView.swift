@@ -191,7 +191,7 @@ struct PopoverView: View {
     var header: some View {
         let tag = statusTagSpec
         return HStack(spacing: 8) {
-            DropMark(size: 20)
+            HaloMark(size: 20)
             Text("Voice Station").font(.system(size: 13.5, weight: .semibold)).foregroundStyle(P.ink)
             Spacer()
             StatusTag(text: tag.text, tone: tag.tone, showDot: true, pulsing: tag.pulsing)
