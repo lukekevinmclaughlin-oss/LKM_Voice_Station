@@ -173,7 +173,11 @@ public final class MicStreamer: MicrophoneStreaming {
             throw NSError(domain: "VoiceStation.Microphone", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "The microphone has no usable audio format."])
         }
-        converter = PCMConverter(from: fmt)
+        guard let fresh = PCMConverter(from: fmt) else {
+            throw NSError(domain: "VoiceStation.Microphone", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "The microphone format cannot be converted to speech audio."])
+        }
+        converter = fresh
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
         do {
             try engine.start()
@@ -206,7 +210,14 @@ public final class MicStreamer: MicrophoneStreaming {
 
     /// Public so tests can feed generated buffers without a microphone.
     public func handle(_ buf: AVAudioPCMBuffer) {
-        if converter == nil { converter = PCMConverter(from: buf.format) }
+        guard buf.frameLength > 0, buf.format.sampleRate.isFinite, buf.format.sampleRate > 0,
+              buf.format.channelCount > 0 else { return }
+        if converter?.converter.inputFormat != buf.format {
+            // A device can renegotiate its rate without stopping the tap.
+            // Never feed a stale converter or splice its tail into a new route.
+            converter = PCMConverter(from: buf.format)
+            chunker = PCMChunker()
+        }
         guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
         onLevel?(AudioLevel.level(samples))
         for c in chunker.push(samples) { onChunk?(c) }

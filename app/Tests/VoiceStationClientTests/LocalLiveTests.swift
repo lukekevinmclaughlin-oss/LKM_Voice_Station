@@ -36,6 +36,59 @@ import Testing
         }
     }
 
+    @Test func highGainInputCanFinishAndReopenAfterMultipleTurns() {
+        var vad = LocalUtterance(fast: true, allowSoftSpeech: true)
+        let floor = PCMChunker.littleEndian(Array(repeating: Int16(1600), count: 960)) // −26 dBFS
+        for _ in 0..<4 {
+            for _ in 0..<16 { _ = vad.append(floor) }
+            #expect(!vad.recording)
+            for _ in 0..<6 { _ = vad.append(voiced) }
+            #expect(vad.recording)
+            for _ in 0..<7 { #expect(vad.append(floor) == .waiting) }
+            guard case .speech = vad.append(floor) else { Issue.record("Hot mic missed the pause"); return }
+        }
+    }
+
+    @Test func steadyMicHumJustAboveTheThresholdDoesNotOpenAnEndlessRequest() {
+        var vad = LocalUtterance(fast: true, allowSoftSpeech: true)
+        let hum = PCMChunker.littleEndian(Array(repeating: Int16(185), count: 960)) // −44.96 dBFS
+        for _ in 0..<90 {
+            #expect(vad.append(hum) == .waiting)
+            #expect(!vad.recording)
+        }
+        for _ in 0..<4 { _ = vad.append(voiced) }
+        #expect(vad.recording)
+        for _ in 0..<7 { _ = vad.append(hum) }
+        guard case .speech = vad.append(hum) else { Issue.record("Missed speech above hum"); return }
+    }
+
+    @Test func quietFollowUpAfterLearningTheRoomStillNeedsVoicedAudio() {
+        let room = PCMChunker.littleEndian(Array(repeating: Int16(180), count: 960)) // −45.2 dBFS
+        let soft = PCMChunker.littleEndian(Array(repeating: Int16(520), count: 960)) // −36 dBFS
+        for ordinaryInput in [true, false] {
+            var vad = LocalUtterance(fast: true, allowSoftSpeech: ordinaryInput)
+            for _ in 0..<90 { _ = vad.append(room) }
+            #expect(!vad.recording)
+            for _ in 0..<2 { _ = vad.append(soft) }
+            _ = vad.append(room)
+            #expect(!vad.recording)
+            _ = vad.append(soft)
+            #expect(vad.recording == ordinaryInput)
+            for _ in 0..<7 { _ = vad.append(room) }
+            let end = vad.append(room)
+            if ordinaryInput {
+                guard case .speech = end else { Issue.record("Missed the soft phrase"); return }
+            } else { #expect(end == .waiting) }
+        }
+        var clicks = LocalUtterance(fast: true, allowSoftSpeech: true)
+        for _ in 0..<10 {
+            _ = clicks.append(voiced)
+            _ = clicks.append(silence)
+            _ = clicks.append(silence)
+            #expect(!clicks.recording)
+        }
+    }
+
     @Test func moderateSpeechInSteadyBackgroundHasAnEndpoint() {
         var vad = LocalUtterance(fast: false)
         let background = PCMChunker.littleEndian(Array(repeating: Int16(300), count: 960)) // −41 dBFS
@@ -97,8 +150,11 @@ import Testing
         s.startLive(provider: LocalLive.device.rawValue)
         phrase(s)
         #expect(recognizer.heard.isEmpty)
+        var ready = false
+        s.events.localSpeechReady = { ready = true }
         acknowledge(s)
-        try await Task.sleep(nanoseconds: 30_000_000)
+        for _ in 0..<200 where !ready { try await Task.sleep(nanoseconds: 5_000_000) }
+        try #require(ready)
         phrase(s)
         for _ in 0..<100 where sent.count < 2 { try await Task.sleep(nanoseconds: 5_000_000) }
         #expect(recognizer.heard.count == 1)
@@ -599,5 +655,34 @@ extension LocalLiveTests {
         #expect(previews.last == "" && drafts == ["The number rose"] && replies.isEmpty)
         s.escapePressed()
         #expect(s.executor.postedCount == 0)
+    }
+}
+
+extension LocalLiveTests {
+    @Test func unfinishedEnglishQuestionWaitsForContinuationAndRespectsMute() async throws {
+        let r = StreamingProbe()
+        let input = LocalDictation(r, locale: Locale(identifier: "en-US"), fast: true)
+        var heard: [String] = []
+        input.transcript = { heard.append($0) }
+        input.prepare()
+        try await Task.sleep(nanoseconds: 30_000_000)
+        func speak() {
+            for _ in 0..<6 { input.feed(voiced) }
+            for _ in 0..<9 { input.feed(silence) }
+        }
+        speak()
+        let first = try #require(r.streams.first)
+        first.report(.final("How do"))
+        #expect(heard.isEmpty)
+        speak()
+        let second = try #require(r.streams.last)
+        #expect(second.bytes.starts(with: first.bytes))
+        second.report(.final("How do I search?"))
+        #expect(heard == ["How do I search?"])
+        speak()
+        r.streams.last?.report(.final("What was the"))
+        input.reset()
+        try await Task.sleep(nanoseconds: 550_000_000)
+        #expect(heard == ["How do I search?"])
     }
 }

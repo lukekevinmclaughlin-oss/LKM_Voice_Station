@@ -425,7 +425,8 @@ struct PopoverView: View {
         HStack(spacing: 14) {
             Button("History", action: openHistory).buttonStyle(LinkButton(color: P.ink2))
             Button("Settings", action: openSettings).buttonStyle(LinkButton(color: P.ink2))
-            Spacer()
+            Spacer(minLength: 0)
+            CursorFollowToggle(isOn: $state.followCursor).foregroundStyle(P.ink2)
             Button("Quit") { NSApp.terminate(nil) }.buttonStyle(LinkButton(color: P.ink3))
         }
     }

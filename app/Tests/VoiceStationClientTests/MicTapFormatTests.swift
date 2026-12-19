@@ -24,6 +24,25 @@ import Testing
         #expect(MicStreamer.tapFormat(hardware: AVAudioFormat(), node: node) == node)
     }
 
+    @Test func aNewInputFormatDoesNotReuseThePreviousConverterOrItsTail() throws {
+        let mic = MicStreamer()
+        var received = [Data]()
+        mic.onChunk = { received.append($0) }
+        for (rate, channels, duration, level) in [(48_000.0, 1, 0.02, Float(0.25)),
+                                                   (44_100.0, 2, 0.02, Float.zero)] {
+            let fmt = try format(rate, AVAudioChannelCount(channels))
+            let buf = try #require(AVAudioPCMBuffer(pcmFormat: fmt, frameCapacity: AVAudioFrameCount(rate * duration)))
+            buf.frameLength = buf.frameCapacity
+            let data = try #require(buf.floatChannelData)
+            for c in 0..<channels {
+                for i in 0..<Int(buf.frameLength) { data[c][i] = level }
+            }
+            for _ in 0..<(channels == 1 ? 1 : 8) { mic.handle(buf) }
+        }
+        #expect(received.count >= 3)
+        #expect(received.allSatisfy { $0 == Data(count: 1920) })
+    }
+
     /// The chosen format feeds the converter: 48 kHz hardware PCM still
     /// comes out as 24 kHz mono PCM16.
     @Test(arguments: [44_100.0, 48_000.0, 96_000.0])

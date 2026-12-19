@@ -77,3 +77,24 @@ import Testing
         #expect(r.peak > 0.05, "peak \(r.peak): the audio is not silent")
     }
 }
+
+extension SpokenReplyTests {
+    @Test func automaticNeuralVoiceRespectsLanguageAndExplicitChoices() {
+        #expect(NaturalVoices.speaker(nil, language: "en-US") == 3)
+        #expect(NaturalVoices.speaker("", language: "en-GB") == 3)
+        #expect(NaturalVoices.speaker(nil, language: "de-DE") == nil)
+        #expect(NaturalVoices.speaker("com.apple.voice.compact.en-US.Samantha", language: "en-US") == nil)
+        #expect(NaturalVoices.speaker("kokoro.sky", language: "en-US") == 10)
+        #expect(NaturalVoices.speaker("kokoro.fenrir", language: "en-US") == 14)
+    }
+
+    @Test func phrasesPreserveNumbersAndBoundTheWorkPerRequest() {
+        #expect(NaturalVoices.phrases("   ").isEmpty)
+        let example = "The price is 42.50 euros. It went up by 3.25 euros."
+        #expect(NaturalVoices.phrases(example) == ["The price is 42.50 euros.", "It went up by 3.25 euros."])
+        let long = String(repeating: "A", count: 405)
+        let phrases = NaturalVoices.phrases(long)
+        #expect(phrases.count == 3 && phrases.allSatisfy { $0.count <= 170 })
+        #expect(phrases.joined() == long)
+    }
+}

@@ -34,6 +34,31 @@ struct DropMark: View {
     }
 }
 
+/// One preference for the setup window, task controls, bar and native menus.
+struct CursorFollowToggle: View {
+    static let title = "Follow my cursor"
+    static let hint = "When off, Halo rests near the bottom right of the main display between tasks."
+    @Binding var isOn: Bool
+    @Environment(\.onboardingStatic) private var isStatic
+
+    var body: some View {
+        let control = Toggle(Self.title, isOn: $isOn)
+        Group {
+            if isStatic {
+                // The onboarding image renderer cannot draw AppKit switches.
+                control.toggleStyle(CanopySwitch())
+            } else {
+                control.toggleStyle(.switch).controlSize(.small)
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .tint(P.action)
+        .fixedSize()
+        .help(Self.hint)
+        .accessibilityHint(Self.hint)
+    }
+}
+
 /// Bordered status tag matching AI Station Alpha's `.tag`:
 /// label + 1 px status border on clean surface, never a pastel wash.
 struct StatusTag: View {

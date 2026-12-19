@@ -253,11 +253,11 @@ struct SettingsView: View {
                         Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                     }
                 }
-                StationFieldRow(label: "Show the companion overlay", help: "Displays the floating pointer and status pill while active.") {
+                StationFieldRow(label: "Show the companion overlay", help: "Halo marks the target with a ring and centre dot. The status pill shows what Voice Station is doing.") {
                     Toggle("", isOn: $state.showBuddy).labelsHidden().accessibilityLabel("Show the buddy")
                 }
-                StationFieldRow(label: "Follow my cursor when idle", help: "Rests quietly near your pointer when ready.", divider: false) {
-                    Toggle("", isOn: $state.followCursor).labelsHidden().accessibilityLabel("Follow my cursor when idle")
+                StationFieldRow(label: CursorFollowToggle.title, help: CursorFollowToggle.hint, divider: false) {
+                    Toggle("", isOn: $state.followCursor).labelsHidden().accessibilityLabel(CursorFollowToggle.title)
                 }
             }
 
@@ -626,10 +626,19 @@ struct SettingsView: View {
                 }
                 StationFieldRow(label: "Voice") {
                     Picker("", selection: $state.voiceName) {
-                        Text("Default").tag("")
                         if state.replyEngine == .system {
+                            Text("Auto · " + NaturalVoices.defaultName).tag("")
+                            if NaturalVoices.available {
+                                Section("Neural · English (US)") {
+                                    ForEach(NaturalVoices.options, id: \.id) { voice in
+                                        Text(voice.name + " · Neural").tag(voice.id)
+                                    }
+                                }
+                                Divider()
+                            }
                             ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
                         } else {
+                            Text("Default").tag("")
                             ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
                         }
                     }

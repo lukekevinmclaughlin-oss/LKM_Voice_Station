@@ -1,0 +1,224 @@
+import AVFoundation
+import Darwin
+import Foundation
+
+/// A bundled, network-free voice. The worker keeps the weights warm across
+/// turns. Its stdin and stdout are private pipes, never a socket or a file.
+public enum NaturalVoices {
+    public static let options: [(id: String, name: String, speaker: Int)] = [
+        ("kokoro.heart", "Heart", 3), ("kokoro.bella", "Bella", 2),
+        ("kokoro.sky", "Sky", 10), ("kokoro.fenrir", "Fenrir", 14)
+    ]
+
+    static var root: URL? {
+        guard let brain = Bundle.main.resourceURL?.appendingPathComponent("brain"),
+              FileManager.default.isExecutableFile(atPath: brain.appendingPathComponent("python/bin/python3").path),
+              ["voice_worker.py", "model.onnx", "voices.bin", "tokens.txt"].allSatisfy({
+                  FileManager.default.isReadableFile(atPath: brain.appendingPathComponent("kokoro/" + $0).path)
+              }) else { return nil }
+        return brain
+    }
+
+    public static var available: Bool { root != nil }
+    public static var defaultName: String {
+        if available, speaker(nil, language: AVSpeechSynthesisVoice.currentLanguageCode()) != nil { return "Heart · Neural" }
+        return SystemSpeech.preferredVoice?.name ?? "System"
+    }
+
+    static func speaker(_ choice: String?, language: String) -> Int? {
+        if let choice, !choice.isEmpty { return options.first { $0.id == choice }?.speaker }
+        return language.lowercased().split(separator: "-").first == "en" ? 3 : nil
+    }
+
+    static func phrases(_ text: String) -> [String] {
+        var rest = text.trimmingCharacters(in: .whitespacesAndNewlines)[...]
+        var result: [String] = []
+        while !rest.isEmpty {
+            let prefix = rest.prefix(170)
+            var cut = prefix.endIndex
+            if let end = prefix.indices.first(where: { index in
+                let after = rest.index(after: index)
+                return ".!?".contains(rest[index]) && after < rest.endIndex && rest[after].isWhitespace
+                    && rest.distance(from: rest.startIndex, to: index) >= 12
+            }) {
+                cut = rest.index(after: end)
+            } else if prefix.endIndex != rest.endIndex, let space = prefix.lastIndex(where: { $0.isWhitespace }) {
+                cut = space
+            }
+            result.append(String(rest[..<cut]))
+            rest = rest[cut...].drop(while: { $0.isWhitespace })
+        }
+        return result
+    }
+}
+
+private final class VoiceWorker {
+    let process = Process()
+    let input = Pipe()
+    let output = Pipe()
+    init(root: URL) throws {
+        process.executableURL = root.appendingPathComponent("python/bin/python3")
+        process.arguments = ["-I", "-B", root.appendingPathComponent("kokoro/voice_worker.py").path]
+        process.environment = ["PATH": "/usr/bin:/bin"]
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.qualityOfService = .userInitiated
+        _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+        try process.run()
+    }
+
+    func close() {
+        try? input.fileHandleForWriting.close()
+        if process.isRunning { process.terminate() }
+    }
+
+    deinit { close() }
+
+    // The serial queue calls this away from the mic and UI threads.
+    func render(_ request: Data) -> Data? {
+        func read(_ count: Int) -> Data? {
+            var bytes = Data()
+            while bytes.count < count {
+                guard let part = try? output.fileHandleForReading.read(upToCount: count - bytes.count),
+                      !part.isEmpty else { return nil }
+                bytes.append(part)
+            }
+            return bytes
+        }
+        do { try input.fileHandleForWriting.write(contentsOf: request) } catch { return nil }
+        guard let header = read(4) else { return nil }
+        let count = header.reduce(0) { ($0 << 8) | Int($1) }
+        guard (45...4_400_000).contains(count), let data = read(count), data.starts(with: "RIFF".utf8) else { return nil }
+        return data
+    }
+}
+
+/// All queue state and playback live on main. A stopped generation cannot
+/// begin playback even if the worker has already sent the whole reply.
+public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDelegate {
+    public let name = "kokoro"
+    private let root: URL
+    private let speaker: Int
+    private let speed: Double
+    private let fallback: SystemSpeech
+    private var worker: VoiceWorker?
+    private var player: AVAudioPlayer?
+    private struct Phrase {
+        let text: String
+        let last: Bool
+    }
+    private var work: [Phrase] = []
+    private var buffered: Data?
+    private var lastPhrase = false
+    private var failedRender = false
+    private var generation = 0
+    private var pending: UUID?
+    private var fallbackActive = false
+    private let queue = DispatchQueue(label: "VoiceStation.neural", qos: .userInitiated)
+    var isSpeaking: Bool { player != nil || fallback.isSpeaking }
+#if DEBUG
+    public var playback: ((Bool) -> Void)?
+    public var fallbackUsed: (() -> Void)?
+#endif
+
+    init(root: URL, speaker: Int, rate: Double, fallback: SystemSpeech) {
+        self.root = root
+        self.speaker = speaker
+        self.speed = 0.6 + min(1, max(0, rate)) * 0.8
+        self.fallback = fallback
+        super.init()
+        worker = try? VoiceWorker(root: root)
+    }
+
+    public func speak(_ text: String) {
+        let phrases = NaturalVoices.phrases(text)
+        guard !phrases.isEmpty else { return }
+        if fallbackActive { fallback.speak(text); return }
+        for (index, phrase) in phrases.enumerated() {
+            work.append(Phrase(text: phrase, last: index == phrases.count - 1))
+        }
+        renderNext()
+    }
+
+    public func stop() {
+        generation &+= 1
+        work.removeAll()
+        buffered = nil
+        failedRender = false
+        if pending != nil { worker?.close(); worker = nil }
+        pending = nil
+        player?.stop()
+        player = nil
+        fallback.stop()
+        fallbackActive = false
+    }
+
+    private func renderNext() {
+        guard pending == nil, buffered == nil, !failedRender, let text = work.first?.text else { return }
+        if worker == nil { worker = try? VoiceWorker(root: root) }
+        guard let worker, var request = try? JSONSerialization.data(withJSONObject: [
+            "text": text, "speaker": speaker, "speed": speed
+        ]) else { fail(); return }
+        request.append(10)
+        let token = UUID(), current = generation
+        pending = token
+        queue.async { [weak self, request] in
+            let data = worker.render(request)
+            DispatchQueue.main.async {
+                guard let self, self.generation == current, self.pending == token else { return }
+                self.pending = nil
+                guard let data else { self.fail(); return }
+                self.buffered = data
+                self.playReady()
+            }
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now()+30) { [weak self] in
+            guard let self, self.pending == token else { return }
+            self.fail()
+        }
+    }
+
+    private func playReady() {
+        guard player == nil, let data = buffered, let phrase = work.first else { return }
+        buffered = nil
+        guard let sound = try? AVAudioPlayer(data: data, fileTypeHint: AVFileType.wav.rawValue) else {
+            fail()
+            return
+        }
+        sound.delegate = self
+        player = sound
+        guard sound.play() else { player = nil; fail(); return }
+        lastPhrase = phrase.last
+        work.removeFirst()
+#if DEBUG
+        playback?(true)
+#endif
+        // At most one phrase ahead. Avoid a full synthesis pause between
+        // sentences without queuing an entire long answer as audio.
+        renderNext()
+    }
+
+    private func fail() {
+        pending = nil
+        worker?.close()
+        worker = nil
+        failedRender = true
+        guard player == nil else { return }
+        fallbackActive = true
+#if DEBUG
+        fallbackUsed?()
+#endif
+        for line in work { fallback.speak(line.text) }
+        work.removeAll()
+    }
+
+    public func audioPlayerDidFinishPlaying(_ sound: AVAudioPlayer, successfully flag: Bool) {
+        guard player === sound else { return }
+        player = nil
+#if DEBUG
+        if lastPhrase { playback?(false) }
+#endif
+        if failedRender { fail() } else { playReady() }
+    }
+}

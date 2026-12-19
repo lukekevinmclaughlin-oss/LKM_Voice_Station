@@ -167,6 +167,7 @@ enum Shots {
             sample.tasks = []
             sample.status = .connected
             sample.mode = .background
+            sample.followCursor = name == "bar-follow"
             if name == "local-caption" {
                 sample.localPreview = "Where do I change the font?"
             }
@@ -193,6 +194,7 @@ enum Shots {
             ("setup-sources", AnyView(OnboardingModelSources(state: state).environment(\.onboardingStatic, true)
                 .padding(22).frame(width: 720).background(OB.surface)), CGSize(width: 720, height: 330)),
             barSample("bar", on: false, compact: false),
+            barSample("bar-follow", on: false, compact: false),
             barSample("listening", on: true, compact: false),
             barSample("compact", on: true, compact: true),
             barSample("local-caption", on: true, compact: false),

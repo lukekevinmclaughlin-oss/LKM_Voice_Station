@@ -493,7 +493,7 @@ final class AppState: ObservableObject {
     enum DemoState: Equatable { case idle, running, done(planned: Int, said: String), failed(String) }
 
     let defaults: UserDefaults
-    let overlay = OverlayController()
+    let overlay = OverlayController(parkWhenNotFollowing: true)
     let brain = BrainProcess()
     /// Keychain read for the brain we start; `--self-test` reads nothing.
     var brainKeys: ([String]) -> [String: String] = { KeychainStore.keys(for: $0) }
@@ -633,7 +633,7 @@ final class AppState: ObservableObject {
         let storedCountdown = d.object(forKey: "countdown") as? Int ?? 3
         countdown = min(10, max(1, storedCountdown))
         showBuddy = d.object(forKey: "showBuddy") as? Bool ?? true
-        followCursor = d.object(forKey: "followCursor") as? Bool ?? true
+        followCursor = d.bool(forKey: "followCursor")
         speed = d.object(forKey: "speed") as? Double ?? 0.5
         letModelSeeVoiceStation = d.bool(forKey: "seeVoiceStation")
         drawingOn = d.object(forKey: "drawingOn") as? Bool ?? true
@@ -679,7 +679,10 @@ final class AppState: ObservableObject {
             d.removeObject(forKey: "disclosureAccepted")
         }
         if talkMoved { talkMovedNote = SystemShortcuts.movedNote() }
-        Theme.Buddy.speed = cursorSpeed  // didSet does not run in init
+        // didSet does not run during initialisation.
+        overlay.model.visible = showBuddy
+        overlay.model.followPointer = followCursor
+        Theme.Buddy.speed = cursorSpeed
         Theme.accent = accent
         overlay.drawing.setVisibleToModel(drawingsVisible)
         if !drawingOn { overlay.drawing.store.setPaused(true) }

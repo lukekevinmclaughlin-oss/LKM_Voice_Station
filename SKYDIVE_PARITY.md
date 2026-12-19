@@ -10,7 +10,7 @@ Exact visual matching, live model quality and speed equivalence remain unverifie
 
 ## Getting started
 
-Open **Live-Follow/VoiceStation.app** from the delivered files on the development Mac.
+Open **Live-Halo-Controls/VoiceStation.app** from the delivered files on the development Mac.
 If you have the earlier version open, quit that copy before opening this one.
 The local build uses the Mac's existing development identity. The Apple silicon disk
 image is separately signed ad hoc and lacks notarization. Gatekeeper can block it.
@@ -31,7 +31,26 @@ Choose **Start Local Live** beside the loaded model. Alternatively select **Sett
 Voice → Live conversation** and use **Command–D** in the bar. Local Live uses the
 active local planner. Apple on-device recognition needs Speech Recognition permission
 and a supported language. You can also select a downloaded speech model or a local
-Whisper server. Turn on **Speak replies** for the system voice.
+Whisper server.
+
+**Find the pointer.** Halo marks the target with a centre dot. It rests near
+the lower right of the main display by default. Click **Follow** beside the
+microphone or right-click the menu-bar icon and choose **Follow my cursor**.
+Setup, Task details and General settings share that switch. A saved choice
+survives a restart. To hide Halo, turn off **Settings → General → Show the
+companion overlay**.
+
+**Hear a reply.** In **Settings → Voice**, enable **Speak replies** and use
+**On this Mac**. On English systems, **Auto · Heart · Neural** uses the bundled
+Heart voice. Try **Play a test reply** or switch to Bella, Sky or Fenrir.
+Explicit choices and quiet sessions still apply. The local voices require no key
+or network. Automatic selection uses an installed macOS voice for other languages.
+An installed voice also takes over if neural speech is unavailable.
+
+**Continue a conversation.** Ask “What was the previous number?” after a screen
+change, then “What was the very first number?” Local Live in Guide uses up to 12
+recent exchanges within 3,600 characters for follow-ups. Screen comparisons skip
+that context. Stopping Local Live clears the buffer.
 
 Try “Where is the search field?” in Guide. Apple on-device speech can preview the
 words in the bar as you talk. Wait for “Preparing speech…” to clear, then pause
@@ -98,10 +117,16 @@ receives only the current screen and is asked to say that it cannot verify a cha
 
 **Quick read.** When two or three views each contain just one clear number,
 Apple Vision can display the sequence before Qwen answers. The preview is temporary
-and unspoken. It can be wrong. In Fast mode, earlier images for a comparison
-have a maximum long edge of 896 pixels. The latest image stays at capture resolution.
+and unspoken. It can be wrong. In Fast mode, a broad two-screen comparison
+uses images up to 672 pixels on the long edge and only returns text. For a sequence
+or a “how much did the …” comparison, the latest image keeps its resolution and
+older views use up to 896 pixels. Fast uses up to 640 pixels for automatic
+descriptions. Choose Standard for fine detail.
 
-**Microphone recovery.** An idle Local Live mic that stops delivering buffers gets
+**Microphone recovery.** Apple on-device speech adapts to steady background sound
+and keeps a short lead-in for soft starts. It allows a brief pause after an
+unfinished phrase such as “what number do”. A microphone format change rebuilds
+the converter and discards residual data from the old format. An idle Local Live mic that stops delivering buffers gets
 one restart attempt on the chosen input after three seconds. The original
 twelve-second stop deadline remains in effect. Quiet rooms still produce buffers.
 If speech resumes while the recognizer finishes the previous phrase, the app joins
@@ -130,9 +155,9 @@ one of the four supported streaming protocols.
 | Floating bar | SwiftUI in a nonactivating AppKit panel. Drag the rim to a top corner or centre. Hover to expand. The menu bar and shortcut toggle visibility. An optional Dock icon includes models, settings and stop controls. | Qt bar, three positions, compact mode, vector microphone and send controls, tray menu where available. |
 | Keyboard | Fresh installs prefer Control–Space for the bar. Existing bindings stay. Command–D operates voice in the bar. Practice and Settings can remap the open shortcut. | Ctrl+D in the bar. Windows requests Ctrl+Shift+Space globally. Linux uses the tray and an in-app shortcut. Wayland stop support depends on the portal. |
 | Asking and correcting | Speak or type, send an update while working, and type a follow-up while Live is muted. | Same conversation and steering protocol via a Rust client with a local service started by the bar. |
-| Audio | One request, hold to talk, wake phrase, open microphone, Live, captions, spoken responses and audio device selection. Local Live with a loaded model or a loopback server, on-device recognition and system speech. | One request, wake phrase, open microphone, Live, captions and streamed hosted replies using the default devices. Local Live uses the configured local planner and speech model with written replies. |
+| Audio | One request, hold to talk, wake phrase, open microphone, Live, captions, spoken responses and audio device selection. Local Live with a loaded model or a loopback server, on-device recognition and offline neural English or installed system voices. | One request, wake phrase, open microphone, Live, captions and streamed hosted replies using the default devices. Local Live uses the configured local planner and speech model with written replies. |
 | Local Live screen changes | In Guide, follow changes for up to two minutes, compare up to three views, or watch for one label for up to 45 seconds. Quick read can preview single numbers. | The macOS label watch uses Apple Vision. |
-| Visual guidance | Animated pointer, labels, shapes, steps, notes and answer cards. Hover to dismiss a drawing or clear the layer. | Click-through overlays for full-display sessions. No private-window drawing layer or individual hover controls. |
+| Visual guidance | Halo cursor with a centred dot and a transparent ring interior, labels, shapes, steps, notes and answer cards. Hover to dismiss a drawing or clear the layer. | Click-through overlays for full-display sessions. No private-window drawing layer or individual hover controls. |
 | Control | Guide, dry run, background operation and permission-gated Drive. Tested Guide and Background in a real macOS fixture. | Interactive Drive consent and action confirmation. Headless Drive is refused. Background needs a named target. App and folder launching remains limited. |
 | Takeover | Pending actions are cancelled. Use Continue to recheck the current screen. Stop ends the task and microphone. | Late batches are blocked until the pause arrives. Stop closes the session and both child processes. |
 | Settings | Custom instructions, action pacing, Live update frequency, focus, history, privacy, memory and provider settings. | Custom instructions, pacing, voice mode, private app, update frequency, focus, recent transcript and selected Live provider. Other planner settings use the existing configuration. |
@@ -149,7 +174,7 @@ one of the four supported streaming protocols.
   user request for up to two minutes. It asks for a fresh observation and does not replay
   a queue of clicks. Always check the outcome of an irreversible action.
 - Adaptive and Fast change hosted screen cadence. In Local Live, Fast shortens the pause
-  that ends an utterance and reduces the size of earlier views and automatic caption images. Deliberate,
+  that ends an utterance and reduces the size of comparison and automatic caption images. Deliberate,
   Balanced and Fast independently adjust spacing between actions. None changes a provider's
   inference tier. Starting before the end of speech depends on the chosen backend.
 - User-defined Live time limits are off by default. When enabled they include muted time. Halfway review
@@ -160,13 +185,15 @@ one of the four supported streaming protocols.
 
 ## Verification
 
+The table includes results from earlier builds. The latest batch covered macOS, Local Live, packaged speech and the affected Python features.
+
 | Check | Result |
 |---|---|
-| Swift | 768 passed in the default run with the practice fixture. Six tests were skipped. Four of those passed in a separate run against native macOS windows. Two opt-in Keychain tests remain skipped. |
-| Python | 5,107 passed and 45 skipped across the main run, a separate long timing test and subsequent focused runs. The final targeted run passed 548 tests with one skip. Ruff passed. |
+| Swift | 781 passed in the default run with the practice fixture. Six tests were skipped. Four of those passed in a separate run against native macOS windows. Two opt-in Keychain tests remain skipped. |
+| Python | 1,129 passed and two skipped across the current focused runs. Ruff passed. The previous broader runs recorded 5,107 passes and 45 skips. |
 | Local GGUF | The app scanner paired a two-part Qwen model with its vision file. The local server returned the search term and four button labels from a sample image. Cancellation and authenticated listing also passed. |
-| Local Live | Two final speaker-to-microphone runs tested Fast and Standard modes. Both answered aloud before and after a mute cycle. The first question matched exactly each time and the second had a one-word substitution each time. |
-| Image comparisons | 48 of 54 numeric checks and 18 of 18 automatic captions passed across nine runs. The last six runs passed all 36 numeric checks, including three views in order and an increase of 150. Four questions needed keyboard retries. |
+| Local Live | All 12 questions in the last two six-turn runs matched exactly. All 12 answers passed the number or colour checks and played aloud. Earlier tests had microphone misses, including a failed session at high input levels. |
+| Earlier image comparisons | 48 of 54 numeric checks and 18 of 18 automatic captions passed across nine runs. The last six runs passed all 36 numeric checks, including three views in order and an increase of 150. Four questions needed keyboard retries. |
 | Live interruptions | Generated audio tested caption updates, early pause, whole-utterance retry, stale results after mute or Stop, and output changes. A simulated planner tried to click during a how-to turn. Only its explanation and pointer reached the client. A separate explicit request allowed the click. |
 | Custom APIs | Local test servers accepted an unlisted model and image and returned streamed text in Chat Completions, Responses, Anthropic Messages and Gemini Native formats. |
 | Rust workspace | 328 passed across two runs, including the long backtracking check. One timing test was ignored in the debug profile. The workspace formatting check flagged existing differences. The edited Rust files have the same formatting differences as before. |
@@ -174,6 +201,8 @@ one of the four supported streaming protocols.
 | Label recognition | Apple Vision located Bluebird on a practice page and skipped duplicate Star labels. Eight watches detected 675 appearing in a captured panel without starting a planner task. |
 | Screen comparison | Tests checked the two- and three-image requests, single-image follow-ups and rejection of expired or out-of-scope images. Repeated idle frames are skipped. A return to a previous value is preserved. |
 | Practice screen | On two offline 1024 × 810 browser renders, Qwen identified Orchard and the Starred filter with Bluebird. Fast and Standard modes also described the filtering and restoration automatically. |
+| Cursor controls | The status and Dock menus shared the saved Follow preference. Tests covered a parked start, resuming follow, guidance holds, display changes and cancelled previews. |
+| Halo cursor | Pixel checks verified the open ring and fixed centre dot in all eight states at 1× and 2×. A separate render tested the target on a display with a negative horizontal origin. The system mouse cursor is unchanged. |
 | Native macOS Guide | The pointer landed on the search field. The label appeared below the field and the outline surrounded it. The scripted click and typing never reached the app. |
 | Input safeguards | The client checks frame geometry again before sending queued input. Tests covered target changes, holds, stale drag destinations, and releasing held input. On a real fixture, the topmost menu and popover took priority, the password field was omitted, and suspending the app held capture. |
 | Native macOS Background | Entered “Jev” and pressed Search via Accessibility. Read back “Results for Jev”. Foreground app unchanged. |
@@ -188,72 +217,49 @@ The Linux cross-check excludes the optional PipeWire build. Screen guidance depe
 
 ## Local Live on Qwen
 
-The development-signed diagnostic used the installed Qwen4 35B A3B UD Q5_K_XL GGUF,
-its vision projector, llama.cpp and the bundled local service. ScreenCaptureKit
-captured the app’s own 512 × 288 panel. The Mac played synthetic speech through
-its speakers. Apple Speech processed the microphone input on device. The test
-kept no recording. The results below come from the diagnostic, separate from the
-release app.
+A development-signed diagnostic used the installed Qwen4 35B A3B UD Q5_K_XL GGUF,
+its vision projector, llama.cpp and the local service. ScreenCaptureKit captured a
+512 × 288 test panel. The Mac played six fixed questions through its speakers
+with the microphone open. Apple Speech recognised them on device. Heart spoke
+each reply. No microphone audio was saved. These were scripted questions. The runs preceded the Halo cursor change.
 
-The table covers the final Standard run. Model loading took 4.03 seconds and is
-excluded. For speech, timing starts when the Mac finished playing the question.
-For typing it starts when the client sent the request. **Quick read** is a local
-Apple Vision estimate. **Draft** is Qwen’s provisional text. **Answer** is the
-first complete line. **Voice** records the system speech start event.
+Each final run tested number and colour recognition, a two-image change from
+438 to 762, recall of the previous and first numbers, then a fresh reading of
+375. There were no keyboard retries. Times below start when the app accepted
+the transcript. They exclude speech recognition and model loading. **Answer**
+measures the first complete line. **Voice** measures the start of playback.
 
-| Request | Input | Quick read | Draft | Answer | Voice |
-|---|---|---:|---:|---:|---:|
-| Read 284 | Typed | — | 2.09 s | 2.14 s | — |
-| 438 → 762 | Spoken, exact | 1.29 s | 2.43 s | 3.00 s | 3.03 s |
-| 591 → 762 | Typed | 1.18 s | 1.99 s | 2.63 s | — |
-| 762 → 438 | Spoken, variant | 1.52 s | 2.50 s | 3.08 s | 3.08 s |
-| Increase of 150 | Typed | 0.65 s | 2.69 s | 3.19 s | — |
-| 410 → 762 → 230 | Typed | 0.63 s | 3.39 s | 4.32 s | — |
+| Mode | Exact prompts | Answers passed | Median answer | Median voice | Slowest voice |
+|---|---:|---:|---:|---:|---:|
+| Fast | 6/6 | 6/6 | 1.79 s | 3.29 s | 7.15 s |
+| Standard | 6/6 | 6/6 | 1.68 s | 2.67 s | 5.07 s |
 
-**Recognizing speech.** All nine attempts at “What changed on the screen?”
-matched exactly. After a mute cycle, all six attempts at “Compare this screen
-with the previous one” missed one word. Four strict checks retried by keyboard.
-The final two routing checks allowed “the screen” and “my screen” and both
-completed using speech alone. Those two transcripts still count as inexact.
-The test closed and reopened the microphone between questions. It did not
-exercise long, uninterrupted conversation with a person.
+**Timing.** Across both runs, the median answer took 1.77 seconds and the median
+voice start took 3.09 seconds. The longest waits came from the two-image answers.
+The longest gap between microphone buffers was 124 ms. The Fast run overlapped
+with packaging. Qwen became ready about 43 seconds into that run and about six
+seconds into Standard. Two runs cannot establish which mode is usually faster.
 
-**Time to hear a response.** With Fast enabled, playback started 4.02 and
-2.42 seconds after the two questions ended. With Standard, playback started at
-3.03 and 3.08 seconds. The matching transcripts and accepted variants arrived
-in 105 to 472 milliseconds in these two runs. Earlier spoken replies took as long
-as 8.46 seconds to start. Speed varied with system load and the model’s reply.
+**Earlier attempts.** Of 41 attempted spoken turns on earlier iterations, 26
+passed. There were 13 missed cues and one incorrect answer. One run with high
+input levels stopped during its fifth question and never attempted its sixth.
+Quiet cues also caused misses. The attached CSV includes these attempts. The
+results do not establish reliability for arbitrary rooms, accents or long calls.
 
-**Comparing views.** An early short prompt missed four of six numeric checks.
-The next two runs each missed the three-view check, once with no usable answer.
-Restoring fuller instructions and checking simple digits on all three images
-was followed by 36 successful numeric checks in six runs. Those include four
-keyboard retries. Median time to the first complete line was 2.83 seconds
-across the 36 checks. Apple Vision gave a separate early reading in 29 checks
-with a median of 0.82 seconds. On busy pages a reading may never appear.
+**Practice page.** Two Fast runs used 1024 × 810 renders of an offline project
+page. Qwen identified Orchard in 4.64 and 4.68 seconds. Asked what changed after
+filtering, it described the Starred filter and Bluebird in 4.00 and 4.47 seconds.
+The same typed comparison took 7.18 and 7.75 seconds on the previous Fast build.
+These times start at submission. The test did not include live browser capture.
 
-**Following changes.** Qwen correctly described both number changes in all
-nine runs without a new prompt. In the last six runs the median caption took
-2.95 seconds after frame submission, ranging from 2.87 to 4.89 seconds.
-The single-label watch is separate. It matched 675 on eight runs in 0.011 to
-0.289 seconds from delivery of the new frame. That excludes screen capture.
-
-**A busier page.** The client received 1024 × 810 browser renders of the practice
-page, first showing all projects and then showing only starred Bluebird.
-On four runs Qwen identified Orchard as the packaging project in 4.78 to 5.38
-seconds and described the change in 7.18 to 8.64 seconds. In the two runs with
-Follow enabled, Qwen also described the filter appearing and all projects
-returning without any question. Fast captions took 5.67 and 5.73 seconds.
-Standard captions took 8.98 and 9.67 seconds. Each mode had one sequence.
-The test did not operate a browser or measure the time spent capturing a page.
-
-These measurements cover controlled views and short turns. The app samples
-approved images and can skip intermediate changes. Exact microphone recognition,
-open-ended vision accuracy and speed parity with Skydive remain unverified.
+**Following changes.** All four automatic captions identified filtering or
+restoration in 4.37 to 5.28 seconds from frame delivery. This is a small sample.
+Fast can miss fine detail, and rapid screen changes can merge. A live conversation
+with a person and a timed comparison with Skydive still need testing.
 
 ## Offline voice timing
 
-Milliseconds from the end of recorded speech. Each pair is the median and 95th percentile.
+Earlier simulated benchmark in milliseconds from the end of recorded speech. These figures exclude the new neural voice. Each pair is the median and 95th percentile.
 The benchmark uses prerecorded audio, the real session and safety code, a simulated screen
 and seeded recognition, planner and decision delays. These timings describe this fixture
 only. Five runs per case give a limited picture of variation.
@@ -306,7 +312,18 @@ Add `--comparison-variants` to also test the two allowed substitutions of “the
 or “my screen” in the second question. The test reports `variants` separately and
 keeps `mic_match` false for any substitution. A successful routing check can therefore
 have a failed exact transcript check.
-A failed microphone match retries the question by keyboard and counts as an error.
+In that mode, a failed microphone match retries the question by keyboard and counts as an error.
+
+For a separate six-turn test, keep the same model and use only
+`--microphone --sustained --fixture-window` after its name. Optionally add
+`--fast`. This opens the mic once and never retries a missed question by
+keyboard. By default macOS speaks the six questions. To supply recorded prompts,
+add `--spoken-fixtures` followed by a directory containing `prompt0.wav` through
+`prompt5.wav` in the order of `questions` in `LocalLiveBenchmark.swift`. The two
+final runs used locally generated Bella prompts. The basic debug build uses
+installed speech. For a neural playback benchmark, include the packaged
+`Contents/Resources/brain` from the disk image build in the debug bundle
+before signing. Check for “neural voice selected” and any fallback in the log.
 
 ```sh
 VOICE_STATION_CONFIG=debug VOICE_STATION_SIGNING=stable VOICE_STATION_BUILD_OUT="$PWD/app/build-diagnostics" app/scripts/bundle.sh

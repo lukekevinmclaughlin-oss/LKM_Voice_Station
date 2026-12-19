@@ -67,9 +67,8 @@ struct OverlayRootView: View {
 
     var body: some View {
         let pose = model.pose
-        let tip = local(pose.tip)
-        let center = CGPoint(x: tip.x + Theme.Buddy.tipToCenter.width, y: tip.y + Theme.Buddy.tipToCenter.height)
-        let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(tip)
+        let center = local(pose.tip)
+        let onThisScreen = CGRect(origin: .zero, size: size).insetBy(dx: -60, dy: -60).contains(center)
         ZStack(alignment: .topLeading) {
             Color.clear
             if !model.ink.isEmpty { InkLayer(inks: model.ink, origin: origin, time: pose.time) }
@@ -94,10 +93,9 @@ struct OverlayRootView: View {
             }
             if model.showsPointer && onThisScreen {
                 BuddyView(state: model.state, micLevel: model.micLevel, time: pose.time, breath: pose.breath,
-                          burst: model.burstStart.map { pose.time - $0 })
-                    .scaleEffect(pose.scale, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
-                    .rotationEffect(.degrees(pose.tilt), anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
-                    .position(x: tip.x - 3 + 14 + pose.shake, y: tip.y - 3 + 14)
+                          burst: model.burstStart.map { pose.time - $0 }, shake: pose.shake)
+                    .scaleEffect(pose.scale)
+                    .position(center)
                     .allowsHitTesting(false)
                 if let b = model.bubble, b.style == .say || !model.barPresented {
                     let flip = center.x + 24 + 240 > size.width
@@ -229,8 +227,18 @@ public final class OverlayController {
     var timer: Timer?
     var observer: NSObjectProtocol?
 
-    public init(model: BuddyModel = BuddyModel()) {
+    private let parkWhenNotFollowing: Bool
+
+    public init(model: BuddyModel = BuddyModel(), parkWhenNotFollowing: Bool = false) {
         self.model = model
+        self.parkWhenNotFollowing = parkWhenNotFollowing
+    }
+
+    /// Convert the usable AppKit frame to a global Quartz point. Leave room
+    /// for the status pill below Halo, even with a bottom or side Dock.
+    static func parkingPoint(frame: CGRect, visible: CGRect, origin: CGPoint) -> CGPoint {
+        CGPoint(x: origin.x + visible.maxX - frame.minX - min(144, visible.width / 2),
+                y: origin.y + frame.maxY - visible.minY - min(104, visible.height / 2))
     }
 
     public func show() {
@@ -278,7 +286,14 @@ public final class OverlayController {
             p.orderOut(nil)
             OwnWindows.set(p.windowNumber, ignoresMouseEvents: false)  // the number may go to another window of ours
         }
-        panels = NSScreen.screens.map { screen in
+        let screens = NSScreen.screens
+        // The first screen is the primary one. NSScreen.main can change as
+        // focus moves between windows and must not move a parked cursor.
+        if parkWhenNotFollowing, let primary = screens.first {
+            model.parkingPoint = Self.parkingPoint(frame: primary.frame, visible: primary.visibleFrame,
+                                                   origin: CGDisplayBounds(CGMainDisplayID()).origin)
+        }
+        panels = screens.map { screen in
             let id = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value ?? CGMainDisplayID()
             let p = OverlayPanel(screen: screen, displayID: id)
             let b = CGDisplayBounds(id)

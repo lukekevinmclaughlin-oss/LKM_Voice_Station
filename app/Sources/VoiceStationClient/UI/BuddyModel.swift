@@ -101,7 +101,8 @@ public final class BuddyModel: ObservableObject {
     @Published public var barPresented = false
     var showsPointer: Bool {
         guard visible else { return false }
-        if !barPresented { return true }
+        // Keep Halo visible while its Follow control is in use.
+        if !barPresented || (state == .idle && parkingPoint != nil) { return true }
         return (state != .idle && state != .listening) || flight != nil || previewing ||
             tracePath != nil || bubble?.style == .say || (holdUntil ?? 0) > pose.time
     }
@@ -110,7 +111,34 @@ public final class BuddyModel: ObservableObject {
         didSet {}
     }
 
-    public var followPointer = true
+    public var followPointer = true {
+        didSet {
+            if oldValue != followPointer { updateRestingPosition() }
+        }
+    }
+
+    /// Set by the desktop overlay on launch and when the display layout changes.
+    /// The standalone drawing demo can still place its pointer manually.
+    var parkingPoint: CGPoint? {
+        didSet { updateRestingPosition() }
+    }
+
+    private func restingPoint(pointer: CGPoint) -> CGPoint? {
+        guard followPointer else { return parkingPoint }
+        return CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
+    }
+
+    private var canRest: Bool {
+        state != .working && state != .waiting && !previewing && confirm == nil &&
+            flight == nil && tracePath == nil && landing.isEmpty && holdUntil == nil
+    }
+
+    private func updateRestingPosition() {
+        velocity = .zero
+        guard !followPointer, let parkingPoint, canRest else { return }
+        pose.tip = parkingPoint
+    }
+
     /// Global frame of the visible pill (for click routing), set by the view.
     public var pillRect: CGRect?
     public var onStop: (() -> Void)?
@@ -274,13 +302,12 @@ public final class BuddyModel: ObservableObject {
     }
 
     /// The previewed line will not run (blocked, declined, timed out, stopped,
-    /// or dropped by the brain): end the flight and go back to the pointer,
-    /// instead of staying parked on a target nothing acts on. No ripple.
+    /// or dropped by the brain). Return to the chosen resting point without a ripple.
     public func cancelPreview(pointer: CGPoint = Displays.pointer) {
         guard previewing else { return }
         previewing = false
         holdUntil = nil
-        let home = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
+        let home = restingPoint(pointer: pointer) ?? pose.tip
         var p = pose
         p.trail = []
         p.tilt = 0
@@ -327,7 +354,7 @@ public final class BuddyModel: ObservableObject {
 
     var tracePath: (points: [CGPoint], start: Double, duration: Double)?
 
-    /// Async variant for the executor: returns once the Drop has landed.
+    /// Async variant for the executor: returns once the cursor has landed.
     public func flyAndLand(to target: CGPoint) async {
         await withCheckedContinuation { (c: CheckedContinuation<Void, Never>) in
             DispatchQueue.main.async { self.fly(to: target) { c.resume() } }
@@ -369,14 +396,18 @@ public final class BuddyModel: ObservableObject {
                 p.scale = 1
                 if flightRipples { clickRipple(at: f.end) }
             }
-        } else if followPointer && state != .working && state != .waiting && !(holdUntil.map { t < $0 } ?? false) {
-            // Critically-damped-ish spring toward pointer + rest offset.
-            let target = CGPoint(x: pointer.x + Theme.Buddy.restOffset.width, y: pointer.y + Theme.Buddy.restOffset.height)
-            let k = 120.0, damp = 2 * sqrt(k) * 0.72
-            let ax = k * (target.x - p.tip.x) - damp * velocity.x
-            let ay = k * (target.y - p.tip.y) - damp * velocity.y
-            velocity = CGPoint(x: velocity.x + ax * dt, y: velocity.y + ay * dt)
-            p.tip = CGPoint(x: p.tip.x + velocity.x * dt, y: p.tip.y + velocity.y * dt)
+        } else if canRest, let target = restingPoint(pointer: pointer) {
+            if !followPointer || Theme.Motion.reduce {
+                p.tip = target
+                velocity = .zero
+            } else {
+                // Spring toward the pointer only while following.
+                let k = 120.0, damp = 2 * sqrt(k) * 0.72
+                let ax = k * (target.x - p.tip.x) - damp * velocity.x
+                let ay = k * (target.y - p.tip.y) - damp * velocity.y
+                velocity = CGPoint(x: velocity.x + ax * dt, y: velocity.y + ay * dt)
+                p.tip = CGPoint(x: p.tip.x + velocity.x * dt, y: p.tip.y + velocity.y * dt)
+            }
             p.trail = []
         }
         // landing callbacks

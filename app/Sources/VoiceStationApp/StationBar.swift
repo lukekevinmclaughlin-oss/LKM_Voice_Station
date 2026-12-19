@@ -48,7 +48,7 @@ enum BarPosition: Int, CaseIterable {
     }
 
     func frame(in visible: CGRect, expanded: Bool) -> CGRect {
-        let width = min(expanded ? 302 : 187, max(1, visible.width - 24))
+        let width = min(expanded ? 382 : 187, max(1, visible.width - 24))
         let height: CGFloat = expanded ? 46 : 36
         let x: CGFloat
         switch self {
@@ -350,6 +350,7 @@ struct StationBar: View {
                     .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
                     .accessibilityLabel("Voice Station options")
             }
+            followButton
             if state.micOpen {
                 Button(action: controller.voice) { SoundMeter(model: state.overlay.model) }
                     .buttonStyle(BarButton()).help("Mute microphone (⌘D)").accessibilityLabel("Mute microphone")
@@ -371,6 +372,30 @@ struct StationBar: View {
             // Reserve the rim as a drag handle. Text selection stays native.
             Color.clear.frame(height: 8).contentShape(Rectangle()).gesture(move)
         }
+    }
+
+    private var followButton: some View {
+        Toggle(isOn: $state.followCursor) {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    Image(systemName: "cursorarrow")
+                    Text("Follow")
+                }.fixedSize()
+                Image(systemName: "cursorarrow")
+            }
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(state.followCursor ? Color(nsColor: NSColor(hex: 0x2545A1)) : .white)
+            .padding(.horizontal, 9)
+            .frame(height: 27)
+            .background(state.followCursor ? .white : Color.white.opacity(0.10), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.32), lineWidth: 0.8))
+            .contentShape(Capsule())
+        }
+        .toggleStyle(.button).buttonStyle(BarButton())
+        .layoutPriority(2)
+        .accessibilityLabel(CursorFollowToggle.title)
+        .accessibilityHint(CursorFollowToggle.hint)
+        .help(state.followCursor ? "Stop following my cursor and park Halo" : "Follow my cursor when idle")
     }
 
     private var compact: some View {
@@ -420,6 +445,7 @@ struct StationBar: View {
         if let started = state.liveStarted {
             Text((state.usesLocalLive ? "Local Live since " : "Live since ") + started.formatted(date: .omitted, time: .shortened))
         }
+        Toggle(CursorFollowToggle.title, isOn: $state.followCursor)
         Button("Task details") { controller.details() }
         Button("History") { controller.history() }
         Divider()

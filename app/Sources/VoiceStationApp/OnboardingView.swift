@@ -207,6 +207,8 @@ struct OnboardingView: View {
             DropMark(size: 20)
             Text("Voice Station").font(.system(.headline, weight: .semibold)).foregroundStyle(OB.ink)
                 .accessibilityHidden(true)
+            CursorFollowToggle(isOn: $state.followCursor)
+                .foregroundStyle(OB.ink2).padding(.leading, 6)
             Spacer()
             HStack(spacing: 2) {
                 ForEach(OnboardingTab.allCases, id: \.self) { tab in tabPill(tab) }

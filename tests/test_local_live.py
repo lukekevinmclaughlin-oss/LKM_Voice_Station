@@ -587,7 +587,7 @@ def test_fast_comparison_reduces_prior_images_only_and_rechecks_after_resize():
             data = BytesIO()
             Image.new("RGB", (1280, 960), color).save(data, "JPEG")
             s.ring.push(Frame(data.getvalue(), 1280, 960, s.clock.now(), meta={"meta_received": True, "display": 1}))
-        await b._prepare_past_images()
+        await b._prepare_images()
         views = b._turn_frames(1)
         assert [f.width for f in views] == [896, 896, 1280]
         assert views[-1] is s.ring.newest()
@@ -627,3 +627,73 @@ def test_quick_read_requires_current_pair_and_never_uses_the_action_channel(monk
         await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_sustained_guide_keeps_recent_answers_private_and_out_of_comparisons():
+    from voice_station.providers.fake import FakeProvider
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+
+        def brain(compare=False):
+            return s.brain(model=FakeProvider(), planning=True, compare_recent_screen=compare)
+
+        s.guide_history = [(f"turn-{i:02}", f"answer-{i:02}") for i in range(13)]
+        b = brain()
+        hint = next(h for h in b.hints if "answer-12" in h)
+        assert hint in b.private_hints and "answer-00" not in hint
+        assert hint.index("answer-01") < hint.index("answer-12")
+        assert not any("answer-" in h for h in brain(True).hints)
+        s.guide_history = [(str(i) * 100, "long reply " * 50) for i in range(12)]
+        assert len(brain().private_hints[-1]) < 3800
+        await s.live_stop()
+        assert not s.guide_history
+
+    asyncio.run(run())
+
+
+def test_overview_reply_never_uses_thumbnail_coordinates():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from voice_station.commands import parse_line
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run(fast, numeric=False, changed=False):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=fast)
+        b = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        b.task = "How much did the score increase from the previous screen?" if numeric else "What changed?"
+
+        def push(color):
+            data = BytesIO()
+            Image.new("RGB", (1024, 810), color).save(data, "JPEG")
+            return s.ring.push(Frame(data.getvalue(), 1024, 810, s.clock.now(), meta={"meta_received": True, "display": 1}))
+
+        push("red")
+        original = push("blue")
+        await b._prepare_images()
+        if changed:
+            original = push("green")
+        pair = b._turn_frames(1)
+        small = fast and not numeric and not changed
+        if small:
+            assert [f.width for f in pair] == [672, 672]
+            assert b.refuses(parse_line('point 100 200 "preview"'))
+            assert b.refuses(parse_line("inspect 10 20 30 40"))
+        else:
+            assert pair[-1] is original
+        assert not b.refuses(parse_line('say "The filter changed"'))
+        assert b.refuses(parse_line("click 12 22"))
+        assert all(f.width == 1024 for f in s.ring.latest(3))
+        await s.live_stop()
+
+    asyncio.run(run(False))
+    asyncio.run(run(True))
+    asyncio.run(run(True, numeric=True))
+    asyncio.run(run(True, changed=True))

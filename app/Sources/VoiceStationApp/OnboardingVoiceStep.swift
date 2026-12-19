@@ -66,7 +66,9 @@ extension OnboardingView {
     }
 
     var voiceNote: String {
-        if state.replyEngine == .system { return "Spoken on this Mac. Nothing leaves it." }
+        if state.replyEngine == .system { return state.speechSettings.voice == nil
+            ? "Default voice · " + NaturalVoices.defaultName + ". Spoken on this Mac."
+            : "Spoken on this Mac. Change the voice in Settings → Voice." }
         return state.keyIsSaved("OPENAI_API_KEY")
             ? "Each reply's text goes to OpenAI." : "Needs an OpenAI key. Until then it speaks on this Mac."
     }

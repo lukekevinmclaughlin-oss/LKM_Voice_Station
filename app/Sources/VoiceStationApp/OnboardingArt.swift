@@ -218,10 +218,9 @@ struct PracticeStage: View {
                     .fixedSize()
                     .offset(x: 470, y: 62)
             }
-            // The Drop's tip sits on the target.
+            // Centre Halo on the target, including when scaled.
             BuddyView(state: buddy).scaleEffect(1.35)
-                .frame(width: 28, height: 28)
-                .offset(x: target.x - 4, y: target.y - 4)
+                .position(target)
             if phase.running && phase != .asked {
                 Text(phase.caption).font(.system(size: 11.5, weight: .semibold)).foregroundStyle(OB.actionText)
                     .padding(.horizontal, 10).frame(height: 24)

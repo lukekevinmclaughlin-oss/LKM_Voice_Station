@@ -24,6 +24,8 @@ struct LocalUtterance {
     private var onsetLevels: [Double] = []
     private var roomLevel = -100.0
     private var voiced = 0
+    private var onsetGap = 0
+    private let allowSoftSpeech: Bool
     private var quiet = 0
     private var transientBytes = 0
     private var quietTail = 0
@@ -34,7 +36,10 @@ struct LocalUtterance {
     private let pause: Int
     private static let ms = 48
 
-    init(fast: Bool) { pause = (fast ? 320 : 520) * Self.ms }
+    init(fast: Bool, allowSoftSpeech: Bool = false) {
+        self.allowSoftSpeech = allowSoftSpeech
+        pause = (fast ? 320 : 520) * Self.ms
+    }
 
     enum Result: Equatable { case waiting, speech(Data), tooLong }
 
@@ -48,7 +53,10 @@ struct LocalUtterance {
             }
             return 10 * log10(max(1e-10, sum / Double(bytes.count / 2)))
         }
-        let threshold = max(-45, noise + 11)
+        // An open microphone keeps its noise estimate across replies. A
+        // quiet next speaker can sit only 5–10 dB above that floor. Do not
+        // relax the independent headphone interruption detector.
+        let threshold = allowSoftSpeech ? max(-46, noise + 5.5) : max(-45, noise + 11)
         if !recording && voiced == 0 {
             roomLevel = -100
             onsetLevels.removeAll(keepingCapacity: true)
@@ -61,21 +69,51 @@ struct LocalUtterance {
         if onsetLevels.count < 7 {
             onsetLevels.append(energy)
             if onsetLevels.count == 7 {
-                let baseline = onsetLevels.sorted()[2]
-                if baseline < -30 { roomLevel = baseline }
+                let ordered = onsetLevels.sorted()
+                let baseline = ordered[2]
+                if baseline < -30 || (allowSoftSpeech && baseline < -17 && ordered[4] - ordered[1] < 3) {
+                    roomLevel = baseline
+                }
             }
         }
         // Require two adjacent buffers for a peak and an 8 dB drop to
         // consider a pause. A quiet room keeps the normal threshold.
         voicePeak = max(voicePeak, min(previousEnergy, energy))
         previousEnergy = energy
-        let idle = min(-30, voicePeak - 8, roomLevel + 8)
+        var idle = min(-30, voicePeak - 8, roomLevel + 8)
+        // Hot inputs can have a steady floor above −30 dBFS. Only
+        // accept a higher endpoint after a sustained rise and drop.
+        if allowSoftSpeech, roomLevel > -43, voicePeak >= roomLevel + 6 {
+            idle = max(idle, min(-15, voicePeak - 4, roomLevel + 3))
+        }
         let loud = energy > (recording ? max(threshold, idle) : threshold)
         if !overflow { buffer.append(chunk) }
         if !recording {
-            if !loud { noise += 0.08 * (max(-70, energy) - noise) }
-            voiced = loud ? voiced + chunk.count : 0
-            if buffer.count > 300 * Self.ms { buffer.removeFirst(buffer.count - 300 * Self.ms) }
+            if loud {
+                voiced += chunk.count
+            } else if allowSoftSpeech, voiced > 0, onsetGap + chunk.count <= 40 * Self.ms {
+                // A consonant can interrupt the first syllable. Retain at
+                // most 40 ms of gaps, counting only voiced time as speech.
+                onsetGap += chunk.count
+            } else {
+                noise += 0.08 * (max(-70, energy) - noise)
+                voiced = 0
+                onsetGap = 0
+            }
+            let lead = (allowSoftSpeech ? 640 : 300) * Self.ms
+            if buffer.count > lead { buffer.removeFirst(buffer.count - lead) }
+            // A steady low hum just above the absolute threshold can
+            // otherwise start an endless recording. Learn only a narrow,
+            // level floor. Keep the entire check within the pre-roll.
+            if allowSoftSpeech, voiced >= 90 * Self.ms, onsetGap == 0,
+               let low = onsetLevels.min(), let high = onsetLevels.max(),
+               high < -18, high - low <= 2.5, energy >= low - 1.5, energy <= high + 1.5 {
+                if voiced >= 200 * Self.ms {
+                    noise = low
+                    voiced = 0
+                }
+                return .waiting
+            }
             recording = voiced >= 90 * Self.ms
             return .waiting
         }
@@ -100,13 +138,14 @@ struct LocalUtterance {
         defer {
             // After a loud-room endpoint, learn the background so it
             // cannot immediately open another recording on its own.
-            if idle > threshold { noise = min(-43, energy) }
+            if idle > threshold { noise = min(allowSoftSpeech ? -19 : -43, energy) }
             buffer = Data()
             recording = false
             overflow = false
             quiet = 0
             quietTail = 0
             transientBytes = 0
+            onsetGap = 0
             voiced = 0
         }
         return overflow ? .tooLong : .speech(buffer)
@@ -138,13 +177,13 @@ final class LocalDictation {
         self.recognizer = recognizer
         self.locale = locale
         self.fast = fast
-        detector = LocalUtterance(fast: fast)
+        detector = LocalUtterance(fast: fast, allowSoftSpeech: true)
     }
 
     func reset() {
         prefix = Data()
         discardRecognition()
-        detector = LocalUtterance(fast: fast)
+        detector = LocalUtterance(fast: fast, allowSoftSpeech: true)
     }
 
     private func discardRecognition(submitting: Bool = false) {
@@ -242,13 +281,34 @@ final class LocalDictation {
                 recognizeBuffer(pcm)
                 return
             }
-            discardRecognition(submitting: !words.isEmpty)
-            if !words.isEmpty { transcript(words) }
+            complete(words)
         case .final, .failed:
             // Speech can finish early (for instance during an internal
             // pause). Never execute a fragment. Wait for the full recording.
             if let pcm = endBuffer { recognizeBuffer(pcm) }
             else { discardRecognition() }
+        }
+    }
+
+    private func complete(_ text: String) {
+        let last = text.lowercased().split(whereSeparator: { !$0.isLetter }).last
+        if locale.language.languageCode?.identifier == "en", let last,
+           ["a", "an", "the", "and", "or", "to", "with", "my", "do", "does", "can", "could", "would"].contains(last) {
+            // An apparent final may be a pause in the middle of a question.
+            // Keep the original PCM available to the next onset. Mute,
+            // Stop and a new utterance all invalidate this delayed callback.
+            work?.cancel()
+            stream = nil
+            let token = revision
+            work = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 470_000_000)
+                guard !Task.isCancelled, let self, self.revision == token else { return }
+                self.discardRecognition(submitting: true)
+                self.transcript(text)
+            }
+        } else {
+            discardRecognition(submitting: !text.isEmpty)
+            if !text.isEmpty { transcript(text) }
         }
     }
 
@@ -262,9 +322,7 @@ final class LocalDictation {
                 let result = try await recognizer.transcribe(pcm, locale: locale)
                 guard let self, self.revision == token else { return }
                 self.work = nil
-                self.endBuffer = nil
-                let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
-                if !text.isEmpty { self.transcript(text) }
+                self.complete(result.trimmingCharacters(in: .whitespacesAndNewlines))
             } catch {
                 guard let self, self.revision == token else { return }
                 self.work = nil

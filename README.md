@@ -30,7 +30,13 @@ make doctor         # permissions, keys and models, with fixes in plain words
 make test           # Python and Swift tests
 ```
 
-Brain only: `make brain-only`, then `.venv/bin/voice-station --help`.
+For just the brain, run `make brain-only`, then `.venv/bin/voice-station --help`.
+
+For the Apple silicon app with offline English voices, run
+`scripts/build_dmg.sh --check`. The packaging step verifies pinned downloads
+and includes about 432 MiB of local speech assets. The development build from
+`make app` uses installed voices when the bundle is absent. Voice Station does
+not need to download the speech engine or make a cloud call at playback time.
 
 ## Choose your model on Mac
 
@@ -95,8 +101,11 @@ for a directly loaded model.
 - For a longer sequence, ask “Walk me through the last few screen changes.”
   Local Live can use up to three recent views in time order. Repeated idle frames
   are skipped. Older views can fall out of the buffer on busy screens. This needs
-  a planner that accepts multiple images. In **Fast**, older comparison images
-  are limited to 896 pixels on the long side. The current view keeps its detail.
+  a planner that accepts multiple images. In **Fast**, a broad two-screen
+  comparison uses views up to 672 pixels on the long edge and gives a text
+  description without pointing. For a sequence or a “how much did the …”
+  question, the latest view keeps its detail and earlier views use up to 896
+  pixels. Use Standard for small labels and detailed screen comparisons.
 - For a numeric comparison, ask “How much did the total increase from the previous
   screen?” The planner uses the two images without earlier conversation answers.
   On macOS, if each screen shows a single standalone number, Apple Vision can also
@@ -110,8 +119,16 @@ for a directly loaded model.
 - **Command–D** mutes or resumes. You can still type while muted. **Stop** ends Live
   and cancels work. The idle unload timer resumes after Live ends. Leaving the bar
   minimised can keep the mic active.
-- **Speak replies** uses the system voice. By default the mic ignores playback. Press
-  Escape to interrupt it. With headphones, enable **Talk over replies** in the bar menu
+- **Guide** can use up to 12 recent question and answer pairs in Local Live,
+  with a shared budget of 3,600 characters. It skips that context for direct
+  screen comparisons and clears the conversation buffer when Live ends.
+- In **Settings → Voice**, enable **Speak replies**. In the packaged Apple silicon
+  app, **On this Mac → Auto** uses Heart for English. Select Bella, Sky or
+  Fenrir to compare voices with **Play a test reply**. An explicit selection
+  takes precedence. Other languages and voice engine failures use installed
+  macOS voices. Speech stays local during Local Live.
+- By default the mic ignores playback. Press Escape to interrupt it. With
+  headphones, enable **Talk over replies** in the bar menu
   or **Settings → Voice** during Local Live. Voice Station trusts your choice of headphones.
   A detected output change or the end of Live resets the option.
 - Use the app's built-in local service. A saved loopback model server can also use
@@ -143,6 +160,14 @@ to work in the chosen app, or **Drive** for foreground control after granting pe
 Use a provider with screen support for real work. Screen recording, microphone and input
 permissions are separate. A typed request can run without microphone access.
 
+- **Halo** is the macOS companion cursor. Its centre dot marks the target.
+  It rests near the bottom right of the main display between tasks by default.
+  Click **Follow** on the expanded bar or right-click the menu-bar icon and
+  select **Follow my cursor** to switch between parking and following your
+  mouse. The setup window, Task details and **Settings → General** share the
+  same preference. Voice Station remembers your choice after a restart.
+  Guidance still points to its target in either mode. To hide Halo, turn
+  off **Show the companion overlay** in General. Your system pointer is unchanged.
 - Click the menu-bar icon to show or minimise the bar. Fresh installs use **Control–Space**
   to open it and **Control–Shift–Space** to hold to talk when available. Existing bindings
   stay in place. Check **Settings → Shortcuts** if macOS already uses a combination.

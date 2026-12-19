@@ -1,8 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The Drop: a circle (r 9, centre 16,16 in a 28 pt box) with a tangent point
-/// at (3, 3), which is the hotspot.
+/// The teardrop in the app logo. The desktop pointer has its own geometry.
 public struct DropShape: Shape {
     public init() {}
     public func path(in rect: CGRect) -> Path {
@@ -20,15 +19,9 @@ public struct DropShape: Shape {
     }
 }
 
-/// Inner glyph: pause bars, check, "!", or subtle voice bars when listening.
+/// Status stays outside the centre so it never replaces the target dot.
 struct BuddyGlyph: View {
     let state: BuddyState
-    var glyphColor: Color {
-        switch state {
-        case .error, .done: return .white
-        default: return Theme.Palette.onAccent
-        }
-    }
     var body: some View {
         Group {
             switch state {
@@ -51,81 +44,85 @@ struct BuddyGlyph: View {
                 EmptyView()
             }
         }
-        .foregroundStyle(glyphColor)
-        .position(x: 16, y: 16)
+        .foregroundStyle(Theme.Palette.onAccent)
+        .frame(width: 13.6, height: 13.6)
+        .background(Circle().fill(state.dot))
+        .overlay(Circle().stroke(.white, lineWidth: 1.2))
         .transition(.scale.combined(with: .opacity))
     }
 }
 
-/// The companion body with its state effects. 28 x 28, tip at (3, 3).
-/// Styled flat and architectural to match AI Station Alpha (cobalt accent, crisp hairline rim,
-/// quiet neutral elevation instead of glossy highlights or coloured glows).
+/// Halo uses an open ring with a contrasting keyline and a fixed centre dot.
+/// Only the surrounding effects and the status badge move relative to the dot.
 public struct BuddyView: View {
     public let state: BuddyState
     public var micLevel: Double = 0
+    public var shake: CGFloat = 0
     public var time: Double = 0
     public var breath: Double = 0
     public var burst: Double? = nil  // seconds since a done burst started
 
-    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0, burst: Double? = nil) {
+    public init(state: BuddyState, micLevel: Double = 0, time: Double = 0, breath: Double = 0,
+                burst: Double? = nil, shake: CGFloat = 0) {
         self.state = state
         self.micLevel = micLevel
         self.time = time
         self.breath = breath
         self.burst = burst
+        self.shake = shake
+    }
+
+    private var ring: some View {
+        let diameter = Theme.Buddy.ringDiameter
+        return ZStack {
+            if Theme.Accessibility.increaseContrast {
+                Circle().stroke(.black.opacity(0.85), lineWidth: 6.4)
+            }
+            Circle().stroke(.white, lineWidth: 4.65)
+            Circle().stroke(state.dot, lineWidth: 2.25)
+        }
+        .frame(width: diameter, height: diameter)
+        .overlay {
+            if state == .thinking && !Theme.Motion.reduce {
+                ShimmerBand(time: time)
+                    .mask(Circle().stroke(.white, lineWidth: 2.25).frame(width: diameter, height: diameter))
+            }
+        }
     }
 
     public var body: some View {
         let reduce = Theme.Motion.reduce
         ZStack {
             if state == .listening {
-                let lv = micLevel
-                Circle().stroke(Theme.Palette.action, lineWidth: 1.5)
-                    .frame(width: 22, height: 22)
-                    .scaleEffect(reduce ? 1.3 : 1 + lv * 0.9)
-                    .opacity(reduce ? 0.25 + lv * 0.45 : 0.6)
-                    .position(x: 16, y: 16)
-                if !reduce {
-                    Circle().stroke(Theme.Palette.action, lineWidth: 1)
-                        .frame(width: 22, height: 22)
-                        .scaleEffect(1.3 + lv * 1.25)
-                        .opacity(0.24)
-                        .position(x: 16, y: 16)
-                }
+                Circle().stroke(state.dot, lineWidth: 1.4)
+                    .frame(width: 27, height: 27)
+                    .scaleEffect(reduce ? 1 : 1 + min(1, max(0, micLevel)) * 0.75)
+                    .opacity(0.25 + min(1, max(0, micLevel)) * 0.4)
             }
-            if let b = burst, b < 0.6 {
-                Circle().stroke(Theme.Palette.success, lineWidth: 2)
-                    .frame(width: 22, height: 22)
-                    .scaleEffect(0.6 + 1.5 * (b / 0.6))
+            if !reduce, let b = burst, b >= 0, b < 0.6 {
+                Circle().stroke(Theme.Palette.success, lineWidth: 1.6)
+                    .frame(width: 26, height: 26)
+                    .scaleEffect(1 + b / 0.6)
                     .opacity(0.55 * (1 - b / 0.6))
-                    .position(x: 16, y: 16)
             }
-            DropShape().fill(LinearGradient(colors: [Theme.Palette.canopyHi, Theme.Palette.canopy,
-                Theme.Palette.canopyDeep], startPoint: .topLeading, endPoint: .bottomTrailing))
-                .shadow(color: .black.opacity(0.23), radius: 3, y: 1.5)
-                .opacity(state.usesAccent ? 1 : 0)
-            DropShape().fill(Theme.Gradient.color(for: state)).opacity(state.usesAccent ? 0 : 1)
-            if state == .thinking {
-                ShimmerBand(time: time).frame(width: 28, height: 28).clipped().mask(DropShape())
+            ring.scaleEffect(reduce ? 1 : 1 + 0.03 * breath)
+            Circle().fill(.white).frame(width: 7, height: 7)
+            Circle().fill(state.dot).frame(width: 4.6, height: 4.6)
+            switch state {
+            case .listening, .waiting, .paused, .done, .error:
+                BuddyGlyph(state: state)
+                    .offset(x: 10 + (reduce ? 0 : shake * 0.35), y: 8)
+            default:
+                EmptyView()
             }
-            if Theme.Accessibility.increaseContrast {
-                DropShape().stroke(Theme.Palette.ink.opacity(0.65), lineWidth: 2.4)
-            }
-            DropShape().stroke(.white.opacity(0.92), lineWidth: 1.4)
-            BuddyGlyph(state: state)
         }
-        .frame(width: 28, height: 28)
+        .frame(width: Theme.Buddy.size, height: Theme.Buddy.size)
         .compositingGroup()
-        .shadow(color: .black.opacity(0.24), radius: 5, y: 3)
-        .scaleEffect(1 + 0.03 * breath, anchor: UnitPoint(x: 16 / 28, y: 16 / 28))
-        .offset(y: -1.2 * breath)
-        .animation(.easeOut(duration: Theme.Duration.fast), value: state)
+        .shadow(color: .black.opacity(0.27), radius: 1.6, y: 0.7)
+        .shadow(color: .black.opacity(0.11), radius: 2, y: 2)
+        .animation(reduce ? nil : .easeOut(duration: Theme.Duration.fast), value: state)
         .accessibilityHidden(true)
     }
-}
-
-extension BuddyState {
-    var usesAccent: Bool { !(self == .waiting || self == .paused || self == .error || self == .done) }
 }
 
 /// A subtle light shimmer sweeping across at 115 degrees while thinking.

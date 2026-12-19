@@ -27,3 +27,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Offline English speech on Apple silicon
+
+The packaged macOS build includes [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M)
+by hexgrad, the [sherpa-onnx voice pack](https://k2-fsa.github.io/sherpa/onnx/tts/all/Chinese-English/kokoro-multi-lang-v1_0.html),
+[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/tree/v1.13.3),
+[ONNX Runtime](https://github.com/microsoft/onnxruntime/tree/v1.24.4) and
+[eSpeak NG data](https://github.com/espeak-ng/espeak-ng/tree/1.52.0).
+The bundle stores upstream license files and a manifest of download URLs and
+checksums under `Contents/Resources/brain/kokoro/`. See `scripts/bundle_voice.py`
+for the list of assets included at build time.

@@ -122,3 +122,25 @@ import Testing
     timer.draft(at: 8)
     #expect(timer.draftSeconds == nil && timer.seconds == nil)
 }
+
+@MainActor @Test func followCursorMenuAndAppShareOneSavedSetting() throws {
+    _ = NSApplication.shared
+    let suite = "com.lkm.voice-station.tests.follow." + UUID().uuidString
+    let defaults = try #require(UserDefaults(suiteName: suite))
+    defer { defaults.removePersistentDomain(forName: suite) }
+    let state = AppState(store: defaults)
+    let delegate = AppDelegate(state: state)
+    #expect(!state.followCursor && !state.overlay.model.followPointer)
+    let menu = delegate.statusMenu()
+    let item = try #require(menu.item(withTitle: CursorFollowToggle.title))
+    #expect(item.state == .off)
+    menu.performActionForItem(at: menu.index(of: item))
+    #expect(item.state == .on && state.followCursor && state.overlay.model.followPointer)
+    #expect(delegate.statusMenu(forDock: true).item(withTitle: CursorFollowToggle.title)?.state == .on)
+    let restored = AppState(store: defaults)
+    #expect(restored.followCursor && restored.overlay.model.followPointer)
+    state.followCursor = false
+    #expect(delegate.statusMenu().item(withTitle: CursorFollowToggle.title)?.state == .off)
+    #expect(!AppState(store: defaults).followCursor)
+    #expect(state.showBuddy && !state.micOpen)
+}

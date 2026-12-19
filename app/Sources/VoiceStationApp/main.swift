@@ -5,7 +5,7 @@ import VoiceStationClient
 import VoiceStationCore
 import SwiftUI
 
-// Voice Station: menu-bar app. The Drop lives on screen; this shell is the quiet
+// Voice Station: menu-bar app. The cursor lives on screen; this shell is the quiet
 // utility around it (popover, onboarding, settings, history).
 //
 //   VoiceStation.app                      normal launch
@@ -19,7 +19,13 @@ import SwiftUI
 //                                     and dark); needs no visible screen
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
-    let state = AppState.shared
+    let state: AppState
+
+    init(state: AppState = .shared) {
+        self.state = state
+        super.init()
+    }
+
     lazy var bar = StationBarController(state: state)
     private var microphoneObserver: AnyCancellable?
     var statusItem: NSStatusItem?
@@ -97,8 +103,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         microphoneObserver = state.$handsFree.combineLatest(state.$liveMuted).sink { [weak self] _ in
             DispatchQueue.main.async { self?.refreshIndicator() }
         }
-        state.overlay.model.visible = state.showBuddy
-        state.overlay.model.followPointer = state.followCursor
         state.overlay.show()
         indicatorObserver = state.$status.combineLatest(state.$live, state.$captureMode, state.$privateApp)
             .combineLatest(state.$label, state.$listening)
@@ -406,6 +410,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         let details = NSMenuItem(title: "Task details…", action: #selector(showDetails), keyEquivalent: "")
         details.target = self
         m.addItem(details)
+        let follow = NSMenuItem(title: CursorFollowToggle.title, action: #selector(toggleCursorFollowing(_:)), keyEquivalent: "")
+        follow.target = self
+        follow.state = state.followCursor ? .on : .off
+        follow.toolTip = CursorFollowToggle.hint
+        m.addItem(follow)
         if state.micOpen || state.live || state.current != nil {
             let stop = NSMenuItem(title: "Stop task and microphone", action: #selector(stopAll), keyEquivalent: "")
             stop.target = self
@@ -439,6 +448,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             m.addItem(withTitle: "Quit Voice Station", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         }
         return m
+    }
+
+    @objc func toggleCursorFollowing(_ sender: NSMenuItem) {
+        state.followCursor.toggle()
+        sender.state = state.followCursor ? .on : .off
     }
 
     @objc func stopAll() { state.stop() }

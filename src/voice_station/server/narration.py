@@ -89,7 +89,7 @@ class ChangeNarrator:
 
     async def describe(self, frames):
         fast = self.s._local_fast
-        images = await asyncio.to_thread(lambda: [preview(f, 768 if fast else 1024) for f in frames])
+        images = await asyncio.to_thread(lambda: [preview(f, 640 if fast else 1024) for f in frames])
         if not self.valid():
             return ""
         question = ("Describe what changed from image 1 to image 2." if len(images) == 2

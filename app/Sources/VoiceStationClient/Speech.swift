@@ -3,7 +3,7 @@ import Foundation
 
 /// Spoken replies: every `say` line is spoken as it arrives.
 ///
-/// The default engine is the on-device voice (AVSpeechSynthesizer): no key,
+/// The default engine uses bundled neural English or an installed voice. No key,
 /// no network. The optional cloud voice uses the OpenAI key the app already
 /// keeps for the brain, streams PCM and starts playing on the first chunk.
 /// It is off by default and falls back to the on-device voice without a key.
@@ -26,8 +26,8 @@ public struct SpeechSettings: Equatable, Sendable {
     /// Spoken replies are opt-in: off unless the user turned them on.
     public var enabled = false
     public var engine: Engine = .system
-    /// On-device: an AVSpeechSynthesisVoice identifier (nil = the system
-    /// voice for the user's language). Cloud: an OpenAI voice name.
+    /// On-device voice identifier. Nil uses the natural voice for this language.
+    /// Cloud selections store an OpenAI voice name.
     public var voice: String?
     /// 0...1, 0.5 is normal speed.
     public var rate: Double = 0.5
@@ -52,6 +52,11 @@ public enum Speech {
             let voice = s.voice.flatMap { SpeechSettings.cloudVoices.contains($0) ? $0 : nil } ?? "alloy"
             return OpenAISpeech(key: key, voice: voice, rate: s.rate, fallback: local)
         }
+        let selected = s.engine == .system ? s.voice : nil
+        if let root = NaturalVoices.root,
+           let id = NaturalVoices.speaker(selected, language: AVSpeechSynthesisVoice.currentLanguageCode()) {
+            return NeuralSpeech(root: root, speaker: id, rate: s.rate, fallback: local)
+        }
         return local
     }
 }
@@ -75,8 +80,18 @@ public final class SystemSpeech: SpeechEngine, LocalReplySpeaker {
     let voice: AVSpeechSynthesisVoice?
     let rate: Float
 
+    public static var preferredVoice: AVSpeechSynthesisVoice? {
+        let locale = AVSpeechSynthesisVoice.currentLanguageCode()
+        let language = locale.split(separator: "-").first
+        return AVSpeechSynthesisVoice.speechVoices().filter {
+            $0.language.split(separator: "-").first == language && $0.quality.rawValue > AVSpeechSynthesisVoiceQuality.default.rawValue
+        }.max { a, b in
+            (a.quality.rawValue, a.language == locale ? 1 : 0) < (b.quality.rawValue, b.language == locale ? 1 : 0)
+        } ?? AVSpeechSynthesisVoice(language: locale)
+    }
+
     public init(voice: String? = nil, rate: Double = 0.5) {
-        self.voice = voice.flatMap { AVSpeechSynthesisVoice(identifier: $0) }
+        self.voice = voice.flatMap { $0.hasPrefix("kokoro.") ? nil : AVSpeechSynthesisVoice(identifier: $0) } ?? Self.preferredVoice
         // AVSpeechUtterance's own scale: 0...1, default 0.5.
         let lo = Double(AVSpeechUtteranceMinimumSpeechRate), hi = Double(AVSpeechUtteranceMaximumSpeechRate)
         self.rate = Float(lo + (hi - lo) * min(1, max(0, rate)))

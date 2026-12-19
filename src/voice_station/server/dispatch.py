@@ -462,18 +462,27 @@ class SessionBrain(Brain):
             self._draft_at, self._draft_len = now, len(text)
             await s.emit("live.transcript", role="agent", text=text, final=False)
 
-    def _past_image(self, image):
-        if preview := getattr(self, "_past_previews", {}).get(image.seq):
+    _overview = False
+
+    def refuses(self, cmd):
+        # Comparison thumbnails have no desktop coordinates. Only text can
+        # leave this turn, even if a model ignores the comparison prompt.
+        if self._overview and cmd.verb not in ("say", "answer"):
+            return True
+        return super().refuses(cmd)
+
+    def _prepared_image(self, image):
+        if preview := getattr(self, "_previews", {}).get(image.seq):
             original, small = preview
             if original is image:
                 return small
         return image
 
-    async def _prepare_past_images(self):
+    async def _prepare_images(self):
         from .narration import preview
 
         s = self.executor.s
-        if not (s.local_live and s._local_fast and self.cfg.guide):
+        if not (s.local_live and s._local_fast and self.cfg.guide and self.compare_recent_screen):
             return
         frames = self.ring.latest(s.cfg.ring_size)
         if not frames:
@@ -482,14 +491,20 @@ class SessionBrain(Brain):
         if before is None:
             return
         sources = [before]
+        limit = 896
         if self.screen_sequence:
             first = self._previous_screen([f for f in frames if f.seq <= before.seq])
             if first:
                 sources.append(first)
-        large = [f for f in sources if max(f.width, f.height) > 896]
+        elif "how much did the " not in " ".join(self.task.casefold().split()):
+            # Broad comparisons ask for a description, never coordinates.
+            # Keep full current detail for numbers, sequences and pointing.
+            sources.append(frames[-1])
+            limit = 672
+        large = [f for f in sources if max(f.width, f.height) > limit]
         if large:
-            self._past_previews = await asyncio.to_thread(
-                lambda: {f.seq: (f, preview(f)) for f in large}
+            self._previews = await asyncio.to_thread(
+                lambda: {f.seq: (f, preview(f, limit)) for f in large}
             )
 
     def _turn_frames(self, turn: int):
@@ -526,11 +541,15 @@ class SessionBrain(Brain):
                             s, first, current, readings=values,
                             current=lambda: not self._draft_len and s.planning is self and not self._stopping(),
                         ))
-                return [self._past_image(first), self._past_image(earlier), current]
+                return [self._prepared_image(first), self._prepared_image(earlier), current]
         if earlier is not None:
+            view = self._prepared_image(current)
+            self._overview = view is not current
+            response = ('Use only a single say "short answer" line, without pointing or drawing.' if self._overview
+                        else "Answer the comparison briefly. Point or draw only on image 2.")
             self.feedback.append(
                 f"Image 1 is the earlier screen, {current.t - earlier.t:.1f} seconds before image 2. "
-                "Image 2 is current. Answer the comparison briefly. Point or draw only on image 2."
+                f"Image 2 is current. {response}"
             )
             if self._numbers is not None:
                 seq, latest, readings = self._numbers
@@ -550,7 +569,7 @@ class SessionBrain(Brain):
                     s, earlier, current, readings=digits,
                     current=lambda: not self._draft_len and s.planning is self and not self._stopping(),
                 ))
-            return [self._past_image(earlier), current]
+            return [self._prepared_image(earlier), view]
         self.feedback.append(
             "Only the current screen is available. Say you could not verify a recent change. Do not invent one."
         )
@@ -833,11 +852,12 @@ class SessionBrain(Brain):
 
     async def _turn(self, turn):
         if turn == 1 and self.compare_recent_screen:
-            await asyncio.gather(self._check_numbers(), self._prepare_past_images())
+            await asyncio.gather(self._check_numbers(), self._prepare_images())
         try:
             result = await super()._turn(turn)
         finally:
-            self._past_previews = {}
+            self._previews = {}
+            self._overview = False
             if self._reading:
                 self._reading.cancel()
                 await asyncio.gather(self._reading, return_exceptions=True)

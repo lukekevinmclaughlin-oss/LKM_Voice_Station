@@ -56,7 +56,7 @@ import Testing
         #expect(done.count == 1 && s.executor.postedCount == 0)
     }
 
-    /// `computer.safety.started` with a target flies the Drop there while the
+    /// `computer.safety.started` with a target flies the cursor there while the
     /// gate decides, and posts nothing; without a target, or after Stop, it stays put.
     @MainActor @Test func gateStartFliesToTheTargetAndPostsNothing() async throws {
         func started(_ data: [String: JSONValue]) -> Envelope {
@@ -92,7 +92,7 @@ import Testing
         Envelope(type: type, ts: 0, data: .object(data))
     }
 
-    /// A session whose Drop is previewing cmd c1 at (900, 500) in frame 1; the global point.
+    /// A session whose cursor is previewing cmd c1 at (900, 500) in frame 1; the global point.
     @MainActor func previewing() throws -> (ClientSession, OverlayController, CGPoint) {
         let (s, overlay) = session()
         overlay.model.advance(pointer: .zero)
@@ -124,7 +124,7 @@ import Testing
         #expect(s.executor.postedCount == 0 && s.queue.isEmpty)
     }
 
-    /// Every way the previewed line ends without running takes the Drop back
+    /// Every way the previewed line ends without running takes the cursor back
     /// from the target, with no ripple, and posts nothing.
     @MainActor @Test func aPreviewThatWillNotRunGoesBack() async throws {
         let cases: [(String, (ClientSession, BuddyModel) -> Void)] = [
@@ -190,7 +190,7 @@ import Testing
         s.pump()
         await waitUntil { !done.isEmpty }
         let first = try #require(done.first)
-        // The executor's answer comes back while the Drop is still on its way.
+        // The executor's answer comes back while the cursor is still on its way.
         #expect(first.out.error == "no_target_app")
         #expect(first.flying || Theme.Motion.reduce)
         #expect(s.executor.postedCount == 0)

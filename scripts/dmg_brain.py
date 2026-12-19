@@ -453,6 +453,10 @@ def stage(app: Path, cache: Path, root: Path = ROOT) -> Path:
     log(f"brain installed with {len(rows)} hash-locked dependencies")
     strip_install_paths(brain / "python")
 
+    from bundle_voice import stage as stage_voice
+
+    stage_voice(brain, cache / "voice")
+    log("installed local English neural speech and attribution files")
     prune(brain / "python")
     # Byte-compile once at build time. unchecked-hash: the cache stays valid
     # wherever the app is copied, and the brain runs with -B so it never
