@@ -92,7 +92,10 @@ for a directly loaded model.
   on-device speech. Turn on **Speak replies** to hear the captions. This uses
   your local vision model and cannot click or type. Rapid changes can merge.
   To finish early, choose **Stop following screen changes** or say “Stop following.”
-  A new request, mute, a capture hold or a change of shared area also ends it.
+  A new request normally ends it. To pause descriptions while you ask a question
+  and resume after the answer, choose **Keep following after questions for 2 minutes**.
+  The original timer continues. Mute, a capture hold or changing the shared area
+  ends either mode.
 - After changing the page, ask “What just changed on the screen?” or “Compare this
   screen with the previous one.” Local Live can use one different frame from the
   existing buffer, up to five seconds old when typing or ten seconds when speaking.
@@ -105,7 +108,9 @@ for a directly loaded model.
   comparison uses views up to 672 pixels on the long edge and gives a text
   description without pointing. For a sequence or a “how much did the …”
   question, the latest view keeps its detail and earlier views use up to 896
-  pixels. Use Standard for small labels and detailed screen comparisons.
+  pixels. On macOS, Fast also reduces single images for broad questions like
+  “Describe this page.” Those answers are text only. Choose **Adaptive** for
+  fine detail. Questions about precise coordinates retain the original view.
 - For a numeric comparison, ask “How much did the total increase from the previous
   screen?” The planner uses the two images without earlier conversation answers.
   On macOS, if each screen shows a single standalone number, Apple Vision can also
@@ -116,12 +121,25 @@ for a directly loaded model.
   it writes. A trailing ellipsis marks a draft. Only complete lines can be spoken.
   The bar menu shows times from task activation to the first words, when available,
   and the first complete answer. Both exclude speech recognition and speaker startup.
+  A separate reading times the start of neural playback. After three answers, the
+  menu also shows the median for up to 20 recent answers in the current session.
 - **Command–D** mutes or resumes. You can still type while muted. **Stop** ends Live
   and cancels work. The idle unload timer resumes after Live ends. Leaving the bar
   minimised can keep the mic active.
-- **Guide** can use up to 12 recent question and answer pairs in Local Live,
-  with a shared budget of 3,600 characters. It skips that context for direct
-  screen comparisons and clears the conversation buffer when Live ends.
+- Local Live **Guide** keeps the first exchange and up to 12 recent pairs within
+  3,600 characters. Direct screen comparisons skip that context. A capture hold,
+  a change of shared area or ending Local Live clears it. Choose **Start fresh
+  conversation** from the bar menu while idle to reset conversation and comparison
+  context without unloading your model. Saved history and preferences remain.
+- Ask “Say that again” in Local Live Guide to hear the last answer again.
+  This repeats the text only. No planner request or desktop action runs.
+- With Local Live selected and the microphone idle, use **Settings → Voice →
+  Input level → Check microphone**. Stay quiet for one second, then speak normally
+  for four seconds. The check compares your voice with room noise. It does not
+  store audio, transcribe it or send it to a model.
+- With **System default** selected as the input, **Settings → Voice → Reduce echo**
+  enables macOS voice processing for Local Live. This can affect other apps’ sound.
+  Leave it off for a speaker-to-microphone test so macOS can hear the test cue.
 - In **Settings → Voice**, enable **Speak replies**. In the packaged Apple silicon
   app, **On this Mac → Auto** uses Heart for English. Select Bella, Sky or
   Fenrir to compare voices with **Play a test reply**. An explicit selection

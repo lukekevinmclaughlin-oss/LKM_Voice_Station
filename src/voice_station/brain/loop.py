@@ -1766,6 +1766,11 @@ class Brain:
     async def _preview_answer(self, buffer: str, now: float) -> None:
         """A session can preview the first line without committing a command."""
 
+    # SessionBrain can narrow a local Guide turn to a verbal answer. All
+    # commands still go through the ordinary parser, gate and dispatcher.
+    _verbal_only = False
+    _recall_only = False
+
     def _turn_frames(self, turn: int) -> list[Frame]:
         return self.ring.latest(self.cfg.frames_per_turn)
 
@@ -1813,7 +1818,9 @@ class Brain:
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
-            tasks_summary="" if self.compare_recent_screen else self.tasks.summary(),
+            # A local Guide uses only its bounded private conversation.
+            # The task list can contain earlier sessions and cleared turns.
+            tasks_summary="" if self.compare_recent_screen or self.cfg.live_guide else self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
@@ -1825,6 +1832,8 @@ class Brain:
             guide=self.cfg.guide,
             app_notes=self.app_notes.for_app(self.notes_app()) if self.app_notes else None,
         )
+        if self._verbal_only:
+            parts["verbal"] = True
         context = build_context(**parts)
         # Private hints (the user's memory) and per-app notes reach the model but never the run log.
         logged = build_context(
@@ -1847,6 +1856,12 @@ class Brain:
             host_app_name=self.cfg.host_app_name,
             live_guide=self.cfg.live_guide,
         )
+        if self._verbal_only:
+            from .prompt import spoken_guide_prompt
+
+            prompt = spoken_guide_prompt(self.cfg.language, recall=self._recall_only)
+            if self._recall_only:
+                images = []
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
             f"turn {turn}: frame #{frame.seq} age {1000 * (request_t - obs_t):.0f} ms, "
@@ -2010,7 +2025,7 @@ class Brain:
                     # sentence of prose. Keep it literal. Never feed untrusted
                     # text back as an instruction or repeat the request with
                     # just the last frame.
-                    if (self.cfg.live_guide and self.cfg.guide and self.compare_recent_screen
+                    if (self.cfg.live_guide and self.cfg.guide and (self.compare_recent_screen or self._verbal_only)
                             and not n_cmds and not rejected and len(parser.prose) == 1
                             and not getattr(getattr(self.provider, "timing", None), "truncated", False)):
                         answer = parser.prose[0]

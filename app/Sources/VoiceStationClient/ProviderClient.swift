@@ -18,12 +18,22 @@ public enum ProviderClient {
         }
     }
 
+    /// Do not forward custom headers or credentials to a second URL.
+    private final class DirectRequest: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
     /// Query `/models` on `connection` (OpenAI-compat, Anthropic, or Gemini Native) and return discovered models.
     public static func fetchModels(connection: ProviderConnection, apiKey: String?,
                                    completion: @escaping (Result<[ProviderModelInfo], Error>) -> Void) {
         let base = connection.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
             .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard !base.isEmpty else {
+        guard ProviderValidation.validateBaseURL(base) == nil else {
             DispatchQueue.main.async { completion(.failure(ClientError.invalidURL)) }
             return
         }
@@ -70,7 +80,9 @@ public enum ProviderClient {
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         }
 
-        let session = URLSession(configuration: cfg)
+        cfg.httpShouldSetCookies = false
+        cfg.urlCredentialStorage = nil
+        let session = URLSession(configuration: cfg, delegate: DirectRequest(), delegateQueue: nil)
         session.dataTask(with: req) { data, resp, err in
             defer { session.finishTasksAndInvalidate() }
             if let err {
@@ -79,6 +91,12 @@ public enum ProviderClient {
                 return
             }
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if (300...399).contains(status) {
+                DispatchQueue.main.async {
+                    completion(.failure(ClientError.http(status, "Use the final API base URL. Model listing cannot follow redirects.")))
+                }
+                return
+            }
             guard (200...299).contains(status), let data else {
                 let rawBody = data.map { String(decoding: $0.prefix(300), as: UTF8.self) } ?? ""
                 let scrubbed = BrainLaunch.redact(rawBody.trimmingCharacters(in: .whitespacesAndNewlines),

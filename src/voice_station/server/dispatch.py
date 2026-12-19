@@ -86,7 +86,7 @@ def frame_scope(frame):
     return (frame.width, frame.height, frame.meta.get("display"), frame.meta.get("region"), frame.meta.get("scale"))
 
 
-def stale(cmd, frame, latest, now):
+def stale(cmd, frame, latest, now, *, verify_target=False):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
@@ -98,7 +98,7 @@ def stale(cmd, frame, latest, now):
     # or pixel scale, even while the planner is within its normal grace period.
     if latest is None or frame_scope(frame) != frame_scope(latest):
         return True
-    if now - frame.t <= 1.5:
+    if not verify_target and now - frame.t <= 1.5:
         return False
     if frame.jpeg == latest.jpeg:
         return False
@@ -110,7 +110,10 @@ def stale(cmd, frame, latest, now):
         with Image.open(BytesIO(f.jpeg)) as im:
             return im.crop(box).tobytes()
 
-    return pixels(frame) != pixels(latest)
+    try:
+        return pixels(frame) != pixels(latest)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return True
 
 
 def _reported_name(name: str) -> str:
@@ -301,7 +304,10 @@ class WireSink(Executor):
                 s.last_scroll = (s.clock.now(), cmd.args["dx"], cmd.args["dy"])
             return res
         s.validate_mode(s.mode)
-        if stale(cmd, frame, s.ring.newest(), s.clock.now()):
+        # A local voice turn can outlive a rapidly moving target even
+        # inside the usual latency grace period. Check before posting.
+        verify = bool(getattr(s, "local_live", None) and cmd.verb in {"click", "double", "drag"})
+        if stale(cmd, frame, s.ring.newest(), s.clock.now(), verify_target=verify):
             return ExecResult(cmd, error="stale_target")
         if cmd.verb == "inspect":
             await s.emit("ink.draw", shape="rect", params=cmd.args, color="#4285ff", ttl_ms=1200)
@@ -467,7 +473,7 @@ class SessionBrain(Brain):
     def refuses(self, cmd):
         # Comparison thumbnails have no desktop coordinates. Only text can
         # leave this turn, even if a model ignores the comparison prompt.
-        if self._overview and cmd.verb not in ("say", "answer"):
+        if (self._overview or self._verbal_only) and cmd.verb not in ("say", "answer"):
             return True
         return super().refuses(cmd)
 
@@ -482,10 +488,27 @@ class SessionBrain(Brain):
         from .narration import preview
 
         s = self.executor.s
-        if not (s.local_live and s._local_fast and self.cfg.guide and self.compare_recent_screen):
+        if not (s.local_live and s._local_fast and self.cfg.guide and self.cfg.live_guide):
             return
         frames = self.ring.latest(s.cfg.ring_size)
-        if not frames:
+        if not frames or s.frame_hold(frames[-1]):
+            return
+        if not self.compare_recent_screen:
+            from ..instant import asks_for_overview
+
+            current = frames[-1]
+            if (
+                not asks_for_overview(self.task)
+                or not current.meta.get("meta_received")
+                or current.meta.get("display") is None
+                or current.seq <= s.local_start_seq
+            ):
+                return
+            # Keep more pixels for landscape displays and dense desktops.
+            limit = 640 if max(current.width, current.height) <= 1280 else 896
+            if max(current.width, current.height) > limit:
+                small = await asyncio.to_thread(preview, current, limit)
+                self._previews = {current.seq: (current, small)}
             return
         before = self._previous_screen(frames)
         if before is None:
@@ -500,7 +523,7 @@ class SessionBrain(Brain):
             # Broad comparisons ask for a description, never coordinates.
             # Keep full current detail for numbers, sequences and pointing.
             sources.append(frames[-1])
-            limit = 672
+            limit = 576 if max(frames[-1].width, frames[-1].height) <= 1280 else 672
         large = [f for f in sources if max(f.width, f.height) > limit]
         if large:
             self._previews = await asyncio.to_thread(
@@ -510,7 +533,21 @@ class SessionBrain(Brain):
     def _turn_frames(self, turn: int):
         """Compare two screens or describe a short sequence, with the current screen last."""
         if not self.compare_recent_screen or not self.cfg.guide:
-            return super()._turn_frames(turn)
+            frames = super()._turn_frames(turn)
+            if turn == 1 and frames and not self.compare_recent_screen and self.cfg.live_guide:
+                current = frames[-1]
+                view = self._prepared_image(current)
+                if self._single_reading and self._single_reading[0] is current and not self.executor.s.frame_hold(current):
+                    hint = f"Local OCR estimate: {self._single_reading[1]}. Check against the image. Keep the digits."
+                    self.hints.append(hint)
+                    self.private_hints.append(hint)
+                if view is not current and not self.executor.s.frame_hold(current):
+                    self._overview = True
+                    self.feedback.append(
+                        "Overview only. Output one short say line without coordinates. If detail is unclear, say so."
+                    )
+                    return [view]
+            return frames
         s = self.executor.s
         frames = self.ring.latest(s.cfg.ring_size)
         current = frames[-1]
@@ -545,8 +582,11 @@ class SessionBrain(Brain):
         if earlier is not None:
             view = self._prepared_image(current)
             self._overview = view is not current
-            response = ('Use only a single say "short answer" line, without pointing or drawing.' if self._overview
-                        else "Answer the comparison briefly. Point or draw only on image 2.")
+            response = (
+                "Use one say line. Name visible changes in 15 words. Describe filters, never infer deletions or clicks."
+                if self._overview
+                else "Answer the comparison briefly. Point or draw only on image 2."
+            )
             self.feedback.append(
                 f"Image 1 is the earlier screen, {current.t - earlier.t:.1f} seconds before image 2. "
                 f"Image 2 is current. {response}"
@@ -598,6 +638,25 @@ class SessionBrain(Brain):
                 if earlier.jpeg != current.jpeg:
                     return earlier
         return None
+
+    async def _check_single_reading(self):
+        from .screen_numbers import read_sequence
+
+        s = self.executor.s
+        frame = self.ring.newest()
+        if (not frame or not s.owner or frame.seq <= s.local_start_seq or not frame.meta.get("meta_received")
+                or frame.meta.get("display") is None or s.frame_hold(frame) or s.guard_tripped()):
+            return
+        readings = await read_sequence(frame.jpeg)
+        if not readings:
+            return
+        # The frame or privacy scope can change while Vision runs.
+        if (frame is not self.ring.newest() or not s.local_live or s.frame_hold(frame)
+                or s.guard_tripped() or self.guide_epoch != s._guide_epoch or s.stopping or self._stopping()):
+            return
+        self._single_reading = frame, readings[0]
+
+    _single_reading = None
 
     async def _check_numbers(self):
         from .screen_numbers import read_pair, read_sequence
@@ -851,13 +910,34 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
-        if turn == 1 and self.compare_recent_screen:
-            await asyncio.gather(self._check_numbers(), self._prepare_images())
+        if turn == 1 and self.cfg.live_guide:
+            from .. import instant
+
+            s = self.executor.s
+            if s.local_live and s._local_fast and self.cfg.guide and s.mode == "guide":
+                self._recall_only = bool(
+                    instant.asks_for_recall(self.task) and s.guide_history
+                    and self.guide_epoch == s._guide_epoch and not s.frame_hold()
+                )
+                self._verbal_only = (
+                    self._recall_only or instant.asks_for_brief_reading(self.task)
+                    or instant.asks_for_overview(self.task) or self.compare_recent_screen
+                )
+            if self.compare_recent_screen:
+                await asyncio.gather(self._check_numbers(), self._prepare_images())
+            elif self._verbal_only and instant.asks_for_brief_reading(self.task) and any(
+                word in self.task.casefold().split() for word in ("number", "price", "total", "score", "value")
+            ):
+                await self._check_single_reading()
+            elif self.executor.s._local_fast:
+                await self._prepare_images()
         try:
             result = await super()._turn(turn)
         finally:
             self._previews = {}
             self._overview = False
+            self._verbal_only = self._recall_only = False
+            self._single_reading = None
             if self._reading:
                 self._reading.cancel()
                 await asyncio.gather(self._reading, return_exceptions=True)

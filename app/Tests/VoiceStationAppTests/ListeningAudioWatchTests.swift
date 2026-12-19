@@ -468,3 +468,59 @@ private func runOverlayErrorReset(_ state: AppState) {
     state.checkMicrophoneAudio()
     #expect(!state.live && mic.starts == 2 && mic.stops == 2)
 }
+
+
+@MainActor @Test func levelCheckCancelsTheTapAndIgnoresOldCallbacks() async {
+    let probe = InputLevelCheck()
+    let mic = FakeMic()
+    probe.start(device: 42, process: false, input: mic)
+    let delayed = mic.onLevel
+    #expect(mic.deviceID == 42 && mic.onChunk == nil)
+    #expect(probe.running)
+    probe.stop()
+    probe.stop()
+    delayed?(0.9)
+    await Task.yield()
+    #expect(mic.stops == 1 && !probe.running && probe.level == 0 && mic.onLevel == nil)
+    mic.startError = MicFailure()
+    probe.start(device: nil, process: false, input: mic)
+    #expect(!probe.running && mic.onLevel == nil)
+    let room = Array(repeating: 0.2, count: 25)
+    #expect(InputLevelCheck.result(room: room, speech: []).contains("Too few"))
+    #expect(InputLevelCheck.result(room: room, speech: room).contains("close"))
+    #expect(InputLevelCheck.result(room: room, speech: Array(repeating: 0.5, count: 60)).contains("15 dB"))
+}
+
+@MainActor @Test func silentLocalInputWarnsWithoutChangingDevicesAndCanBeRestarted() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.autoStartBrain = true
+    state.preferredInput = .live
+    var api = ProviderConnection.from(preset: try #require(ProviderPreset.named("custom")))
+    api.baseUrl = "http://127.0.0.1:8081/v1"
+    api.keyless = true
+    state.connections = [api]
+    state.activePlanner = .connection(connectionID: api.id, modelID: "local-vision")
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    state.toggleVoice()
+    defer { state.stop() }
+    let old = try #require(mic.onChunk)
+    for _ in 0..<150 { mic.emit(Data(count: 1920)) }
+    state.checkMicrophoneAudio()
+    #expect(state.silentLocalInput && state.live && mic.starts == 1)
+    mic.emit(Data([1, 0]))
+    state.checkMicrophoneAudio()
+    #expect(!state.silentLocalInput)
+    state.wire(state.session!)
+    state.liveStarted = Date()
+    state.session?.events.localSpeechReady()
+    #expect(state.canRestartLocalInput)
+    state.restartLocalInput()
+    #expect(mic.starts == 2 && mic.stops == 1 && state.live && !state.liveMuted)
+    old(Data(count: 288000))
+    state.checkMicrophoneAudio()
+    #expect(!state.silentLocalInput)
+    state.toggleVoice()
+    state.restartLocalInput()
+    #expect(state.liveMuted && mic.starts == 2)
+}

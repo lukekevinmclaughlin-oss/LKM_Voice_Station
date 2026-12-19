@@ -1,3 +1,4 @@
+import AVFoundation
 import Foundation
 import Testing
 @testable import VoiceStationClient
@@ -684,5 +685,227 @@ extension LocalLiveTests {
         input.reset()
         try await Task.sleep(nanoseconds: 550_000_000)
         #expect(heard == ["How do I search?"])
+    }
+}
+
+
+extension LocalLiveTests {
+    @Test func delayedAudioCannotCompleteAnOldCommand() async throws {
+        let recognizer = StreamingProbe()
+        let session = try await ready(recognizer)
+        var sent: [Envelope] = []
+        session.connection.sentTap = { sent.append($0) }
+        for _ in 0..<6 { session.localLiveAudio(voiced, seq: 1) }
+        let stream = try #require(recognizer.streams.first)
+        stream.report(.partial("Click"))
+        let stale = ProcessInfo.processInfo.systemUptime - 2
+        for _ in 0..<12 { session.localLiveAudio(voiced, seq: 2, capturedAt: stale) }
+        #expect(stream.cancelled)
+        stream.report(.final("Click send"))
+        #expect(!sent.contains { $0.type == EventType.inputTextAppend })
+        #expect(recognizer.streams.count == 1)
+        for _ in 0..<6 { session.localLiveAudio(voiced, seq: 3) }
+        #expect(recognizer.streams.count == 2)
+        session.stopLive()
+    }
+
+    @Test func naturalClausesPreserveAmountsTimesAndPunctuation() {
+        let first = "The new total is 1,230.45 at 12:45,"
+        let second = "which puts this month comfortably ahead of the previous one."
+        #expect(NaturalVoices.phrases(first + " " + second) == [first, second])
+        #expect(NaturalVoices.phrases("One, two, three.") == ["One, two, three."])
+        let left = "The number increased from 210 to 360"
+        let right = "and the background changed from grey to yellow."
+        #expect(NaturalVoices.phrases(left + " " + right) == [left, right])
+        let short = "The field and the label are blue."
+        #expect(NaturalVoices.phrases(short) == [short])
+    }
+
+    @Test func contextSuggestionOnlyShrinksToAnAvailableSizeWithinBudget() {
+        let gb: UInt64 = 1 << 30
+        #expect(LocalMemoryFit.smallerContext(weightsBytes: 4 * gb, current: 8192, totalMemoryBytes: 16 * gb) == nil)
+        #expect(LocalMemoryFit.smallerContext(weightsBytes: 20 * gb, current: 8192, totalMemoryBytes: 16 * gb) == nil)
+        #expect(LocalMemoryFit.smallerContext(weightsBytes: 10 * gb, current: 32768, totalMemoryBytes: 16 * gb) == 16384)
+    }
+}
+
+
+extension LocalLiveTests {
+    @Test func rumbleFilterKeepsSpeechAndRejectsLowFrequencyNoiseWithoutChunkEdges() {
+        func tone(_ hz: Double) -> [Int16] {
+            (0..<4800).map { Int16(8000 * sin(Double($0) * (2 * Double.pi * hz / 24000))) }
+        }
+        var filter = SpeechHighPass()
+        var low = tone(40)
+        filter.process(&low)
+        #expect(AudioLevel.rms(Array(low.dropFirst(480))) < 0.02)
+        var voice = tone(500)
+        var first = Array(voice.prefix(1200)), second = Array(voice.dropFirst(1200))
+        var segmented = filter
+        filter.process(&voice)
+        segmented.process(&first)
+        segmented.process(&second)
+        #expect(voice == first + second)
+        #expect(AudioLevel.rms(voice) > 0.16)
+    }
+
+    @Test func protectsSoftFinalSyllablesOnlyAfterAQuietLeadIn() {
+        func chunk(_ gain: Int16) -> Data {
+            PCMChunker.littleEndian(Array(repeating: gain, count: 960))
+        }
+        for tail in [0, 1, 4, 12] {
+            var vad = LocalUtterance(fast: true, allowSoftSpeech: true)
+            for _ in 0..<12 { _ = vad.append(chunk(32)) }    // −60 dBFS room
+            for i in 0..<10 { _ = vad.append(chunk(i % 2 == 0 ? 790 : 1150)) }
+            #expect(vad.recording)
+            let count = tail >= 2 ? 12 : 8
+            for i in 0..<count {
+                let result = vad.append(chunk(i < tail ? 140 : 32))
+                if i < count - 1 { #expect(result == .waiting) }
+                else if case .speech = result {} else { Issue.record("No bounded endpoint") }
+            }
+            #expect(!vad.recording)
+        }
+    }
+
+    @Test func fluctuatingRoomAtStartupStillAllowsSpeakingAndStopping() {
+        var vad = LocalUtterance(fast: true, allowSoftSpeech: true)
+        for i in 0..<90 {
+            let gain: Int16 = [260, 340, 285, 395, 270, 355][i % 6]
+            _ = vad.append(PCMChunker.littleEndian(Array(repeating: gain, count: 960)))
+        }
+        #expect(!vad.recording)
+        for _ in 0..<6 { _ = vad.append(voiced) }
+        #expect(vad.recording)
+        for _ in 0..<7 { _ = vad.append(silence) }
+        guard case .speech = vad.append(silence) else { Issue.record("Missed end"); return }
+    }
+
+    @Test func newGuideConversationIsSeparateFromARegularCommand() {
+        let session = labelSession { _, _, _ in }
+        var sent: [Envelope] = []
+        session.connection.sentTap = { sent.append($0) }
+        #expect(session.resetLocalConversation())
+        #expect(sent.last?.type == EventType.sessionConfig)
+        #expect(sent.last?.data["reset_guide"] == .bool(true))
+        #expect(!sent.contains { $0.type == EventType.inputTextAppend })
+        session.stopLive()
+        #expect(!session.resetLocalConversation())
+    }
+}
+
+
+@Test func quietRecognitionGainIsBoundedAndContinuousAcrossChunks() throws {
+    let source: [Int16] = [.min, -12_000, -100, 0, 100, 12_000, .max]
+    func converted(_ samples: [Int16]) throws -> [Int16] {
+        let buffer = try #require(AppleOnDeviceSpeech.recognitionBuffer(PCMChunker.littleEndian(samples)))
+        let data = try #require(buffer.int16ChannelData?[0])
+        return Array(UnsafeBufferPointer(start: data, count: samples.count))
+    }
+    let output = try converted(source)
+    #expect(output == output.sorted())
+    #expect(output[3] == 0 && output[4] > 350 && output[2] == -output[4])
+    let pieces = try converted(Array(source.prefix(3))) + converted(Array(source.dropFirst(3)))
+    #expect(output == pieces)
+}
+
+extension LocalLiveTests {
+    @Test func continuingFollowUsesFreshTokensAndTheOriginalDeadline() throws {
+        let session = labelSession { _, _, _ in }
+        defer { session.close() }
+        var now = 100.0
+        session.followClock = { now }
+        var changes = [Bool]()
+        var speech = [String]()
+        session.events.followingScreen = { changes.append($0) }
+        session.events.say = { speech.append($0) }
+        func task(_ id: String, _ state: String) {
+            session.handle(Envelope(type: EventType.taskUpdated, ts: 0,
+                                    data: ["task_id": .string(id), "state": .string(state), "title": "test"]))
+        }
+        func caption(_ token: String) {
+            session.handle(Envelope(type: EventType.liveTranscript, ts: 0,
+                                    data: ["role": "agent", "text": "Updated", "final": true, "follow_id": .string(token)]))
+        }
+        session.setScreenFollowing(true, throughQuestions: true)
+        let first = try #require(session.followID)
+        session.sendText("What changed?")
+        #expect(session.followID == nil)
+        caption(first)
+        task("a", "active")
+        task("old", "done")
+        #expect(session.followID == nil && speech.isEmpty)
+        now = 219
+        task("a", "done")
+        let second = try #require(session.followID)
+        #expect(first != second && changes == [true])
+        caption(first)
+        caption(second)
+        #expect(speech == ["Updated"])
+        session.sendText("Which menu?")
+        task("b", "active")
+        now = 221
+        task("b", "done")
+        #expect(changes == [true, false] && session.followID == nil && session.executor.postedCount == 0)
+    }
+
+    @Test func privacyAndStopCancelFollowDuringAQuestion() throws {
+        for reason in 0..<5 {
+            let session = labelSession { _, _, _ in }
+            defer { session.close() }
+            var changes = [Bool]()
+            session.events.followingScreen = { changes.append($0) }
+            session.setScreenFollowing(true, throughQuestions: true)
+            session.sendText("Where did it go?")
+            func task(_ state: String) {
+                session.handle(Envelope(type: EventType.taskUpdated, ts: 0,
+                                       data: ["task_id": "t1", "state": .string(state), "title": "test"]))
+            }
+            task("active")
+            switch reason {
+            case 0: session.heldFrames(.noBounds, since: 0)
+            case 1: session.muteLocalLive(true); session.muteLocalLive(false)
+            case 2: session.setScreenFollowing(false)
+            case 3: session.sendText("Stop following")
+            default: task("failed")
+            }
+            task("done")
+            #expect(changes == [true, false] && session.followID == nil)
+        }
+    }
+
+    @Test func aShortenedFinalGetsOneNewLocalPassAndNeverExecutesThePreview() async throws {
+        let r = StreamingProbe()
+        let session = try await ready(r)
+        defer { session.close() }
+        var sent = [Envelope]()
+        session.connection.sentTap = { sent.append($0) }
+        phrase(session)
+        let stream = try #require(r.streams.first)
+        stream.report(.partial("Close the window tomorrow"))
+        stream.report(.final("Close the window."))
+        for _ in 0..<100 where r.buffered.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(r.buffered.count == 1)
+        #expect(sent.filter { $0.type == EventType.inputTextAppend }.map { $0.data["text"]?.string } == ["complete recording"])
+        #expect(!LocalDictation.lostEnding(final: "Blue.", partial: "Blue!"))
+        #expect(!LocalDictation.lostEnding(final: "one", partial: "two more"))
+    }
+
+    @Test func syntheticLongSessionKeepsOnlyTheCurrentUtterance() {
+        var detector = LocalUtterance(fast: true, allowSoftSpeech: true)
+        let speech = PCMChunker.littleEndian(Array(repeating: Int16(1024), count: 960))
+        var complete = 0, largest = 0
+        for _ in 0..<1200 {
+            for packet in [silence, silence, silence, voiced, speech, voiced, speech, voiced] {
+                _ = detector.append(packet)
+            }
+            for _ in 0..<10 {
+                if case .speech(let pcm) = detector.append(silence) {
+                    complete += 1
+                    largest = max(largest, pcm.count)
+                }
+            }
+        }
+        #expect(complete == 1200 && largest <= 20 * speech.count && !detector.recording)
     }
 }

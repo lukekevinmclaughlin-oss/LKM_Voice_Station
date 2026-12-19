@@ -69,13 +69,11 @@ public struct PCMChunker {
     }
 
     public static func littleEndian(_ s: [Int16]) -> Data {
-        var d = Data(capacity: s.count * 2)
-        for v in s {
-            let u = UInt16(bitPattern: v)
-            d.append(UInt8(u & 0xFF))
-            d.append(UInt8(u >> 8))
-        }
-        return d
+        #if _endian(little)
+        return s.withUnsafeBytes { Data($0) }
+        #else
+        return s.map { $0.littleEndian }.withUnsafeBytes { Data($0) }
+        #endif
     }
 }
 
@@ -144,6 +142,30 @@ public protocol MicrophoneStreaming: AnyObject {
     func stop()
 }
 
+/// Remove DC, fan and desk rumble before level detection. Two-pole
+/// Butterworth high pass at 220 Hz for the converted mono 24 kHz stream.
+/// State belongs to one tap and is discarded on any format change.
+package struct SpeechHighPass {
+    private static let k = tan(Double.pi * 220 / 24_000)
+    private static let b = 1 / (1 + sqrt(2.0) * k + k * k)
+    private static let a1 = 2 * (k * k - 1) * b
+    private static let a2 = (1 - sqrt(2.0) * k + k * k) * b
+    private var z1 = 0.0, z2 = 0.0
+
+    package init() {}
+
+    package mutating func process(_ samples: inout [Int16]) {
+        for index in samples.indices {
+            let input = Self.b * Double(samples[index])
+            let y = input + z1
+            z1 = z2 - 2 * input - Self.a1 * y
+            z2 = input - Self.a2 * y
+            samples[index] = Int16(clamping: Int(y.rounded()))
+        }
+        if abs(z1) + abs(z2) < 1e-12 { z1 = 0; z2 = 0 }
+    }
+}
+
 /// Microphone -> 24 kHz mono PCM16 chunks. Starting it opens the mic (and may
 /// prompt for permission); nothing starts it until the user holds the talk key.
 public final class MicStreamer: MicrophoneStreaming {
@@ -155,6 +177,11 @@ public final class MicStreamer: MicrophoneStreaming {
     public private(set) var running = false
     /// Core Audio device to open; nil = the system default input.
     public var deviceID: UInt32?
+    /// Opt in only on the system route. Voice processing binds both IO
+    /// nodes, so it must never override an explicitly selected input.
+    public var processVoice = false
+    public var filterRumble = false
+    private var highPass = SpeechHighPass()
 
     public init() {}
 
@@ -163,12 +190,26 @@ public final class MicStreamer: MicrophoneStreaming {
     public func start() throws {
         guard !running else { return }
         let input = engine.inputNode
+        let processing = processVoice && deviceID == nil
+        if input.isVoiceProcessingEnabled != processing {
+            try input.setVoiceProcessingEnabled(processing)
+        }
+        defer {
+            // A failed start must release the processing route too. stop()
+            // cannot do that when the engine never reached running state.
+            if !running && processing && input.isVoiceProcessingEnabled {
+                try? input.setVoiceProcessingEnabled(false)
+            }
+        }
+        // Voice processing can renegotiate hardware formats. Install the
+        // tap only after it has selected the input and output formats.
         if var id = deviceID, let unit = input.audioUnit {
             // A device that vanished since Settings listed it: keep the default.
             _ = AudioUnitSetProperty(unit, kAudioOutputUnitProperty_CurrentDevice, kAudioUnitScope_Global, 0,
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
-        let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        let fmt = processing ? input.outputFormat(forBus: 0)
+            : Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
         guard fmt.channelCount > 0, fmt.sampleRate.isFinite, fmt.sampleRate > 0 else {
             throw NSError(domain: "VoiceStation.Microphone", code: 1,
                           userInfo: [NSLocalizedDescriptionKey: "The microphone has no usable audio format."])
@@ -178,6 +219,8 @@ public final class MicStreamer: MicrophoneStreaming {
                           userInfo: [NSLocalizedDescriptionKey: "The microphone format cannot be converted to speech audio."])
         }
         converter = fresh
+        highPass = SpeechHighPass()
+        chunker = PCMChunker()
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
         do {
             try engine.start()
@@ -204,6 +247,9 @@ public final class MicStreamer: MicrophoneStreaming {
         guard running else { return }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
+        if engine.inputNode.isVoiceProcessingEnabled {
+            try? engine.inputNode.setVoiceProcessingEnabled(false)
+        }
         running = false
         if let tail = chunker.flush() { onChunk?(tail) }
     }
@@ -216,9 +262,11 @@ public final class MicStreamer: MicrophoneStreaming {
             // A device can renegotiate its rate without stopping the tap.
             // Never feed a stale converter or splice its tail into a new route.
             converter = PCMConverter(from: buf.format)
+            highPass = SpeechHighPass()
             chunker = PCMChunker()
         }
-        guard let samples = converter?.convert(buf), !samples.isEmpty else { return }
+        guard var samples = converter?.convert(buf), !samples.isEmpty else { return }
+        if filterRumble { highPass.process(&samples) }
         onLevel?(AudioLevel.level(samples))
         for c in chunker.push(samples) { onChunk?(c) }
     }

@@ -132,6 +132,7 @@ public struct SessionEvents {
     /// Incomplete Guide text, never spoken, executed or committed to history.
     public var localReading: (String) -> Void = { _ in }
     public var localReplyDraft: (String) -> Void = { _ in }
+    public var localPlaybackStarted: (String) -> Void = { _ in }
     public var localWatch: (String?) -> Void = { _ in }
     public var followingScreen: (Bool) -> Void = { _ in }
     public var localSpeechReady: () -> Void = {}
@@ -264,31 +265,101 @@ public final class ClientSession {
     }
 
     private(set) var followID: String?
+    // One explicit two-minute grant. A question replaces the server token,
+    // never the original deadline. Holds, mute and stop revoke both.
+    private var followWindow: (id: UUID, until: Double)?
+    private var followQuestion: String?
+    private var followPaused = false
+    private var resumeAfterAnswer = false
+    private var following: Bool { followID != nil || followWindow != nil }
+    var followClock: () -> Double = { ProcessInfo.processInfo.systemUptime }
 
-    public func setScreenFollowing(_ enabled: Bool) {
+    private func pauseForQuestion() {
+        guard followWindow != nil else { setScreenFollowing(false); return }
+        guard !followPaused else { return }
+        followPaused = true
+        followID = nil
+        showReading("")
+        stopSpeaking()
+        var update = SessionConfigUpdate()
+        update.follow_screen = ""
+        if !closed { send(EventType.sessionConfig, update) }
+    }
+
+    private func afterQuestion() {
+        guard let window = followWindow, followPaused, resumeAfterAnswer, !planning else { return }
+        guard followClock() < window.until, canFollow else {
+            setScreenFollowing(false)
+            return
+        }
+        followPaused = false
+        resumeAfterAnswer = false
+        subscribeToChanges()
+    }
+
+    private var canFollow: Bool {
+        guard config.mode == .guide, hasWatchSource, !localMuted, let route = localRoute,
+              live?.provider == route.rawValue, brainVerified, !closed, !stopped, !planning,
+              !inputUnfinished, !takeoverPending, framesHeld == nil, lastCaptureFailure == nil,
+              overlay?.model.confirm == nil else { return false }
+        return true
+    }
+
+    private func subscribeToChanges() {
+        let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        followID = id
+        var update = SessionConfigUpdate()
+        update.follow_screen = id
+        send(EventType.sessionConfig, update)
+    }
+
+    @discardableResult
+    public func resetLocalConversation() -> Bool {
+        guard config.mode == .guide, let route = localRoute, live?.provider == route.rawValue,
+              !planning, !inputUnfinished, !closed, !stopped, !takeoverPending,
+              overlay?.model.confirm == nil else { return false }
+        dismissLocalPreview()
+        stopSpeaking()
+        endReplyDraft()
+        dictation?.reset()
+        if !localMuted { dictation?.prepare() }
+        showReading("")
+        var update = SessionConfigUpdate()
+        update.reset_guide = true
+        send(EventType.sessionConfig, update)
+        return true
+    }
+
+    public func setScreenFollowing(_ enabled: Bool, throughQuestions: Bool = false) {
         if enabled {
-            guard followID == nil, config.mode == .guide, hasWatchSource, !localMuted,
-                  let route = localRoute, live?.provider == route.rawValue, brainVerified,
-                  !closed, !stopped, !planning, !inputUnfinished, !takeoverPending,
-                  framesHeld == nil, lastCaptureFailure == nil, overlay?.model.confirm == nil else { return }
+            guard !following, canFollow else { return }
             stopSpeaking()
             labelPreview.cancel()
-            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
-            followID = id
+            let grant = UUID()
+            if throughQuestions { followWindow = (grant, followClock() + 120) }
+            subscribeToChanges()
+            let token = followID
             DispatchQueue.main.asyncAfter(deadline: .now()+120) { [weak self] in
-                guard let self, self.followID == id else { return }
+                guard let self, self.followID == token || self.followWindow?.id == grant else { return }
                 self.setScreenFollowing(false)
             }
         } else {
-            guard followID != nil else { return }
+            guard following else { return }
+            let active = followID != nil
+            followWindow = nil
+            followQuestion = nil
+            followPaused = false
+            resumeAfterAnswer = false
             followID = nil
-            stopSpeaking()
+            if active {
+                stopSpeaking()
+                var update = SessionConfigUpdate()
+                update.follow_screen = ""
+                if !closed { send(EventType.sessionConfig, update) }
+            }
         }
         showReading("")
         events.followingScreen(enabled)
-        var update = SessionConfigUpdate()
-        update.follow_screen = followID ?? ""
-        if !closed { send(EventType.sessionConfig, update) }
     }
 
     public func dismissLocalPreview() {
@@ -315,8 +386,15 @@ public final class ClientSession {
                 if followID == nil { events.log("Screen follow needs an idle Local Live Guide with screen sharing and the mic on.") }
                 return true
             }
-            setScreenFollowing(false)
-            if ["stop following", "stop following my screen", "stop describing changes"].contains(words) { return true }
+            if ["stop following", "stop following my screen", "stop describing changes",
+                "stop", "cancel", "never mind", "nevermind"].contains(words) {
+                setScreenFollowing(false)
+                if words.hasPrefix("stop ") { return true }
+            } else if LocalLabelPreview.watchTarget(text) != nil {
+                setScreenFollowing(false)
+            } else {
+                pauseForQuestion()
+            }
         }
         if labelPreview.watching {
             labelPreview.cancel()
@@ -357,6 +435,7 @@ public final class ClientSession {
     private var dictation: LocalDictation?
     private var localMuted = false
     private var echoUntil: TimeInterval = 0
+    private var lastLocalPCM: TimeInterval?
     private var replyDetector = LocalUtterance(fast: true)
     public var headphoneOutput: LocalOutput?
     var currentOutput: () -> LocalOutput? = LocalOutput.current
@@ -680,6 +759,7 @@ public final class ClientSession {
         // Launching any app can trigger a retry in Private mode.
         guard lastCaptureFailure != message else { return }
         lastCaptureFailure = message
+        dismissLocalPreview()
         overlay?.model.showError(message)
         events.error(ErrorEvent(code: "capture_start", message: message))
     }
@@ -739,7 +819,7 @@ public final class ClientSession {
             dictation?.reset()
             stopSpeaking()
             if !replay && !steer && localWatchRequest(text) { return }
-            setScreenFollowing(false)
+            if replay || steer { setScreenFollowing(false) } else { pauseForQuestion() }
             if labelPreview.watching { labelPreview.cancel() }
             previewLabel(replay ? "" : text)
         }
@@ -1098,7 +1178,7 @@ public final class ClientSession {
                 input.preview = { [weak self, weak input] text in
                     guard let self, self.dictation === input, !self.closed else { return }
                     if !text.isEmpty {
-                        self.setScreenFollowing(false)
+                        self.pauseForQuestion()
                         self.endReplyDraft()
                     }
                     self.events.localPreview(text)
@@ -1142,9 +1222,18 @@ public final class ClientSession {
 
     /// Called only on the main queue. A local mic never falls through to
     /// sendAudio while the ownership or Live response is still pending.
-    public func localLiveAudio(_ chunk: Data, seq: UInt32) {
+    public func localLiveAudio(_ chunk: Data, seq: UInt32, capturedAt: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard let route = localRoute, live?.provider == route.rawValue, !localMuted, !closed, !stopped else { return }
         let now = ProcessInfo.processInfo.systemUptime
+        let delayed = now - capturedAt >= 0.8
+        if let last = lastLocalPCM, delayed || capturedAt - last >= 0.8 || capturedAt < last {
+            // A suspended tap or congested UI must not splice a stale
+            // command into the next utterance. Both routes discard PCM.
+            muteLocalLive(true)
+            muteLocalLive(false)
+        }
+        guard !delayed else { return }
+        lastLocalPCM = capturedAt
         if playbackActive { echoUntil = now + 0.30 }
         if let output = headphoneOutput, currentOutput() != output {
             headphoneOutput = nil
@@ -1176,6 +1265,7 @@ public final class ClientSession {
     public func muteLocalLive(_ muted: Bool) {
         guard localRoute != nil else { return }
         localMuted = muted
+        lastLocalPCM = nil
         if muted {
             dismissLocalPreview()
             dictation?.reset()
@@ -1196,6 +1286,7 @@ public final class ClientSession {
         headphoneOutput = nil
         localMuted = false
         localRoute = nil
+        lastLocalPCM = nil
         echoUntil = 0
         stopSpeaking()
     }
@@ -1275,7 +1366,7 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
-        if followID != nil, let latest, latest != f.mapping { setScreenFollowing(false) }
+        if following, let latest, latest != f.mapping { setScreenFollowing(false) }
         lastCaptureFailure = nil
         lastFrameSeq = max(lastFrameSeq, f.seq)
         // A frame goes out: whatever held frames before (even a capture that
@@ -1495,7 +1586,9 @@ public final class ClientSession {
                 planning = l.label == "Thinking" || l.label == "Working"
                 if l.label == "Paused" || l.label == "Listening" {
                     takeoverPending = false
-                    halt(nack: nil)
+                    let returning = l.label == "Listening" && followWindow != nil
+                    halt(nack: nil, keepingDictation: returning)
+                    if returning { afterQuestion() }
                 }
                 overlay?.model.setLabel(Self.shownLabel(l.label, microphoneOpen: microphoneCapturing), detail: l.detail)
                 events.label(l)
@@ -1533,8 +1626,17 @@ public final class ClientSession {
             if let t = try? env.payload(TaskUpdated.self) {
                 if localRoute != nil {
                     if t.state == "active" {
-                        setScreenFollowing(false)
+                        if followPaused {
+                            followQuestion = t.task_id
+                            resumeAfterAnswer = false
+                        } else { setScreenFollowing(false) }
                         if labelPreview.watching { labelPreview.cancel() }
+                    } else if t.task_id == followQuestion {
+                        followQuestion = nil
+                        if t.state == "done" {
+                            resumeAfterAnswer = true
+                            afterQuestion()
+                        } else { setScreenFollowing(false) }
                     }
                     if t.state == "active", !stopped, !takeoverPending, !closed { draftTaskID = t.task_id }
                     else if draftTaskID == t.task_id { endReplyDraft() }
@@ -1600,11 +1702,13 @@ public final class ClientSession {
                     showReading("")
                     if t.text.isEmpty { setScreenFollowing(false); return }
                     // Never queue a backlog of narration or interpret captions as commands.
-                    if !playbackActive { say(String(t.text.prefix(320))) }
+                    if !playbackActive && (speaker as? NeuralSpeech)?.isPreparing != true {
+                        say(String(t.text.prefix(320)))
+                    }
                     else { events.say(String(t.text.prefix(320))) }
                     return
                 }
-                if t.role == "user", t.final == true { setScreenFollowing(false) }
+                if t.role == "user", t.final == true { pauseForQuestion() }
                 if t.role == "agent", t.final == false, localRoute != nil || live == nil {
                     guard draftTaskID != nil, let route = localRoute, live?.provider == route.rawValue,
                           framesHeld == nil, !closed, !stopped, !takeoverPending else { return }
@@ -1699,6 +1803,7 @@ public final class ClientSession {
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
+        let replyID = draftTaskID
         endReplyDraft()
         overlay?.model.say(text)
         if live == nil, !stopped {
@@ -1707,7 +1812,11 @@ public final class ClientSession {
             // Suppress the speaker tail and the brief synth startup delay.
             replyDetector = LocalUtterance(fast: true)
             echoUntil = ProcessInfo.processInfo.systemUptime + 0.35
-            system.speak(text)
+            if let neural = system as? NeuralSpeech, let replyID {
+                neural.speak(text) { [weak self] in self?.events.localPlaybackStarted(replyID) }
+            } else {
+                system.speak(text)
+            }
         }
         events.say(text)
     }

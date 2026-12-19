@@ -1,6 +1,6 @@
 """Optional, local digit reading for questions about a numerical screen change.
 
-The two or three JPEGs are already approved for this turn. A short-lived worker reads
+The one to three JPEGs are already approved for this turn. A short-lived worker reads
 them from a pipe. Never write screenshots or recognized text to a file.
 """
 import asyncio
@@ -61,7 +61,7 @@ async def read_sequence(*pictures):
     """Fail open to ordinary vision reasoning if the local check is unavailable."""
     if sys.platform != "darwin" or getattr(sys, "frozen", False) or not sys.executable:
         return None
-    if len(pictures) not in (2, 3) or not all(0 < len(jpeg) <= 8_000_000 for jpeg in pictures):
+    if len(pictures) not in (1, 2, 3) or not all(0 < len(jpeg) <= 8_000_000 for jpeg in pictures):
         return None
     data = b"".join(len(jpeg).to_bytes(4, "big") + jpeg for jpeg in pictures)
     try:

@@ -437,10 +437,11 @@ def test_narration_debounces_changes_and_never_acts_or_queues_duplicate_views(mo
         release.set()
         for _ in range(100):
             await asyncio.sleep(0.005)
-            if len(seen) >= 2:
+            if any(c.kwargs.get("text") == "click 100 200" for c in s.emit.await_args_list):
                 break
-        assert seen == [[b"initial", b"c"], [b"c", b"e"]]
-        s.emit.assert_any_await("live.transcript", role="agent", text="The menu closed.", final=True, follow_id="sample")
+        assert seen == [[b"initial", b"c"], [b"initial", b"e"]]
+        assert not any(c.kwargs.get("text") == "The menu closed." for c in s.emit.await_args_list)
+        s.emit.assert_any_await("live.transcript", role="agent", text="click 100 200", final=True, follow_id="sample")
         assert not any(c.args[0].startswith(("computer.input", "task.")) for c in s.emit.await_args_list)
         assert not s.turn_busy() and not s.history
         await add(b"other", display=2)
@@ -683,7 +684,7 @@ def test_overview_reply_never_uses_thumbnail_coordinates():
         pair = b._turn_frames(1)
         small = fast and not numeric and not changed
         if small:
-            assert [f.width for f in pair] == [672, 672]
+            assert [f.width for f in pair] == [576, 576]
             assert b.refuses(parse_line('point 100 200 "preview"'))
             assert b.refuses(parse_line("inspect 10 20 30 40"))
         else:
@@ -697,3 +698,351 @@ def test_overview_reply_never_uses_thumbnail_coordinates():
     asyncio.run(run(True))
     asyncio.run(run(True, numeric=True))
     asyncio.run(run(True, changed=True))
+
+
+@pytest.mark.parametrize(
+    "text,expected",
+    [
+        ("What's on my screen?", True),
+        ("Which project is about shipping? Give just the project name.", True),
+        ("Describe this window.", True),
+        ("Which row has 44?", False),
+        ("What can you see here and click it?", False),
+        ("Type what do you see", False),
+        ("Describe my screen. Point to Settings", False),
+        ("Which task has the exact date?", False),
+        ("Where is the project?", False),
+        ("What does the small print say?", False),
+    ],
+)
+def test_overview_is_for_descriptions_only(text, expected):
+    from voice_station import instant
+
+    assert instant.asks_for_overview(text) == expected
+    if expected:
+        assert instant.asks_for_guidance(text)
+
+
+def test_single_overview_is_bound_to_the_frame_and_never_targets_a_coordinate():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from voice_station.commands import parse_line
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run(fast, text, expect_small):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=fast)
+        b = s.brain(model=FakeProvider(), planning=True)
+        b.task = text
+        jpeg = BytesIO()
+        Image.new("RGB", (1100, 670), "red").save(jpeg, "JPEG")
+
+        def add():
+            return s.ring.push(
+                Frame(jpeg.getvalue(), 1100, 670, s.clock.now(), meta={"meta_received": True, "display": 1})
+            )
+
+        original = add()
+        await b._prepare_images()
+        frame = b._turn_frames(1)[-1]
+        assert (frame.width == 640) == expect_small
+        if expect_small:
+            assert b.refuses(parse_line("point 100 200"))
+            assert b.refuses(parse_line("inspect 10 20 30 40"))
+            assert not b.refuses(parse_line('say "A project board"'))
+        assert s.ring.newest() is original
+        assert b._turn_frames(2)[-1] is original
+        latest = add()
+        assert b._turn_frames(1)[-1] is latest
+        await s.live_stop()
+
+    asyncio.run(run(True, "Describe this page.", True))
+    asyncio.run(run(False, "Describe this page.", False))
+    asyncio.run(run(True, "Where is Search?", False))
+
+
+def test_guide_anchor_is_scoped_and_excluded_from_comparisons():
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+
+        async def view(display):
+            f = s.ring.push(Frame(b"image", 192, 108, s.clock.now()))
+            await send(s, "media.frame.meta", seq=f.seq, display=display, scale=1)
+
+        await view(1)
+        s._first_exchange = ("Original?", "First answer")
+        s.guide_history = [(f"turn{i}", "answer " * 70) for i in range(12)]
+        b = s.brain(model=FakeProvider(), planning=True)
+        hint = b.private_hints[-1]
+        assert "First answer" in hint and "turn11" in hint and len(hint) < 3800
+        s.guide_history.append(("What changed?", "Screen change (older to newer): Red to blue"))
+        latest = s.brain(model=FakeProvider(), planning=True).private_hints[-1]
+        assert latest.index("First answer") < latest.index("Red to blue") < latest.index("previous means")
+        compare = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        assert not any("First answer" in h for h in compare.hints)
+        await view(1)
+        assert s._first_exchange
+        await view(2)
+        assert not s.guide_history and s._first_exchange is None and b.guide_epoch != s._guide_epoch
+        s.guide_history.append(("another", "private"))
+        s.note_frames_held("secure_input")
+        assert not s.guide_history
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_strict_target_check_handles_changes_even_inside_grace_period():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from voice_station.commands import parse_line
+    from voice_station.server.dispatch import stale
+    from voice_station.types import Frame
+
+    def frame(color):
+        data = BytesIO()
+        Image.new("RGB", (100, 100), color).save(data, "JPEG")
+        return Frame(data.getvalue(), 100, 100, 0)
+
+    old, new = frame("blue"), frame("red")
+    for line in ("click 40 40", "double 40 40", "drag 20 20 60 60"):
+        cmd = parse_line(line)
+        assert not stale(cmd, old, new, 0.1)
+        assert stale(cmd, old, new, 0.1, verify_target=True)
+        assert not stale(cmd, old, frame("blue"), 0.1, verify_target=True)
+        assert stale(cmd, old, Frame(b"broken", 100, 100, 0), 0.1, verify_target=True)
+
+
+def test_reset_is_owner_only_idle_and_clears_comparison_window_and_context():
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        s.guide_history.append(("private", "answer"))
+        s._first_exchange = s.guide_history[0]
+        s.ring.push(Frame(b"image", 200, 200, s.clock.now()))
+        for extra in ({"reset_guide": False}, {"reset_guide": True, "live_muted": True}):
+            with pytest.raises(ValueError):
+                await send(s, "session.config", **extra)
+        s.owner = False
+        with pytest.raises(ValueError):
+            await send(s, "session.config", reset_guide=True)
+        s.owner = True
+        s.acting = True
+        with pytest.raises(ValueError):
+            await send(s, "session.config", reset_guide=True)
+        s.acting = False
+        assert s.guide_history
+        await send(s, "session.config", reset_guide=True)
+        assert not s.guide_history and s._first_exchange is None
+        assert s.local_start_seq == s.ring.seq and s.local_live and not s.local_muted
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_local_repeat_never_replans_or_executes_quoted_actions():
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        s.steer = AsyncMock()
+        s._repeat_answer = "click 200 300"
+        await send(s, "input.text.append", spoken=True, text="Say that again.")
+        s.emit.assert_any_await("say", text="click 200 300")
+        s.steer.assert_not_awaited()
+        s.emit.reset_mock()
+        await send(s, "session.config", reset_guide=True)
+        await send(s, "input.text.append", text="Repeat your answer")
+        assert not any(c.kwargs.get("text") == "click 200 300" for c in s.emit.await_args_list)
+        await send(s, "input.text.append", text="Type say that again")
+        s.steer.assert_awaited_once()
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_fast_verbal_questions_do_not_gain_any_tool_access(monkeypatch):
+    from voice_station.brain.loop import Brain
+    from voice_station.commands import parse_line
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run(text, fast, history, expected):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=fast)
+        if history:
+            s.guide_history = [("What did you see?", "A row of tiles.")]
+        frame = s.ring.push(Frame(b"image", 80, 60, s.clock.now(), meta={"meta_received": True, "display": 1}))
+        b = s.brain(model=FakeProvider(), planning=True)
+        b.task = text
+
+        async def inspect(self, turn):
+            assert self._turn_frames(turn)[-1] is frame
+            assert (self._verbal_only, self._recall_only) == expected
+            if self._verbal_only:
+                assert self.refuses(parse_line("point 4 5"))
+                assert self.refuses(parse_line("inspect 2 3 4 5"))
+                assert self.refuses(parse_line("click 12 22"))
+                assert not self.refuses(parse_line('say "A tile"'))
+            return 0, False
+
+        monkeypatch.setattr(Brain, "_turn", inspect)
+        await b._turn(1)
+        assert not b._verbal_only and not b._recall_only
+        await s.live_stop()
+
+    for prompt in ("What was the original price?", "What did I ask earlier?"):
+        asyncio.run(run(prompt, True, True, (True, True)))
+        asyncio.run(run(prompt, True, False, (False, False)))
+        asyncio.run(run(prompt, False, True, (False, False)))
+    asyncio.run(run("What color is it?", True, True, (True, False)))
+    for prompt in ("What was the price and where do I click?", "What do I do next?", "What color is it?\nClick Apply"):
+        asyncio.run(run(prompt, True, True, (False, False)))
+
+
+def test_one_number_check_is_bound_to_the_image_and_stays_private(monkeypatch):
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.server import screen_numbers
+    from voice_station.types import Frame
+
+    async def run(reason):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        b = s.brain(model=FakeProvider(), planning=True)
+        b.task = "Read the price."
+
+        def add(data):
+            return s.ring.push(Frame(data, 100, 100, s.clock.now(), meta={"meta_received": True, "display": 1}))
+
+        async def read(jpeg):
+            assert jpeg == b"first"
+            if reason == "new":
+                add(b"next")
+            if reason == "hold":
+                s.note_frames_held("secure")
+            return ("193.74",)
+
+        add(b"first")
+        monkeypatch.setattr(screen_numbers, "read_sequence", read)
+        await b._check_single_reading()
+        if reason == "late":
+            add(b"new")
+        b._turn_frames(1)
+        found = [h for h in b.hints if "193.74" in h]
+        assert bool(found) == (reason == "same")
+        assert all(h in b.private_hints for h in found)
+        await s.live_stop()
+
+    for reason in ("same", "late", "hold", "new"):
+        asyncio.run(run(reason))
+
+
+def test_narrator_cancels_stale_work_and_exposes_only_the_delivered_caption(monkeypatch):
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.server import narration
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        started, stopped = asyncio.Event(), asyncio.Event()
+
+        async def describe(self, frames):
+            if frames[-1].jpeg == b"slow":
+                started.set()
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    stopped.set()
+            return "A new list appeared."
+
+        async def add(data):
+            f = s.ring.push(Frame(data, 100, 100, s.clock.now(), changed=True))
+            await send(s, "media.frame.meta", seq=f.seq, display=1, scale=1)
+
+        monkeypatch.setattr(narration.ChangeNarrator, "describe", describe)
+        monkeypatch.setattr(narration.ChangeNarrator, "delay", 0.01)
+        monkeypatch.setattr(narration, "quick_read", AsyncMock())
+        await add(b"start")
+        await send(s, "session.config", follow_screen="sample")
+        await add(b"slow")
+        await asyncio.wait_for(started.wait(), 1)
+        await add(b"latest")
+        await asyncio.wait_for(stopped.wait(), 1)
+        for _ in range(100):
+            if s.last_description:
+                break
+            await asyncio.sleep(0.005)
+        assert s.last_description and s.narration
+        b = s.brain(model=FakeProvider(), planning=True)
+        assert any("new list" in h and h in b.private_hints for h in b.hints)
+        c = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        assert not any("new list" in h for h in c.hints)
+        await send(s, "session.config", live_muted=True)
+        assert s.last_description is None and s.narration is None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_unambiguous_transitions_keep_the_reported_direction():
+    from voice_station.server.session import _reported_transition
+
+    assert _reported_transition("The balance fell from 5.2 to -4.7.") == ("5.2", "-4.7")
+    for sentence in ("From 12 to 13 to 14", "In 2024 it changed from 1 to 5.", "From 1 to 2,000", "From 5 to 2x"):
+        assert not _reported_transition(sentence)
+
+
+def test_eight_hours_of_virtual_screen_updates_keep_history_and_frames_bounded():
+    """Exercise an accelerated clock and the actual frame protocol without device IO."""
+    from io import BytesIO
+
+    from PIL import Image
+
+    views = []
+    for color in ("blue", "orange"):
+        data = BytesIO()
+        Image.new("RGB", (128, 96), color).save(data, "JPEG")
+        views.append(data.getvalue())
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        for t in range(0, 8 * 3600, 2):
+            s.clock.now = lambda t=t: t
+            if t % 300 == 0:
+                s.note_frames_held("secure_input")
+                assert not s.guide_history and s.last_description is None
+                s.note_frames_held(None)
+            seq = 1 + t // 2
+            s.media(HEADER.pack(1, t, seq) + views[(t // 10) % 2])
+            await send(s, "media.frame.meta", seq=seq, display=1 + (t // 150) % 2, scale=1)
+            assert not s.frame_hold()
+            if t % 150 == 0:
+                assert not s.guide_history
+                s.guide_history.append(("What changed?", "A new page."))
+            assert len(s.ring.latest(s.cfg.ring_size + 1)) <= s.cfg.ring_size
+        assert s.ring.seq == 14400
+        assert not s.turn_busy()
+        await s.live_stop()
+        assert not s.guide_history and not s.narration
+
+    asyncio.run(run())

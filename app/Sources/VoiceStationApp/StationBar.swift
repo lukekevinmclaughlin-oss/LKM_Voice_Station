@@ -4,13 +4,27 @@ import SwiftUI
 import VoiceStationClient
 import VoiceStationCore
 
-/// Measure from task activation to the first draft and first complete line. No audio,
-/// transcript, model output or timing history is stored.
+/// Only elapsed times for the current Local Live session. No audio or text.
 struct LocalReplyTiming {
     private var taskID: String?
     private var started: TimeInterval?
     private(set) var draftSeconds: TimeInterval?
     private(set) var seconds: TimeInterval?
+    private var pendingVoice: (id: String, start: TimeInterval)?
+    private(set) var voiceSeconds: TimeInterval?
+    private var recentAnswers: [TimeInterval] = []
+    var sampleCount: Int { recentAnswers.count }
+    var median: TimeInterval? {
+        guard !recentAnswers.isEmpty else { return nil }
+        let sorted = recentAnswers.sorted()
+        return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+    }
+
+    mutating func playback(id: String, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        guard let pendingVoice, id == pendingVoice.id else { return }
+        voiceSeconds = max(0, now - pendingVoice.start)
+        self.pendingVoice = nil
+    }
 
     mutating func update(id: String, state: String, at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         if state == "active" {
@@ -19,7 +33,10 @@ struct LocalReplyTiming {
             started = now
             draftSeconds = nil
             seconds = nil
+            pendingVoice = (id, now)
+            voiceSeconds = nil
         } else if taskID == id {
+            if state != "done" || seconds == nil { pendingVoice = nil }
             if seconds == nil { draftSeconds = nil }
             started = nil
             taskID = nil
@@ -33,7 +50,10 @@ struct LocalReplyTiming {
 
     mutating func answer(at now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
         guard let started else { return }
-        seconds = max(0, now - started)
+        let duration = max(0, now - started)
+        seconds = duration
+        recentAnswers.append(duration)
+        if recentAnswers.count > 20 { recentAnswers.removeFirst() }
         self.started = nil
     }
 }
@@ -239,7 +259,10 @@ struct StationBar: View {
         if case .unreachable(let why) = state.status { return why }
         if let starting = state.localVoiceStartup { return starting }
         if !state.localReading.isEmpty { return "Quick read · " + state.localReading }
-        if state.followingScreen { return state.caption.isEmpty ? "Following screen changes" : "Following · " + state.caption }
+        if state.silentLocalInput && state.current == nil { return "No input signal · Check microphone mute" }
+        if state.followingScreen && state.current == nil && state.localReplyDraft.isEmpty {
+            return state.caption.isEmpty ? "Following screen changes" : "Following · " + state.caption
+        }
         if let name = state.watchedLabel { return "Watching for “\(name)”" }
         if !state.localReplyDraft.isEmpty { return state.localReplyDraft + "…" }
         if let task = state.current { return task.steps.first(where: { $0.status == .waiting })?.text ?? task.title }
@@ -463,6 +486,16 @@ struct StationBar: View {
         if state.live && state.usesLocalLive, let seconds = state.localReplyTiming.seconds {
             Text("Task start to first answer · \(seconds.formatted(.number.precision(.fractionLength(2)))) s")
         }
+        if state.live && state.usesLocalLive, let voice = state.localReplyTiming.voiceSeconds {
+            Text("Task start to neural playback · \(voice.formatted(.number.precision(.fractionLength(2)))) s")
+        }
+        if state.live && state.usesLocalLive, state.localReplyTiming.sampleCount >= 3, let median = state.localReplyTiming.median {
+            Text("Median of last \(state.localReplyTiming.sampleCount) answers · \(median.formatted(.number.precision(.fractionLength(2)))) s")
+        }
+        if state.live && state.usesLocalLive && !state.liveMuted {
+            Button("Restart microphone") { state.restartLocalInput() }
+                .disabled(!state.canRestartLocalInput)
+        }
         if state.live && state.usesLocalLive && state.liveVoice {
             Toggle("Talk over replies (headphones)", isOn: Binding(
                 get: { state.headphoneOutput != nil }, set: state.talkOverReplies))
@@ -472,9 +505,25 @@ struct StationBar: View {
         } else if state.live && state.usesLocalLive && state.effectiveMode == .guide && !state.liveMuted {
             Button("Follow screen changes for 2 minutes") { state.session?.setScreenFollowing(true) }
                 .disabled(state.current != nil || state.localVoiceStartup != nil)
+            Button("Keep following after questions for 2 minutes") {
+                state.session?.setScreenFollowing(true, throughQuestions: true)
+            }
+            .disabled(state.current != nil || state.localVoiceStartup != nil)
         }
         if let name = state.watchedLabel {
             Button("Stop watching for “\(name)”") { state.session?.dismissLocalPreview() }
+        }
+        if state.live && state.usesLocalLive && state.effectiveMode == .guide {
+            Button("Start fresh conversation") {
+                if state.session?.resetLocalConversation() == true {
+                    state.caption = ""
+                    state.localReplyTiming = LocalReplyTiming()
+                    state.overlay.model.clearInk()
+                    state.overlay.drawing.store.clear(byUser: true)
+                }
+            }
+            .disabled(state.current != nil || state.localVoiceStartup != nil)
+            .help("Clear this conversation and screen comparisons. Saved history and preferences stay in place.")
         }
         if state.live { Button("End live session") { state.setLive(false) } }
         Button("Clear annotations") {

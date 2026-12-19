@@ -320,6 +320,18 @@ public enum LocalModelScanner {
             .map { "\(dir)/\($0)" }.filter { fileSize($0) > 0 }
     }
 
+    /// A scan can be stale by the time the user loads a model, especially
+    /// on a removable drive. Check every shard and the paired projector.
+    static func completeGGUF(_ model: LocalModelEntry) -> Bool {
+        guard model.format == .gguf else { return true }
+        let folder = URL(fileURLWithPath: model.path).deletingLastPathComponent().path
+        guard let entries = try? FileManager.default.contentsOfDirectory(atPath: folder) else { return false }
+        let size = totalGGUFSize(firstFile: model.path, siblings: entries, in: folder)
+        let projector = model.mmprojPath.map(fileSize) ?? 0
+        guard size > 0, model.mmprojPath == nil || projector > 0 else { return false }
+        return size + projector == model.sizeBytes
+    }
+
     private static func totalGGUFSize(firstFile: String, siblings: [String], in dir: String) -> UInt64 {
         let name = URL(fileURLWithPath: firstFile).lastPathComponent
         guard let split = name.range(of: #"-00001-of-\d{5}\.gguf$"#, options: [.regularExpression, .caseInsensitive])

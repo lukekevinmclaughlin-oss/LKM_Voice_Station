@@ -296,7 +296,7 @@ struct SettingsView: View {
             StationFieldRow(label: "Keep typing after sending", help: "Keep the bar expanded and ready for your next instruction.") {
                 Toggle("", isOn: $state.keepFocus).labelsHidden().accessibilityLabel("Keep typing after sending")
             }
-            StationFieldRow(label: "Live responsiveness", help: state.usesLocalLive ? "Fast shortens the pause before a spoken turn is sent to your model. Applies next session." : "Fast keeps watching for changes at the provider’s active frame rate. This can increase usage. Applies next session.") {
+            StationFieldRow(label: "Live responsiveness", help: state.usesLocalLive ? "Fast shortens speech pauses and uses smaller images for broad questions. Use Adaptive for fine detail. Applies next session." : "Fast keeps watching for changes at the provider’s active frame rate. This can increase usage. Applies next session.") {
                 StationSegmented(options: [(false, "Adaptive"), (true, "Fast")], selection: $state.responsiveLive)
             }
             StationFieldRow(label: "Live time limits", help: "Minutes on this Mac, including muted time. Live ends at halfway for review and again at the limit. Zero turns a limit off.") {
@@ -523,6 +523,7 @@ struct SettingsView: View {
     // MARK: - Voice
 
     @ViewState var microphoneList: [AudioInputDevice] = []
+    @StateObject private var levelCheck = InputLevelCheck()
 
     var voice: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -537,6 +538,39 @@ struct SettingsView: View {
                         }
                     }
                     .labelsHidden().frame(width: 210)
+                    .disabled(levelCheck.running)
+                }
+                if state.usesLocalLive {
+                    StationFieldRow(label: "Input level", help: levelCheck.message) {
+                        HStack(spacing: 10) {
+                            if levelCheck.running {
+                                ProgressView(value: levelCheck.level)
+                                    .frame(width: 88)
+                                    .accessibilityLabel("Microphone level")
+                            }
+                            Button(levelCheck.running ? "Stop" : "Check microphone") {
+                                if levelCheck.running {
+                                    levelCheck.stop()
+                                } else if MicStreamer.permission == .authorized {
+                                    levelCheck.start(device: state.chosenMicrophone,
+                                                     process: state.filterLocalMic && state.companion.microphoneUID == nil)
+                                } else {
+                                    Task { await mic.resolve { PermissionsModel.open("Privacy_Microphone") } }
+                                }
+                            }
+                            .buttonStyle(SecondaryButton())
+                            .disabled(state.micOpen && !levelCheck.running)
+                        }
+                    }
+                    .onDisappear { levelCheck.stop() }
+                    .onChange(of: state.micOpen) { _, open in if open { levelCheck.stop() } }
+                    StationFieldRow(label: "Reduce echo", help: state.companion.microphoneUID == nil
+                                    ? "Use macOS voice processing in Local Live. This can change the sound of other apps. Restart Live after changing it."
+                                    : "Choose System default above to use macOS voice processing in Local Live.") {
+                        Toggle("", isOn: $state.filterLocalMic)
+                            .disabled(levelCheck.running || state.live || state.micOpen || state.companion.microphoneUID != nil)
+                            .labelsHidden().accessibilityLabel("Reduce echo in Local Live")
+                    }
                 }
                 StationFieldRow(label: "Format", help: "Falls back to system default if unplugged.", divider: false) {
                     Text("24 kHz mono, 40 ms chunks").font(T.mono).foregroundStyle(P.ink3)

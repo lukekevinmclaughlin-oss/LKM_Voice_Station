@@ -408,6 +408,7 @@ final class AppState: ObservableObject {
             if oldValue != instructions { sendMemory() }
         }
     }
+    @Published var filterLocalMic: Bool { didSet { defaults.set(filterLocalMic, forKey: "filterLocalMic") } }
     @Published var responsiveLive: Bool { didSet { defaults.set(responsiveLive, forKey: "responsiveLive") } }
     @Published var keepFocus: Bool { didSet { defaults.set(keepFocus, forKey: "keepFocus") } }
     @Published var fiveHourLimit: Int {
@@ -555,6 +556,8 @@ final class AppState: ObservableObject {
     private var audioGeneration = 0
     private var audioWarningShowing = false
     private var localRecoveryStarted: TimeInterval?
+    private var zeroSamples = 0
+    @Published private(set) var silentLocalInput = false
     static let noAudioWarning = "No microphone audio"
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
@@ -574,6 +577,7 @@ final class AppState: ObservableObject {
         preferredInput = ListenMode(rawValue: d.string(forKey: "barInput") ?? "") ?? .live
         wakePhrase = d.string(forKey: "wakePhrase") ?? ListenMode.defaultWakePhrase
         instructions = d.string(forKey: "customInstructions") ?? ""
+        filterLocalMic = d.bool(forKey: "filterLocalMic")
         responsiveLive = d.bool(forKey: "responsiveLive")
         keepFocus = d.bool(forKey: "keepFocus")
         fiveHourLimit = max(0, min(300, d.integer(forKey: "liveFiveHours")))
@@ -1315,6 +1319,10 @@ final class AppState: ObservableObject {
             guard let self, self.session === s, self.live else { return }
             self.watchedLabel = name
         }
+        s.events.localPlaybackStarted = { [weak self, weak s] id in
+            guard let self, self.session === s, self.live, self.usesLocalLive else { return }
+            self.localReplyTiming.playback(id: id)
+        }
         s.events.localReplyDraft = { [weak self, weak s] text in
             guard let self, self.session === s, self.live, self.usesLocalLive else { return }
             if !text.isEmpty && self.localReplyTiming.draftSeconds == nil { self.localReplyTiming.draft() }
@@ -1633,6 +1641,7 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         audioGeneration &+= 1
         let gen = audioGeneration
+        zeroSamples = 0
         audioWatch.start(now: audioClock())
         audioWatchLock.unlock()
         mic.onLevel = { [weak self] lv in
@@ -1642,18 +1651,21 @@ final class AppState: ObservableObject {
             }
         }
         let local = requiresLive && usesLocalLive
+        (mic as? MicStreamer)?.filterRumble = local
+        (mic as? MicStreamer)?.processVoice = local && filterLocalMic && companion.microphoneUID == nil
         mic.onChunk = { [weak self] c in
             guard let self else { return }
             self.audioWatchLock.lock()
             let current = self.audioGeneration
             self.audioWatchLock.unlock()
             guard current == gen else { return }
-            self.noteAudio(gen, at: self.audioClock())
+            let capturedAt = ProcessInfo.processInfo.systemUptime
+            self.noteAudio(gen, at: self.audioClock(), localPCM: local ? c : nil)
             if local {
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.audioGeneration == gen, self.live, !self.liveMuted else { return }
                     self.audioSeq &+= 1
-                    self.session?.localLiveAudio(c, seq: self.audioSeq)
+                    self.session?.localLiveAudio(c, seq: self.audioSeq, capturedAt: capturedAt)
                 }
                 return
             }
@@ -1672,18 +1684,30 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         audioGeneration &+= 1
         audioWatch.stop()
+        zeroSamples = 0
         audioWatchLock.unlock()
+        silentLocalInput = false
     }
 
-    private func noteAudio(_ gen: Int, at t: TimeInterval) {
+    private func noteAudio(_ gen: Int, at t: TimeInterval, localPCM: Data?) {
+        // A hardware mute can deliver perfect digital zeros indefinitely.
+        // Warn without treating a quiet room as a lost tap or changing input.
+        let empty = localPCM.map { !$0.isEmpty && $0.allSatisfy { $0 == 0 } } ?? false
         audioWatchLock.lock()
-        let recovered = gen == audioGeneration ? audioWatch.pcm(now: t) : false
+        guard gen == audioGeneration else { audioWatchLock.unlock(); return }
+        if let localPCM {
+            zeroSamples = empty ? min(24_000 * 6, zeroSamples + localPCM.count / 2) : 0
+        }
+        let recovered = audioWatch.pcm(now: t)
         audioWatchLock.unlock()
         guard recovered else { return }
         if Thread.isMainThread {
             clearAudioWarning()
         } else {
-            DispatchQueue.main.async { [weak self] in self?.clearAudioWarning() }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.audioGeneration == gen else { return }
+                self.clearAudioWarning()
+            }
         }
     }
 
@@ -1721,7 +1745,9 @@ final class AppState: ObservableObject {
         audioWatchLock.lock()
         let stalled = audioWatch.check(now: now)
         let stalledFor = audioWatch.stalledFor(now: now)
+        let silent = zeroSamples >= 24_000 * 6
         audioWatchLock.unlock()
+        if silentLocalInput != silent { silentLocalInput = silent }
         if stalledFor == nil { localRecoveryStarted = nil }
         if let stalledFor, stalledFor >= Self.micStopAfter ||
             localRecoveryStarted.map({ now - $0 >= Self.micStopAfter }) == true {
@@ -1739,24 +1765,7 @@ final class AppState: ObservableObject {
         // the original watchdog deadline even if restart never produces PCM.
         if let stalledFor, stalledFor >= 3, localRecoveryStarted == nil, live, usesLocalLive,
            !liveMuted, pillShowsMicState, mic.deviceID == chosenMicrophone {
-            let since = now - stalledFor
-            endAudioCapture()
-            session?.muteLocalLive(true)
-            mic.stop()
-            beginAudioCapture(requiresLive: true)
-            localRecoveryStarted = since
-            audioWatchLock.lock()
-            audioWatch.start(now: since)
-            _ = audioWatch.check(now: now)
-            audioWatchLock.unlock()
-            do {
-                try mic.start()
-                session?.muteLocalLive(false)
-                audioWarningShowing = true
-            } catch {
-                endLive(notify: true)
-                overlay.model.showError(Self.liveMicStopped)
-            }
+            restartLocalInput(outage: now - stalledFor)
             return
         }
         // The first warning too waits for a free pill: over Waiting it would
@@ -1765,6 +1774,37 @@ final class AppState: ObservableObject {
         if stalled { audioWarningShowing = true }
         if audioWarningShowing, stalledFor != nil, pillShowsMicState, overlay.model.labelText != Self.noAudioWarning {
             overlay.model.showError(Self.noAudioWarning)
+        }
+    }
+
+    var canRestartLocalInput: Bool {
+        live && usesLocalLive && !liveMuted && current == nil && overlay.model.confirm == nil
+            && localVoiceStartup == nil && mic.deviceID == chosenMicrophone
+    }
+
+    func restartLocalInput(outage: TimeInterval? = nil) {
+        guard outage != nil || canRestartLocalInput else { return }
+        endAudioCapture()
+        session?.muteLocalLive(true)
+        mic.stop()
+        beginAudioCapture(requiresLive: true)
+        if let outage {
+            localRecoveryStarted = outage
+            audioWatchLock.lock()
+            audioWatch.start(now: outage)
+            _ = audioWatch.check(now: audioClock())
+            audioWatchLock.unlock()
+        }
+        do {
+            try mic.start()
+            session?.muteLocalLive(false)
+            audioWarningShowing = outage != nil
+            if outage == nil && overlay.model.labelText == Self.noAudioWarning {
+                overlay.model.set(state: .listening)
+            }
+        } catch {
+            endLive(notify: true)
+            overlay.model.showError(Self.liveMicStopped)
         }
     }
 

@@ -10,14 +10,14 @@ import SwiftUI
 struct LocalModelsView: View {
     @ObservedObject var state: AppState
 
-    @State private var searchQuery = ""
-    @State private var folderFilterNote: String?
-    @State private var showEngineLogs = false
-    @State private var hfRepoInput = ""
-    @State private var hfTokenInput = ""
-    @State private var hfTokenSaved = KeychainStore.has(account: HuggingFaceClient.hfTokenAccount)
-    @State private var selectedGGUFPath = ""
-    @State private var includeProjector = true
+    @ViewState private var searchQuery = ""
+    @ViewState private var folderFilterNote: String?
+    @ViewState private var showEngineLogs = false
+    @ViewState private var hfRepoInput = ""
+    @ViewState private var hfTokenInput = ""
+    @ViewState private var hfTokenSaved = KeychainStore.has(account: HuggingFaceClient.hfTokenAccount)
+    @ViewState private var selectedGGUFPath = ""
+    @ViewState private var includeProjector = true
 
     static let contextOptions: [(Int, String)] = [
         (4096, "4,096 tokens"),
@@ -350,6 +350,16 @@ struct LocalModelsView: View {
                         if entry.mmprojPath != nil {
                             Text("· mmproj paired").font(T.caption).foregroundStyle(P.success)
                         }
+                    }
+                    if !isLoaded && !isLoading, let size = LocalMemoryFit.smallerContext(
+                        weightsBytes: entry.sizeBytes, current: state.localSettings.contextLimit
+                    ) {
+                        Button("Use a smaller context (\(size.formatted()) tokens)") {
+                            state.localSettings.contextLimit = size
+                        }
+                        .buttonStyle(.link)
+                        .font(T.caption)
+                        .help("Reduces estimated memory use. Applies to subsequent local model loads.")
                     }
                 }
                 Spacer(minLength: 8)

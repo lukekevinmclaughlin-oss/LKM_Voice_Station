@@ -7,11 +7,11 @@ import VoiceStationCore
 struct OnboardingModelSources: View {
     @ObservedObject var state: AppState
     @Environment(\.onboardingStatic) private var isStatic
-    @State private var selectedFile: String?
-    @State private var selectedAPI: String?
-    @State private var modelID = ""
-    @State private var editor: ProviderConnection?
-    @State private var folderNote: String?
+    @ViewState private var selectedFile: String?
+    @ViewState private var selectedAPI: String?
+    @ViewState private var modelID = ""
+    @ViewState private var editor: ProviderConnection?
+    @ViewState private var folderNote: String?
 
     private var file: LocalModelEntry? {
         let models = state.localScan.models

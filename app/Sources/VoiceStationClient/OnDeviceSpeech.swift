@@ -59,6 +59,7 @@ public enum OnDeviceSpeechError: Error, Equatable {
     case notOnDevice
     case noAudio
     case nothingHeard
+    case recognitionTimedOut
 }
 
 /// The real recognizer. Tests use a fake: nothing here touches the microphone,
@@ -119,11 +120,23 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
         return b
     }
 
+    /// Fixed gain for quiet microphones with a smooth knee. Keep this
+    /// downstream of endpoint detection so it never amplifies a trigger.
+    /// The same curve is used for chunks and a full recording retry.
+    static func recognitionBuffer(_ pcm: Data) -> AVAudioPCMBuffer? {
+        guard let audio = buffer(pcm), let samples = audio.int16ChannelData?[0] else { return nil }
+        for index in 0..<Int(audio.frameLength) {
+            let input = Int(samples[index])
+            samples[index] = Int16(clamping: input * 4 * 32768 / (32768 + 3 * abs(input)))
+        }
+        return audio
+    }
+
     public func transcribe(_ pcm: Data, locale: Locale) async throws -> String {
         guard let recognizer = SFSpeechRecognizer(locale: locale), recognizer.supportsOnDeviceRecognition else {
             throw OnDeviceSpeechError.notOnDevice
         }
-        guard let buffer = Self.buffer(pcm) else { throw OnDeviceSpeechError.noAudio }
+        guard let buffer = Self.recognitionBuffer(pcm) else { throw OnDeviceSpeechError.noAudio }
         let request = Self.request(locale: locale)
         request.append(buffer)
         request.endAudio()
@@ -140,6 +153,13 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
                     }
                 }
                 operation.attach(task)
+                // Cancellation, Speech and this deadline all compete for
+                // the same one-shot continuation. A hung local service
+                // cannot keep a stale command alive indefinitely.
+                let seconds = min(45.0, max(8.0, Double(buffer.frameLength) / 24000 + 5))
+                DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + seconds) { [weak operation] in
+                    operation?.finish(.failure(OnDeviceSpeechError.recognitionTimedOut), cancel: true)
+                }
             }
         } onCancel: {
             operation.finish(.failure(CancellationError()), cancel: true)
@@ -244,7 +264,7 @@ private final class AppleUtteranceStream: LocalSpeechStream {
     }
 
     func append(_ pcm: Data) {
-        if !ended, let buffer = AppleOnDeviceSpeech.buffer(pcm) { request.append(buffer) }
+        if !ended, let buffer = AppleOnDeviceSpeech.recognitionBuffer(pcm) { request.append(buffer) }
     }
 
     func finish() {

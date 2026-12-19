@@ -22,6 +22,8 @@ struct LocalUtterance {
     private var previousEnergy = -100.0
     private var voicePeak = -100.0
     private var onsetLevels: [Double] = []
+    private var startupLevels: [Double] = []
+    private var calibrated = false
     private var roomLevel = -100.0
     private var voiced = 0
     private var onsetGap = 0
@@ -29,6 +31,8 @@ struct LocalUtterance {
     private var quiet = 0
     private var transientBytes = 0
     private var quietTail = 0
+    private var quietLead = 0
+    private var softTail = 0
     private(set) var recording = false
     var leadIn: Data { buffer }
     var exceededLimit: Bool { overflow }
@@ -56,7 +60,26 @@ struct LocalUtterance {
         // An open microphone keeps its noise estimate across replies. A
         // quiet next speaker can sit only 5–10 dB above that floor. Do not
         // relax the independent headphone interruption detector.
-        let threshold = allowSoftSpeech ? max(-46, noise + 5.5) : max(-45, noise + 11)
+        if allowSoftSpeech && !calibrated {
+            // An immediately loud but fluctuating background can start a
+            // recording that never ends. Estimate it from the first 400 ms
+            // only when the lower and upper quartiles agree. Retain the
+            // lead-in so a real first syllable is still present.
+            startupLevels.append(energy)
+            if startupLevels.count == 10 {
+                calibrated = true
+                let ordered = startupLevels.sorted()
+                if ordered[2] > -47, ordered[7] < -28, ordered[7] - ordered[2] < 4.5,
+                   ordered[9] - ordered[2] < 8 {
+                    noise = ordered[4]
+                }
+                startupLevels.removeAll()
+            }
+        }
+        // Open on a softer contrast in a noisy room. Once open, allow a
+        // marginal fan noise spike to count as background during a pause.
+        let margin = noise > -51 ? (recording ? 4.5 : 3.0) : 5.5
+        let threshold = allowSoftSpeech ? max(-50, noise + margin) : max(-45, noise + 11)
         if !recording && voiced == 0 {
             roomLevel = -100
             onsetLevels.removeAll(keepingCapacity: true)
@@ -89,11 +112,16 @@ struct LocalUtterance {
         let loud = energy > (recording ? max(threshold, idle) : threshold)
         if !overflow { buffer.append(chunk) }
         if !recording {
+            if allowSoftSpeech && !loud && voiced == 0 {
+                quietLead = energy < -52 ? min(quietLead + chunk.count, 240 * Self.ms) : 0
+            }
             if loud {
                 voiced += chunk.count
-            } else if allowSoftSpeech, voiced > 0, onsetGap + chunk.count <= 40 * Self.ms {
-                // A consonant can interrupt the first syllable. Retain at
-                // most 40 ms of gaps, counting only voiced time as speech.
+            } else if allowSoftSpeech, voiced > 0,
+                      onsetGap + chunk.count <= (noise > -51 ? 80 : 40) * Self.ms,
+                      energy > noise - 3 {
+                // A consonant can interrupt the first syllable. Count
+                // only voiced time and never bridge a silent dropout.
                 onsetGap += chunk.count
             } else {
                 noise += 0.08 * (max(-70, energy) - noise)
@@ -122,6 +150,7 @@ struct LocalUtterance {
         // a whole pause. Require actual quiet on both sides, and never
         // count the spike itself toward the endpoint.
         if loud {
+            softTail = 0
             quietTail = 0
             if idle > threshold, quiet >= 120 * Self.ms, energy <= idle + 3,
                transientBytes + chunk.count <= 80 * Self.ms {
@@ -131,10 +160,21 @@ struct LocalUtterance {
                 transientBytes = 0
             }
         } else {
+            // A word at the end of a question can be much quieter than its
+            // opening syllables. In an established quiet room, protect up
+            // to 160 ms of a sustained, audible tail. Do not extend true
+            // silence, react to a single click or wait forever on a fan.
+            if quietLead >= 240 * Self.ms, quiet < 160 * Self.ms,
+               energy > max(-53, noise + 8) {
+                softTail += chunk.count
+            } else if softTail < 80 * Self.ms {
+                softTail = 0
+            }
             quiet += chunk.count
             quietTail += chunk.count
         }
-        guard quiet >= pause, quietTail >= 120 * Self.ms else { return .waiting }
+        let extensionBytes = softTail >= 80 * Self.ms ? min(softTail, 160 * Self.ms) : 0
+        guard quiet >= pause + extensionBytes, quietTail >= 120 * Self.ms else { return .waiting }
         defer {
             // After a loud-room endpoint, learn the background so it
             // cannot immediately open another recording on its own.
@@ -143,6 +183,8 @@ struct LocalUtterance {
             recording = false
             overflow = false
             quiet = 0
+            quietLead = 0
+            softTail = 0
             quietTail = 0
             transientBytes = 0
             onsetGap = 0
@@ -277,7 +319,11 @@ final class LocalDictation {
             preview(words)
         case .final(let text) where endBuffer != nil:
             let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if words.isEmpty, let pcm = endBuffer, !lastPartial.isEmpty {
+            // A final result can drop a quiet qualifier, such as "tomorrow"
+            // or "except ...". Never promote a preview to a command. Ask
+            // Speech once about the complete PCM before submitting anything.
+            if let pcm = endBuffer, !lastPartial.isEmpty,
+               words.isEmpty || Self.lostEnding(final: words, partial: lastPartial) {
                 recognizeBuffer(pcm)
                 return
             }
@@ -288,6 +334,14 @@ final class LocalDictation {
             if let pcm = endBuffer { recognizeBuffer(pcm) }
             else { discardRecognition() }
         }
+    }
+
+    static func lostEnding(final: String, partial: String) -> Bool {
+        func tokens(_ text: String) -> [Substring] {
+            text.lowercased().split { !$0.isLetter && !$0.isNumber }
+        }
+        let done = tokens(final), preview = tokens(partial)
+        return !done.isEmpty && preview.count > done.count && preview.starts(with: done)
     }
 
     private func complete(_ text: String) {
@@ -312,7 +366,7 @@ final class LocalDictation {
         }
     }
 
-    private func recognizeBuffer(_ pcm: Data) {
+    private func recognizeBuffer(_ pcm: Data, retry: Bool = true) {
         discardRecognition()
         endBuffer = pcm
         let token = revision
@@ -328,6 +382,17 @@ final class LocalDictation {
                 self.work = nil
                 self.endBuffer = nil
                 if error as? OnDeviceSpeechError == .nothingHeard || (error as NSError).code == 1110 { return }
+                let failure = error as NSError
+                if retry && failure.domain == "kAFAssistantErrorDomain" && [1101, 1107].contains(failure.code) {
+                    // A short-lived interruption of Apple's speech service.
+                    // Retry the same audio once, unless a newer utterance,
+                    // manual correction or mute has taken precedence.
+                    self.endBuffer = pcm
+                    try? await Task.sleep(nanoseconds: 180_000_000)
+                    guard !Task.isCancelled, self.revision == token else { return }
+                    self.recognizeBuffer(pcm, retry: false)
+                    return
+                }
                 self.problem("On-device recognition failed. Check your language or pick a speech model in Settings → Voice.")
             }
         }

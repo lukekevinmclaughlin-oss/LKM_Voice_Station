@@ -2772,6 +2772,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "reset_guide": {
+          "const": true,
+          "description": "Forget the idle Local Live Guide conversation and start a fresh screen comparison window. Send alone. Saved history and preferences remain unchanged."
+        },
         "follow_screen": {
           "type": "string",
           "maxLength": 64,

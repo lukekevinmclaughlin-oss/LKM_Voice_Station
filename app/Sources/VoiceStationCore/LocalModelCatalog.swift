@@ -173,6 +173,18 @@ public struct LocalMemoryFit: Equatable, Sendable {
                               totalMemoryBytes: totalMemoryBytes)
     }
 
+    /// Suggest a smaller context only when the current estimate exceeds
+    /// the desktop budget. Never change a saved choice automatically.
+    public static func smallerContext(weightsBytes: UInt64, current: Int,
+                                      totalMemoryBytes: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Int? {
+        func fits(_ size: Int) -> Bool {
+            let fit = estimate(weightsBytes: weightsBytes, contextLimit: size, totalMemoryBytes: totalMemoryBytes)
+            return fit.estimatedBytes <= fit.budgetBytes
+        }
+        guard !fits(current) else { return nil }
+        return [65536, 32768, 16384, 8192, 4096].first { $0 < current && fits($0) }
+    }
+
     public static func formatBytes(_ bytes: UInt64) -> String {
         let gb = Double(bytes) / 1_073_741_824.0
         if gb >= 10 { return String(format: "%.1f GB", gb) }

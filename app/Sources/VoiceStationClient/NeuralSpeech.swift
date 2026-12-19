@@ -42,6 +42,23 @@ public enum NaturalVoices {
                     && rest.distance(from: rest.startIndex, to: index) >= 12
             }) {
                 cut = rest.index(after: end)
+            } else if rest.count > 72, let clause = prefix.prefix(98).indices.first(where: { index in
+                let after = rest.index(after: index)
+                return ",;:—".contains(rest[index]) && after < rest.endIndex && rest[after].isWhitespace
+                    && rest.distance(from: rest.startIndex, to: index) >= 26
+                    && rest.distance(from: after, to: rest.endIndex) >= 20
+            }) {
+                // Begin a long response at a natural pause. Never split a
+                // decimal, time, URL or thousands separator mid-token.
+                cut = rest.index(after: clause)
+            } else if rest.count > 72, let join = prefix.prefix(90).indices.first(where: { index in
+                guard rest[index] == " ", rest.distance(from: rest.startIndex, to: index) >= 30,
+                      rest.distance(from: index, to: rest.endIndex) >= 30 else { return false }
+                let tail = rest[index...]
+                return tail.hasPrefix(" and the ") || tail.hasPrefix(" while the ") || tail.hasPrefix(" but the ")
+            }) {
+                // Start playing a long comparison while the next clause renders.
+                cut = join
             } else if prefix.endIndex != rest.endIndex, let space = prefix.lastIndex(where: { $0.isWhitespace }) {
                 cut = space
             }
@@ -107,6 +124,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     private struct Phrase {
         let text: String
         let last: Bool
+        let didStart: (() -> Void)?
     }
     private var work: [Phrase] = []
     private var buffered: Data?
@@ -117,6 +135,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     private var fallbackActive = false
     private let queue = DispatchQueue(label: "VoiceStation.neural", qos: .userInitiated)
     var isSpeaking: Bool { player != nil || fallback.isSpeaking }
+    var isPreparing: Bool { pending != nil || buffered != nil || !work.isEmpty }
 #if DEBUG
     public var playback: ((Bool) -> Void)?
     public var fallbackUsed: (() -> Void)?
@@ -131,12 +150,15 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         worker = try? VoiceWorker(root: root)
     }
 
-    public func speak(_ text: String) {
+    public func speak(_ text: String) { speak(text, didStart: nil) }
+
+    func speak(_ text: String, didStart: (() -> Void)?) {
         let phrases = NaturalVoices.phrases(text)
         guard !phrases.isEmpty else { return }
         if fallbackActive { fallback.speak(text); return }
         for (index, phrase) in phrases.enumerated() {
-            work.append(Phrase(text: phrase, last: index == phrases.count - 1))
+            work.append(Phrase(text: phrase, last: index == phrases.count - 1,
+                               didStart: index == 0 ? didStart : nil))
         }
         renderNext()
     }
@@ -191,6 +213,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         guard sound.play() else { player = nil; fail(); return }
         lastPhrase = phrase.last
         work.removeFirst()
+        phrase.didStart?()
 #if DEBUG
         playback?(true)
 #endif
@@ -213,12 +236,21 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         work.removeAll()
     }
 
+    public func audioPlayerDecodeErrorDidOccur(_ sound: AVAudioPlayer, error: Error?) {
+        guard player === sound else { return }
+        player = nil
+        // Discard the failed audio. Replaying a partly spoken instruction
+        // can sound like a second request.
+        buffered = nil
+        fail()
+    }
+
     public func audioPlayerDidFinishPlaying(_ sound: AVAudioPlayer, successfully flag: Bool) {
         guard player === sound else { return }
         player = nil
 #if DEBUG
         if lastPhrase { playback?(false) }
 #endif
-        if failedRender { fail() } else { playReady() }
+        if failedRender || !flag { buffered = nil; fail() } else { playReady() }
     }
 }

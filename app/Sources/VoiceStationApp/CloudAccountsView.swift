@@ -8,12 +8,12 @@ import SwiftUI
 /// custom headers/extra body/timeout/retries, ChatGPT plan, built-in fallback, and `models.dev` cache).
 struct CloudAccountsView: View {
     @ObservedObject var state: AppState
-    @State private var editingConnection: ProviderConnection?
-    @State private var isNewConnection = false
-    @State private var selectedModels: [String: String] = [:]
-    @State private var keyDraft = KeychainDraft()
-    @State private var keyAccount = "OPENAI_API_KEY"
-    @State private var showLegacyKeys = false
+    @ViewState private var editingConnection: ProviderConnection?
+    @ViewState private var isNewConnection = false
+    @ViewState private var selectedModels: [String: String] = [:]
+    @ViewState private var keyDraft = KeychainDraft()
+    @ViewState private var keyAccount = "OPENAI_API_KEY"
+    @ViewState private var showLegacyKeys = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
@@ -386,19 +386,19 @@ struct ConnectionEditorSheet: View {
     let onSave: (ProviderConnection, String?, Bool) -> Void
     let onCancel: () -> Void
 
-    @State private var name: String
-    @State private var baseUrl: String
-    @State private var apiKey = ""
-    @State private var clearKey = false
-    @State private var keyless: Bool
-    @State private var wireProtocol: ProviderWireProtocol
-    @State private var customModelsText: String
-    @State private var headersText: String
-    @State private var extraBodyText: String
-    @State private var timeoutText: String
-    @State private var retriesText: String
-    @State private var showAdvanced = false
-    @State private var errorMessage: String?
+    @ViewState private var name: String
+    @ViewState private var baseUrl: String
+    @ViewState private var apiKey = ""
+    @ViewState private var clearKey = false
+    @ViewState private var keyless: Bool
+    @ViewState private var wireProtocol: ProviderWireProtocol
+    @ViewState private var customModelsText: String
+    @ViewState private var headersText: String
+    @ViewState private var extraBodyText: String
+    @ViewState private var timeoutText: String
+    @ViewState private var retriesText: String
+    @ViewState private var showAdvanced = false
+    @ViewState private var errorMessage: String?
 
     init(initial: ProviderConnection, isNew: Bool, hasExistingKey: Bool,
          onSave: @escaping (ProviderConnection, String?, Bool) -> Void,

@@ -127,6 +127,9 @@ private func makeSparseFile(at url: URL, sizeBytes: UInt64) throws {
     try makeSparseFile(at: repo.appendingPathComponent("mmproj-F16.gguf"), sizeBytes: 12 * mb)
     let ambiguous = LocalModelScanner.scan(settings: settings).models.filter { $0.isVision }
     #expect(ambiguous.isEmpty)
+    #expect(LocalModelScanner.completeGGUF(model))
+    try FileManager.default.removeItem(at: quant.appendingPathComponent("\(name)-00002-of-00002.gguf"))
+    #expect(!LocalModelScanner.completeGGUF(model))
 }
 
 @Test func localLibrarySkipsIncompleteIndexedMLXAndResolvesLinkedWeights() throws {
@@ -147,4 +150,15 @@ private func makeSparseFile(at url: URL, sizeBytes: UInt64) throws {
     try makeSparseFile(at: blob, sizeBytes: 2 * 1024 * 1024)
     try fm.createSymbolicLink(at: model.appendingPathComponent("b.safetensors"), withDestinationURL: blob)
     #expect(LocalModelScanner.scan(settings: settings).models.first?.sizeBytes == 30 * 1024 * 1024)
+}
+
+
+@Test func childRuntimesHaveOnlyTheLocalEnvironment() {
+    let env = LocalEngineSupervisor.runtimeEnvironment([
+        "PATH": "/bin", "HF_HOME": "/cache", "OPENAI_API_KEY": "example", "HF_TOKEN": "example",
+        "HTTP_PROXY": "example", "LLAMA_ARG_HOST": "example", "PYTHONPATH": "example",
+    ])
+    #expect(env["PATH"] == "/bin" && env["HF_HOME"] == "/cache")
+    #expect(!env.values.contains("example"))
+    #expect(env["HF_HUB_OFFLINE"] == "1" && env["TRANSFORMERS_OFFLINE"] == "1")
 }

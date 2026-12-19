@@ -507,6 +507,7 @@ def test_local_live_prompt_preserves_platform_language_coordinates_and_mode():
     live = system_prompt(guide=True, platform="macos", live_guide=True)
     assert len(live) < len(regular) * 0.5 and "Never act" in live
     assert "erase @id" in live
+    assert "direct short answer" not in live
     no_ink = system_prompt("norm1000", guide=True, platform="windows", live_guide=True, draw=False, language="fr")
     assert "Windows" in no_ink and "French" in no_ink and "1000" in no_ink
     assert "erase @id" not in no_ink

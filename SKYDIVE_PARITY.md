@@ -10,7 +10,7 @@ Exact visual matching, live model quality and speed equivalence remain unverifie
 
 ## Getting started
 
-Open **Live-Station/VoiceStation.app** from the delivered files on the development Mac.
+Open **Live-Conversation-final/VoiceStation.app** from the delivered files on the development Mac.
 If you have the earlier version open, quit that copy before opening this one.
 The local build uses the Mac's existing development identity. The Apple silicon disk
 image is separately signed ad hoc and lacks notarization. Gatekeeper can block it.
@@ -53,8 +53,12 @@ An installed voice also takes over if neural speech is unavailable.
 
 **Continue a conversation.** Ask “What was the previous number?” after a screen
 change, then “What was the very first number?” Local Live in Guide uses up to 12
-recent exchanges within 3,600 characters for follow-ups. Screen comparisons skip
-that context. Stopping Local Live clears the buffer.
+recent exchanges and the first exchange within 3,600 characters for follow-ups.
+Screen comparisons skip that context. Stopping Local Live, a privacy hold or a
+change in the shared area clears the buffer. Choose **Start fresh conversation**
+in the bar menu to clear the context while keeping the model loaded. Saved history
+and preferences stay in place. “Say that again” repeats the last Guide answer
+without rerunning an action or calling the model.
 
 Try “Where is the search field?” in Guide. Apple on-device speech can preview the
 words in the bar as you talk. Wait for “Preparing speech…” to clear, then pause
@@ -100,7 +104,9 @@ type “Follow my screen.” Apple on-device speech also understands that reques
 Try filtering the practice page, wait for the description, then clear the filter.
 The local vision model describes changes in short captions. **Speak replies**
 reads them aloud. Choose **Stop following screen changes** or say “Stop following.”
-A new question, a capture hold, switching the shared area, mute or Stop ends it too.
+A new question ends standard following. **Keep following after questions for 2 minutes**
+pauses descriptions during a question and resumes after a successful answer, within
+the same two minutes. A capture hold, switching the shared area, mute or Stop ends either mode.
 
 This mode runs one request at a time and combines rapid updates. Very small changes
 may be skipped. It uses up to two reduced images per request and can describe the
@@ -140,7 +146,21 @@ the recording, up to 30 seconds. Mute or Stop discards unfinished input.
 can display the first words with a trailing ellipsis. They may change. The app
 waits for complete lines before speaking. The bar menu shows time to the first
 words, when available, and time to the first complete answer. Both start at task
-activation and exclude speech recognition and speaker startup.
+activation and exclude speech recognition and speaker startup. Neural playback
+has a separate timing from task activation. After three answers, the menu shows
+a rolling median over at most 20 completed answer lines. These numbers stay in
+memory until you end or reset the conversation.
+
+**Quiet and noisy rooms.** Local Live filters low-frequency rumble and adjusts
+its speech threshold to the input. Audio gaps of 800 ms or more discard any
+unfinished command. With the system default input, **Settings → Voice → Reduce
+echo** opts into macOS voice processing. Choose this before starting Live. It
+can affect other apps’ sound. Headphone interruption remains a separate choice.
+
+**Local models.** If the estimated memory use exceeds the budget, the model
+list suggests a smaller context when one fits. The choice applies to future
+loads. GGUF shards and projector sizes are checked again before launch.
+If a server redirects the model list request, enter its final base URL.
 
 Local Live also supports compatible loopback model servers. Check whether a server
 you run forwards content elsewhere. Hosted Live uses a separate supported realtime
@@ -189,7 +209,8 @@ one of the four supported streaming protocols.
 
 ## Verification
 
-The table includes results from earlier builds. The latest batch checked the wake phrase across macOS, the desktop controls, the packaged service and the protocol.
+The tables below record earlier builds, including the Station wake phrase
+checkpoint. For the current measurements see the [Local Live test report](LOCAL_LIVE_RESULTS.md).
 
 | Check | Result |
 |---|---|
@@ -220,7 +241,7 @@ MLX inference, foreground Drive in user applications,
 native Windows and Linux desktops, and a side-by-side Skydive comparison remain untested.
 The Linux cross-check excludes the optional PipeWire build. Screen guidance depends on the loaded model. The Qwen test checked the text and command types. It did not score pointer placement.
 
-## Local Live on Qwen
+## Earlier Local Live results on Qwen
 
 A development-signed diagnostic used the installed Qwen4 35B A3B UD Q5_K_XL GGUF,
 its vision projector, llama.cpp and the local service. ScreenCaptureKit captured a
@@ -329,6 +350,15 @@ final runs used locally generated Bella prompts. The basic debug build uses
 installed speech. For a neural playback benchmark, include the packaged
 `Contents/Resources/brain` from the disk image build in the debug bundle
 before signing. Check for “neural voice selected” and any fallback in the log.
+
+To isolate recognition and inference from the speakers and microphone, use
+`--sustained --replay-fixtures --spoken-fixtures DIR --fast` without `--microphone`.
+Use the same six mono 24 kHz WAV files, each up to five seconds long. Replay
+feeds 16-bit samples to the recognizer. Check `sustained exact` and each
+`conversation_check`. The `mic_match` flag is always false in replay mode.
+For a separate room test, choose **Settings → Voice → Input level → Check
+microphone** while Local Live is selected and the mic is idle. Stay quiet for
+one second, then speak for four seconds. Only the sound levels are measured.
 
 ```sh
 VOICE_STATION_CONFIG=debug VOICE_STATION_SIGNING=stable VOICE_STATION_BUILD_OUT="$PWD/app/build-diagnostics" app/scripts/bundle.sh

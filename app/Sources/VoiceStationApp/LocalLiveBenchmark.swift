@@ -16,6 +16,10 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private var cue = Process()
     private let conversation = CommandLine.arguments.contains("--conversation")
     private let sustained = CommandLine.arguments.contains("--sustained")
+    private let replay = CommandLine.arguments.contains("--replay-fixtures")
+    private let extended = CommandLine.arguments.contains("--extended")
+    private var cueEnded: Double?
+    private var onsetSamples = [Double]()
     private var expectingCue = false
     private var lastChunk: Double?
     private var maxGap = 0.0
@@ -23,9 +27,9 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         "What number do you see?", "What color is it?", "What changed on the screen?",
         "What was the previous number?", "What was the very first number?", "What number do you see now?"
     ]
-    private var spokenStep: Bool { useMic && (sustained ? questions.indices.contains(step) : (step == 1 || (conversation && step == 3))) }
+    private var spokenStep: Bool { useMic && (sustained ? cards.indices.contains(step) : (step == 1 || (conversation && step == 3))) }
     private var question: String {
-        if sustained { return questions[step] }
+        if sustained { return questions[step % questions.count] }
         if conversation && step == 3 { return "Compare this screen with the previous one." }
         return "What changed on the screen?"
     }
@@ -40,6 +44,8 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private var watchStart: Double?
     private var followStart: Double?
     private var followCount = 0
+    private let checkResume = CommandLine.arguments.contains("--check-resume")
+    private var resumedCheck = false
     private var finished = false
     private var practicePages: URL?
     private var ready = false
@@ -63,7 +69,10 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private var errors = 0
     private var frames = 0
     private var cards: [[Int]] {
-        if sustained { return [[284], [284], [438,762], [762], [762], [375]] }
+        if sustained {
+            let first = [[284], [284], [438,762], [762], [762], [375]]
+            return extended ? first + [[516], [516], [937,246], [246], [246], [831]] : first
+        }
         return [[284], [438,762], [591,762], [762,438], [225,375], [410,762,230]]
     }
 
@@ -72,16 +81,29 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         app.setActivationPolicy(.accessory)
         let test = LocalLiveBenchmark()
         let args = CommandLine.arguments
-        if test.sustained && (!microphone || test.conversation || args.contains("--comparison-variants")) {
+        if test.extended && (!test.sustained || !test.replay) {
+            test.log("Extended runs require --sustained --replay-fixtures.")
+            exit(2)
+        }
+        if test.replay && (microphone || !test.sustained || !args.contains("--spoken-fixtures")) {
+            test.log("Replay requires --sustained and --spoken-fixtures DIR without --microphone.")
+            exit(2)
+        }
+        if test.sustained && (!(microphone || test.replay) || test.conversation || args.contains("--comparison-variants")) {
             test.log("Use --sustained with --microphone and no conversation variants.")
             exit(2)
         }
         if let index = args.firstIndex(of: "--practice-pages") {
-            guard index + 1 < args.count, !microphone, !test.windowCapture, !args.contains("--check-watch")
+            guard index + 1 < args.count, !microphone, !test.replay, !test.windowCapture, !args.contains("--check-watch")
             else { test.log("Practice pages require a directory and no mic, window capture or label watch"); exit(2) }
             test.practicePages = URL(fileURLWithPath: args[index+1], isDirectory: true)
         }
-        test.useMic = microphone
+        if test.checkResume && test.practicePages == nil {
+            test.log("Use --check-resume with --practice-pages DIR.")
+            exit(2)
+        }
+        test.useMic = microphone || test.replay
+        if test.replay { test.log("Fixture audio replay. No microphone.") }
         DispatchQueue.main.async { test.load(modelName) }
         withExtendedLifetime(test) { app.run() }
         exit(1)
@@ -102,8 +124,15 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         brain.stop()
         engine.stopSync()
         try? FileManager.default.removeItem(at: brain.logURL)
-        if sustained { log(String(format: "sustained exact=%d/%d longest PCM gap=%.3fs", matches, questions.count, maxGap)) }
-        log("end code=\(code) errors=\(errors) mic_match=\(matches == (sustained ? questions.count : conversation ? 2 : 1)) variants=\(variants) frames=\(frames)")
+        if sustained {
+            log(String(format: "sustained exact=%d/%d longest PCM gap=%.3fs", matches, cards.count, maxGap))
+            if !onsetSamples.isEmpty {
+                let sorted = onsetSamples.sorted()
+                let median = (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+                log(String(format: "cue end to playback median=%.3fs samples=%d", median, sorted.count))
+            }
+        }
+        log("end code=\(code) errors=\(errors) mic_match=\(!replay && matches == (sustained ? cards.count : conversation ? 2 : 1)) variants=\(variants) frames=\(frames)")
         exit(code)
     }
 
@@ -112,7 +141,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         DispatchQueue.main.asyncAfter(deadline: .now()+300) { self.log("timeout"); self.finish(10) }
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               AppleOnDeviceSpeech().supportsOnDevice(Locale(identifier: "en-US")),
-              !useMic || MicStreamer.permission == .authorized else {
+              replay || !useMic || MicStreamer.permission == .authorized else {
             log("Missing permission or offline speech pack")
             finish(2)
             return
@@ -177,6 +206,11 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 neural.playback = { [weak self] playing in
                     guard let self else { return }
                     if playing {
+                        if !self.playbackBegan, let cueEnded = self.cueEnded {
+                            let delay = self.now - cueEnded
+                            self.onsetSamples.append(delay)
+                            self.log(String(format: "cue end to playback +%.3fs", delay))
+                        }
                         self.playbackBegan = true
                         self.log("synthesizer started")
                     } else {
@@ -233,6 +267,16 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 self.followStart = nil
                 self.log(String(format: "follow caption +%.3fs ", elapsed) + String(line.prefix(320)))
                 let caption = line.lowercased()
+                if self.resumedCheck {
+                    // A real caption after the answer demonstrates that the
+                    // new subscription made it through the service too.
+                    let ok = caption.contains("star") && caption.contains("bluebird")
+                    self.log("follow_resume_check=\(ok)")
+                    if !ok { self.errors += 1 }
+                    self.session?.setScreenFollowing(false)
+                    DispatchQueue.main.asyncAfter(deadline: .now()+0.5) { self.next() }
+                    return
+                }
                 let matched: Bool
                 if self.practicePages != nil {
                     matched = self.followCount == 0 ? caption.contains("star") :
@@ -280,12 +324,15 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 correct = self.step == 0 ? text.contains("orchard") :
                     text.contains("bluebird") && text.contains("star")
             } else if self.sustained {
-                switch self.step {
-                case 0, 4: correct = digits.contains(284)
+                // The second set changes values and direction without resetting
+                // the conversation. First always refers to the original view.
+                let index = self.step % self.questions.count
+                switch index {
                 case 1: correct = self.reply.lowercased().contains("blue")
-                case 2: correct = digits.starts(with: [438, 762])
-                case 3: correct = digits.contains(438)
-                default: correct = digits.contains(375)
+                case 2: correct = digits.starts(with: self.cards[self.step])
+                case 3: correct = digits.first == self.cards[self.step - 1].first
+                case 4: correct = digits.first == self.cards.first?.first
+                default: correct = digits.first == self.cards[self.step].first
                 }
             } else if self.step == 4 {
                 correct = digits.contains(150) && !self.reply.lowercased().contains("decreas")
@@ -299,7 +346,18 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             self.log("\(check)=\(correct)")
             if task.state != "done" || !self.firstReply || !correct { self.errors += 1 }
             self.submitted = nil
-            DispatchQueue.main.asyncAfter(deadline: .now()+0.8) { self.next() }
+            if self.checkResume && self.step == 0 {
+                self.resumedCheck = true
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 800_000_000)
+                    guard await self.followFrame(1) else { self.finish(9); return }
+                    self.followStart = self.now
+                    try? await Task.sleep(nanoseconds: 35_000_000_000)
+                    if self.followStart != nil { self.log("follow did not resume"); self.finish(12) }
+                }
+            } else {
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.8) { self.next() }
+            }
         }
         client.start()
     }
@@ -384,6 +442,10 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             guard practiceFrame(directory, name: name) else { finish(9); return }
             if step == 1 && name == "before.png" { try? await Task.sleep(nanoseconds: 350_000_000) }
         }
+        if checkResume && step == 0 {
+            session?.setScreenFollowing(true, throughQuestions: true)
+            try? await Task.sleep(nanoseconds: 500_000_000)
+        }
         log("typed submit")
         submitted = now
         session?.sendText(step == 0 ? "Which project is about packaging? Give just the project name." : question)
@@ -442,7 +504,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
         NSColor.white.setFill()
         NSRect(x: 0, y: 0, width: w, height: h).fill()
-        (value == 762 ? NSColor.systemOrange : NSColor.systemBlue).setFill()
+        ((value == 762 || value == 246) ? NSColor.systemOrange : NSColor.systemBlue).setFill()
         NSBezierPath(roundedRect: NSRect(x: 46,y: 30,width: 420,height: 228), xRadius: 16,yRadius: 16).fill()
         let number = NSAttributedString(string: String(value), attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 102, weight: .bold), .foregroundColor: NSColor.white])
@@ -476,16 +538,24 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         accepted = false
         firstPreview = false
         playbackBegan = false
+        cueEnded = nil
+        if replay {
+            Task { @MainActor in await self.replayAudio(currentStep) }
+            return
+        }
         if !mic.running {
             levels.removeAll()
             peak = -100
             lastSound = 0
             mic.onChunk = { [weak self] data in
+                let capturedAt = ProcessInfo.processInfo.systemUptime
                 DispatchQueue.main.async { [weak self] in
                     guard let self, self.sustained || self.step == currentStep else { return }
-                    self.audio(data)
+                    self.audio(data, capturedAt: capturedAt)
                 }
             }
+            mic.filterRumble = true
+            mic.processVoice = CommandLine.arguments.contains("--voice-processing")
             do { try mic.start() } catch { log("microphone failed"); fallback(); return }
             log("microphone started fast=\(fast)")
         }
@@ -498,12 +568,14 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 let prompt = folder.appendingPathComponent("prompt" + String(currentStep) + ".wav")
                 guard FileManager.default.isReadableFile(atPath: prompt.path) else { self.finish(9); return }
                 self.cue.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-                self.cue.arguments = [prompt.path]
+                self.cue.arguments = args.contains("--boost-cues") ? ["-v", "2", prompt.path] : [prompt.path]
             } else {
                 self.cue.executableURL = URL(fileURLWithPath: "/usr/bin/say")
                 self.cue.arguments = ["-v","Samantha","-r","175", self.question]
             }
             self.cue.terminationHandler = { _ in DispatchQueue.main.async {
+                guard self.step == currentStep else { return }
+                self.cueEnded = self.now
                 self.log("cue ended")
                 if self.sustained, self.levels.count > self.cueStartIndex {
                     let db = self.levels[self.cueStartIndex...].sorted()
@@ -520,6 +592,36 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
+    /// Fixed 24 kHz mono fixtures isolate the recognizer from room noise.
+    /// The normal dictation path and exact transcript allowlist still apply.
+    private func replayAudio(_ index: Int) async {
+        let args = CommandLine.arguments
+        guard let i = args.firstIndex(of: "--spoken-fixtures"), i + 1 < args.count else { finish(2); return }
+        let url = URL(fileURLWithPath: args[i+1], isDirectory: true).appendingPathComponent("prompt\(index % questions.count).wav")
+        guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true),
+              file.processingFormat.sampleRate == 24000, file.processingFormat.channelCount == 1,
+              (1...120000).contains(file.length),
+              let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
+              (try? file.read(into: audio)) != nil, let samples = audio.int16ChannelData?[0] else { finish(9); return }
+        var filter = SpeechHighPass()
+        var signal = Array(UnsafeBufferPointer(start: samples, count: Int(audio.frameLength)))
+        filter.process(&signal)
+        var chunker = PCMChunker()
+        let chunks = chunker.push([Int16](repeating: 0, count: 12000) + signal + [Int16](repeating: 0, count: 72000))
+        expectingCue = true
+        for (i, chunk) in chunks.enumerated() {
+            guard step == index, !finished, !accepted else { return }
+            if cueEnded == nil && (i + 1) * 960 >= signal.count + 12000 {
+                cueEnded = now
+                log("fixture cue ended")
+            }
+            seq &+= 1
+            session?.localLiveAudio(chunk, seq: seq)
+            try? await Task.sleep(nanoseconds: 40_000_000)
+        }
+        if step == index && !accepted { log("fixture speech miss"); finish(8) }
+    }
+
     // Repeat the current image at the same idle cadence as ScreenCaptureKit.
     // The earlier one is sent only once, before the spoken question starts.
     private func heartbeat(_ currentStep: Int) {
@@ -531,7 +633,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         }
     }
 
-    private func audio(_ data: Data) {
+    private func audio(_ data: Data, capturedAt: TimeInterval) {
         guard mic.running else { return }
         if let lastChunk { maxGap = max(maxGap, now - lastChunk) }
         lastChunk = now
@@ -541,7 +643,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         peak = max(peak,db)
         if db > -45 { lastSound = now }
         seq &+= 1
-        session?.localLiveAudio(data, seq: seq)
+        session?.localLiveAudio(data, seq: seq, capturedAt: capturedAt)
     }
 
     private func stopMic() {
@@ -556,7 +658,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func accept(_ text: String) -> Bool {
-        guard mic.running, spokenStep, !accepted, expectingCue else {
+        guard mic.running || replay, spokenStep, !accepted, expectingCue else {
             if sustained { log("unprompted recognition blocked"); errors += 1 }
             return false
         }

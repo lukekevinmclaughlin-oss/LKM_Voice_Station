@@ -80,6 +80,59 @@ _SCREEN_SEQUENCE = re.compile(
 )
 
 
+# Only resize requests where a verbal overview is sufficient. Keep the
+# original pixels for precision, navigation and all other languages/intents.
+_OVERVIEW = re.compile(
+    r"(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:(?:summarize|summarise|describe) (?:this|the|my) (?:screen|window|page|view)"
+    r"|what(?:'s| is) (?:on (?:this|the|my) (?:screen|page)|happening here)"
+    r"|what (?:do you|can you) see(?: here| on (?:my|the) screen)?"
+    r"|(?:which|what) (?:project|card|item|entry|task|option|row) (?:is|mentions|has|shows) [^?.!]{1,80})"
+    r"[.?!]*(?: (?:just the name|give (?:just|only) the (?:[a-z]+ )?name)[.?!]*)?"
+)
+_DETAIL = re.compile(
+    r"\b(?:where|point|circle|highlight|show|draw|click|inspect|zoom|locate|read|small|exact|price|"
+    r"number|digits?|amount|fine|text|date|total|code|value|count|coordinate|button|icon|and|then)\b|\d"
+)
+
+
+_RECALL = re.compile(
+    r"(?:(?:can|could|would) you (?:tell me |remind me )?)?(?:please )?"
+    r"(?:what (?:was|were) (?:the |my |our )?(?:very first|first|initial|original|earlier|previous|last) "
+    r"(?:numbers?|values?|prices?|scores?|totals?|colou?rs?|names?|labels?|titles?|questions?|answers?|requests?)"
+    r"|what did (?:i|you|we) (?:ask|say|see|mention|discuss|read) (?:first|before|earlier|last|initially|at first))"
+    r"[.?!]*"
+)
+_BRIEF_READING = re.compile(
+    r"(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:what (?:number|value|colour|color|price|score|time|date|total|name|title) "
+    r"(?:do you see|can you see|is (?:it|this|shown|visible|displayed|that))(?: (?:now|here|on (?:the|my) screen))?"
+    r"|read (?:out )?the (?:number|value|price|score|time|date|total|name|title)"
+    r"(?: on (?:the|this|my) (?:card|screen|page))?)[.?!]*"
+)
+
+
+def _literal_question(pattern: re.Pattern, text: str) -> bool:
+    if len(text) > 160 or any(c in text.strip() for c in "\r\n"):
+        return False
+    return bool(pattern.fullmatch(" ".join(text.casefold().split())))
+
+
+def asks_for_recall(text: str) -> bool:
+    return _literal_question(_RECALL, text)
+
+
+def asks_for_brief_reading(text: str) -> bool:
+    return _literal_question(_BRIEF_READING, text)
+
+
+def asks_for_overview(text: str) -> bool:
+    if len(text) > 160 or any(c in text.strip() for c in "\r\n"):
+        return False
+    question = " ".join(text.casefold().replace("’", "'").split())
+    return bool(_OVERVIEW.fullmatch(question) and not _DETAIL.search(question))
+
+
 def asks_for_screen_sequence(text: str) -> bool:
     if len(text) > 160 or any(c in text.strip() for c in "\r\n"):
         return False
@@ -95,7 +148,7 @@ def asks_for_screen_change(text: str) -> bool:
 
 def asks_for_guidance(text: str) -> bool:
     prefix = " ".join(text[:512].casefold().replace("’", "'").split())
-    return bool(_GUIDANCE.match(prefix)) or asks_for_screen_change(text)
+    return bool(_GUIDANCE.match(prefix)) or asks_for_screen_change(text) or asks_for_overview(text)
 
 
 REPEAT_WINDOW_S = 15.0

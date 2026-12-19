@@ -299,9 +299,22 @@ public final class LocalEngineSupervisor: ObservableObject {
         return (false, false)
     }
 
+    /// Neither runtime probes nor inference need the user's provider
+    /// credentials, proxy settings, shell hooks or inherited model options.
+    static func runtimeEnvironment(_ source: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
+        let allowed: Set<String> = ["HOME", "PATH", "TMPDIR", "LANG", "LC_CTYPE", "LC_ALL", "USER",
+                                    "HF_HOME", "HF_HUB_CACHE", "XDG_CACHE_HOME", "MLX_METAL_CACHE_DIR"]
+        var environment = source.filter { allowed.contains($0.key) }
+        environment["HF_HUB_OFFLINE"] = "1"
+        environment["TRANSFORMERS_OFFLINE"] = "1"
+        environment["HF_HUB_DISABLE_TELEMETRY"] = "1"
+        return environment
+    }
+
     private static func probeMLXModules(python: String) -> (hasVLM: Bool, hasLM: Bool) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
+        p.environment = runtimeEnvironment()
         p.arguments = ["-c", "import importlib.util as u; print(int(bool(u.find_spec('mlx_vlm'))), int(bool(u.find_spec('mlx_lm'))))"]
         let out = Pipe()
         p.standardOutput = out
@@ -406,9 +419,7 @@ public final class LocalEngineSupervisor: ObservableObject {
 
         let executable: String
         let args: [String]
-        var env = ProcessInfo.processInfo.environment.filter { !$0.key.uppercased().hasSuffix("_API_KEY") }
-        env["HF_HUB_OFFLINE"] = "1"
-        env["TRANSFORMERS_OFFLINE"] = "1"
+        var env = Self.runtimeEnvironment()
         let token: String
         let engineLabel: String
 
@@ -419,6 +430,12 @@ public final class LocalEngineSupervisor: ObservableObject {
                     "llama-server was not found. Install llama.cpp (brew install llama.cpp) or install a runtime in AI Station Alpha."
                 )
                 finishFailure(model: model, error: err, generation: generation, completion: completion)
+                return
+            }
+            if model.path.lowercased().hasSuffix(".gguf"), !LocalModelScanner.completeGGUF(model) {
+                finishFailure(model: model, error: EngineError.startFailed(
+                    "A model file changed or is missing. Check all GGUF parts and the vision file, then rescan."
+                ), generation: generation, completion: completion)
                 return
             }
             executable = bin

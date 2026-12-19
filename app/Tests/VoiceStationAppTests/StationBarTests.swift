@@ -144,3 +144,25 @@ import Testing
     #expect(!AppState(store: defaults).followCursor)
     #expect(state.showBuddy && !state.micOpen)
 }
+
+
+@Test func localPlaybackTimingIsBoundToOneReplyAndTheRollingWindowIsLimited() {
+    var timer = LocalReplyTiming()
+    timer.update(id: "first", state: "active", at: 5)
+    timer.answer(at: 6)
+    timer.update(id: "first", state: "done", at: 6)
+    timer.playback(id: "first", at: 7)
+    timer.playback(id: "first", at: 8)
+    #expect(timer.voiceSeconds == 2)
+    timer.update(id: "second", state: "active", at: 8)
+    timer.playback(id: "first", at: 9)
+    timer.update(id: "second", state: "stopped", at: 10)
+    timer.playback(id: "second", at: 11)
+    #expect(timer.voiceSeconds == nil)
+    for index in 1...21 {
+        timer.update(id: String(index), state: "active", at: 100)
+        timer.answer(at: 100 + Double(index))
+    }
+    #expect(timer.sampleCount == 20)
+    #expect(timer.median == 11.5)
+}
