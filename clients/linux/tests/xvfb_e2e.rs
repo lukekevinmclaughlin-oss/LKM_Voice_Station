@@ -222,6 +222,7 @@ fn xvfb_end_to_end() {
             mode: Mode::DryRun,
             private: Some("voice-station-fixture".into()),
             fake: false,
+            desktop: false,
             seconds: 20,
             yes: false,
         };

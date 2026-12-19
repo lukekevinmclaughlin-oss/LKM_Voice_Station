@@ -45,7 +45,6 @@ func onboardingState() -> AppState {
     let s = AppState(store: store)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt  // no `codex` process in tests
-    s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]  // no CLI runs in tests
     s.speechModel = ""
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
@@ -77,7 +76,8 @@ func spoken(_ step: OnboardingStep, _ state: AppState) async -> [OBAccessibility
 
 /// What each screen must give VoiceOver, controls and text.
 let expectedLabels: [OnboardingStep: [String]] = [
-    .agent: ["Step 1 of 3: Agent", "Pick your agent", "See it work first: try scroll down", "Signed in on this Mac", "Use ChatGPT", "Check again",
+    .agent: ["Step 1 of 3: Agent", "Pick your agent", "Open models folder", "Add folder…", "Rescan", "Add custom server…",
+             "See it work first: try scroll down",
              "Configure manually", "Just looking? Use the Demo model", "Skip", "Continue"],
     .share: ["Step 1 of 3: Agent, what is sent", "What is sent, and to whom", "Voice Station sends your screen",
              "Share: Whole screen", "Share: Private mode: one app", "Back", "I understand"],
@@ -126,21 +126,14 @@ let expectedLabels: [OnboardingStep: [String]] = [
 }
 
 @MainActor
-@Test func theAgentPageOffersSignedInAccountsBeforeManualSetup() async {
+@Test func agentSetupUsesFilesAndAPIsWithoutDesktopAccountCards() async {
     let state = onboardingState()
-    var labels = await spoken(.agent, state).map(\.label)
-    #expect(labels.contains("Use ChatGPT") && labels.contains("Configure manually"))
-    // Folded while an account is signed in and no key is saved: no key field yet.
-    #expect(!labels.contains("OpenAI API key"))
-    // Nothing signed in: the manual setup is open, with the checked key field.
-    state.agentAccounts = [.codex: .signedOut, .claude: .missing, .antigravity: .timedOut]
-    labels = await spoken(.agent, state).map(\.label)
-    #expect(!labels.contains("Use ChatGPT"))
-    #expect(labels.contains("No signed-in agent found on this Mac. Set one up below."))
+    state.chatgptSignIn = .chatgpt
+    let labels = await spoken(.agent, state).map(\.label)
+    #expect(labels.contains("Open models folder") && labels.contains("Add custom server…"))
+    #expect(labels.contains("Configure manually"))
     #expect(labels.contains("OpenAI API key") && labels.contains("Check and save key"))
-    // A Claude sign-in leads to an Anthropic key, never to the Claude plan.
-    state.agentAccounts = [.codex: .missing, .claude: .signedIn, .antigravity: .missing]
-    labels = await spoken(.agent, state).map(\.label)
-    #expect(labels.contains("Add Anthropic key"))
-    #expect(!labels.contains { $0.hasPrefix("Use Claude") })
+    for unwanted in ["Signed in on this Mac", "Check again", "Use ChatGPT", "Add Anthropic key", "Add Gemini key"] {
+        #expect(!labels.contains(unwanted))
+    }
 }

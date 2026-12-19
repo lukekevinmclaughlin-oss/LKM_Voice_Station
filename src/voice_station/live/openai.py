@@ -76,6 +76,7 @@ class OpenAIRealtimeBackend:
         self._ws = None
         self._cm = None
         self._lock = asyncio.Lock()
+        self._responding = False
         self._images: list[str] = []
         self._crops_since_full = 0
         self._seq = 0
@@ -171,6 +172,8 @@ class OpenAIRealtimeBackend:
         return True
 
     async def send_text(self, text: str) -> None:
+        if self._responding:
+            await self._send({"type": "response.cancel"})
         await self._send(
             {
                 "type": "conversation.item.create",
@@ -197,7 +200,9 @@ class OpenAIRealtimeBackend:
                 yield LiveEvent("closed")
                 return
             kind = ev.get("type", "")
-            if kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
+            if kind == "response.created":
+                self._responding = True
+            elif kind in ("response.output_text.delta", "response.output_audio_transcript.delta"):
                 yield LiveEvent("transcript_out", text=ev.get("delta", ""))
             elif kind == "response.output_audio.delta":
                 yield LiveEvent("audio_out", audio=base64.b64decode(ev.get("delta", "")))
@@ -221,6 +226,7 @@ class OpenAIRealtimeBackend:
                     args = {"_raw": ev.get("arguments")}
                 yield LiveEvent("tool_call", call_id=ev.get("call_id", ""), name=ev.get("name", ""), args=args)
             elif kind == "response.done":
+                self._responding = False
                 resp = ev.get("response") or {}
                 if resp.get("status") == "cancelled":
                     yield LiveEvent("interrupted")

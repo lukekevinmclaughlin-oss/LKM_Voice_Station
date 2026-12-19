@@ -20,6 +20,8 @@ import SwiftUI
 
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     let state = AppState.shared
+    lazy var bar = StationBarController(state: state)
+    private var microphoneObserver: AnyCancellable?
     var statusItem: NSStatusItem?
     let popover = NSPopover()
     var windows: [String: NSWindow] = [:]
@@ -88,6 +90,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         popover.behavior = .transient
         popover.delegate = self
 
+        bar.settings = { [weak self] pane in self?.showSettings(pane: pane) }
+        bar.details = { [weak self] in self?.showCommandBox() }
+        state.showAllowance = { [weak self] in self?.bar.open() }
+        bar.history = { [weak self] in self?.show("history") }
+        microphoneObserver = state.$handsFree.combineLatest(state.$liveMuted).sink { [weak self] _ in
+            DispatchQueue.main.async { self?.refreshIndicator() }
+        }
         state.overlay.model.visible = state.showBuddy
         state.overlay.model.followPointer = state.followCursor
         state.overlay.show()
@@ -106,18 +115,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         state.shortcutsChanged = { [weak self] in self?.registerShortcuts() }
         registerShortcuts()
         state.recordStatus()  // what `voice-station-client doctor` reports for this app, not for a terminal
-        // Look for a signed-in Codex CLI up front, so a user on the Demo model
-        // or without a key is offered the ChatGPT plan without opening Settings.
-        // A provider the user never chose is the first model that works here
-        // (ModelChoice.firstWorking); the slow checks finish before connecting.
+        // A first run uses saved keys or local options without checking external account sign-ins.
         if !state.onboarded {
             state.pickFirstModel {}
             show("onboarding")
         } else {
             state.pickFirstModel { [weak self] in
                 guard let self else { return }
-                if self.state.modelOffer != nil, self.state.chatgptSignIn == .unchecked { self.state.checkChatGPTPlan() }
                 self.state.connect()
+                self.bar.open()
             }
         }
     }
@@ -141,7 +147,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     /// The command box: the popover under the menu-bar icon when the icon is
     /// on screen and clear of the notch, else a floating window (CommandBox).
     func openCommandBox() {
-        NSApp.activate(ignoringOtherApps: true)
+        guard state.onboarded else { show("onboarding"); return }
+        popover.performClose(nil)
+        commandPanel?.close()
+        bar.open()
+    }
+
+    @objc func toggleBar() {
+        if bar.panel.isVisible { bar.hide() } else { openCommandBox() }
+    }
+
+    @objc func showDetails() {
         showCommandBox()
     }
 
@@ -314,7 +330,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
                                                          systemHeld: c.open.map(systemHolds) ?? false)
         if let open = c.open, openProblem == nil {
             let o = Hotkey(id: 3, keyCode: UInt32(open.keyCode), modifiers: open.carbonModifiers,
-                           down: { [weak self] in self?.openCommandBox() }, up: {})
+                           down: { [weak self] in self?.toggleBar() }, up: {})
             if o.registered {
                 openHotkey = o
             } else {
@@ -330,6 +346,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
+        state.endMetering()
         state.session?.close()
         state.cancelChatGPTSignIn?()  // a `codex login` still waiting stops with the app
         state.brain.stop()  // only stops a brain this app started
@@ -372,14 +389,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         } else if let p = commandPanel, p.isVisible {
             p.close()
         } else {
-            showCommandBox()
+            toggleBar()
         }
     }
 
-    /// Right-click (or Control-click) on the menu-bar icon.
-    func statusMenu() -> NSMenu {
+    func applicationDockMenu(_ sender: NSApplication) -> NSMenu? { statusMenu(forDock: true) }
+
+    /// The status item and optional Dock icon share the same controls.
+    func statusMenu(forDock: Bool = false) -> NSMenu {
         let m = NSMenu()
         m.autoenablesItems = false
+        let open = NSMenuItem(title: bar.panel.isVisible ? "Minimise Voice Station" : "Open Voice Station",
+                              action: #selector(toggleBar), keyEquivalent: "")
+        open.target = self
+        m.addItem(open)
+        let details = NSMenuItem(title: "Task details…", action: #selector(showDetails), keyEquivalent: "")
+        details.target = self
+        m.addItem(details)
+        if state.micOpen || state.live || state.current != nil {
+            let stop = NSMenuItem(title: "Stop task and microphone", action: #selector(stopAll), keyEquivalent: "")
+            stop.target = self
+            m.addItem(stop)
+        }
+        m.addItem(.separator())
         if let u = updates {
             let check = NSMenuItem(title: u.menuTitle, action: #selector(UpdateController.menuAction), keyEquivalent: "")
             check.target = u
@@ -393,12 +425,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             }
             m.addItem(.separator())
         }
+        if state.onboarded {
+            for (name, action) in [("Local models…", #selector(openLocalModels)), ("API connections…", #selector(openAPIConnections))] {
+                let item = NSMenuItem(title: name, action: action, keyEquivalent: "")
+                item.target = self
+                m.addItem(item)
+            }
+        }
         let settings = NSMenuItem(title: "Settings…", action: #selector(openSettingsWindow), keyEquivalent: ",")
         settings.target = self
         m.addItem(settings)
-        m.addItem(withTitle: "Quit Voice Station", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        if !forDock {
+            m.addItem(withTitle: "Quit Voice Station", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        }
         return m
     }
+
+    @objc func stopAll() { state.stop() }
+
+    @objc func openLocalModels() { showSettings(pane: .localModels) }
+    @objc func openAPIConnections() { showSettings(pane: .cloud) }
 
     @objc func openSettingsWindow() { show("settings") }
 
@@ -418,7 +464,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         }
         let w = AppWindows.make(name, state: state) { [weak self] in
             self?.windows[name]?.close()
-            if name != "disclosure" { self?.state.connect() }  // accepting connects by itself
+            if name != "disclosure" { self?.state.connect(); self?.openCommandBox() }  // accepting connects by itself
         }
         w.isReleasedWhenClosed = false
         w.center()
@@ -544,6 +590,16 @@ final class Hotkey {
 
 let argv = CommandLine.arguments
 let app = NSApplication.shared
+#if DEBUG
+if let i = argv.firstIndex(of: "--benchmark-local-live"), i + 1 < argv.count {
+    MainActor.assumeIsolated {
+        LocalLiveBenchmark.run(modelName: argv[i + 1], microphone: argv.contains("--microphone"))
+    }
+}
+if argv.contains("--check-local-voice") {
+    MainActor.assumeIsolated { LocalLiveCheck.checkPermissions(request: argv.contains("--request-permissions")) }
+}
+#endif
 if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
     exit(MainActor.assumeIsolated { OnboardingRender.run(to: argv[i + 1]) } ? 0 : 1)
 } else if let i = argv.firstIndex(of: "--render-panels"), i + 1 < argv.count {
@@ -555,6 +611,6 @@ if let i = argv.firstIndex(of: "--render-onboarding"), i + 1 < argv.count {
 } else {
     let delegate = AppDelegate()
     app.delegate = delegate
-    app.setActivationPolicy(.accessory)
+    app.setActivationPolicy(delegate.state.defaults.bool(forKey: "showInDock") ? .regular : .accessory)
     withExtendedLifetime(delegate) { app.run() }
 }

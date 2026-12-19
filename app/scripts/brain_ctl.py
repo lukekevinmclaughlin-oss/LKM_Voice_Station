@@ -14,12 +14,12 @@ import sys
 from pathlib import Path
 
 
-def call(op, **args):
+def call(op, *, socket_path=None, **args):
     port = int(os.getenv("VOICE_STATION_PORT", "8765"))
     path = Path.home() / ".voice-station" / f"control-{port}.sock"
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
         s.settimeout(float(os.getenv("VOICE_STATION_CTL_TIMEOUT", "120")))
-        s.connect(str(path))
+        s.connect(str(socket_path or path))
         s.sendall(json.dumps({"op": op, **args}).encode() + b"\n")
         buf = b""
         while not buf.endswith(b"\n"):

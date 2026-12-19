@@ -1,0 +1,151 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; form-action 'none'; base-uri 'none'">
+<title>Voice Station · Practice desk</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;background:#f4f6fb;color:#142241;font:16px/1.5 system-ui,sans-serif}
+main{width:min(920px,92vw);margin:0 auto 60px}
+header,.row,.toolbar,.tools,.brand,.filters{display:flex;align-items:center;gap:14px}
+header{height:92px;border-bottom:1px solid #dfe4ef;justify-content:space-between}
+.brand{font-weight:680;gap:11px;letter-spacing:-.3px}
+.logo{background:#244ddd;color:white;width:36px;height:36px;border-radius:12px;display:grid;place-items:center}
+h1{font-size:clamp(34px,5vw,47px);line-height:1.16;letter-spacing:-1.9px;margin:6px 0 12px}
+h2{font-size:18px;margin:0;font-weight:650;letter-spacing:-.25px}
+.eyebrow{margin-top:30px;text-transform:uppercase;letter-spacing:1.65px;font-size:12px;font-weight:750;color:#254abc}
+p{margin:0;color:#51617e}
+button,input,summary{font:inherit}
+button,summary{cursor:pointer}
+button{color:#31415e;background:white;border:1px solid #d8dfeb;font-weight:600;font-size:14px;border-radius:11px;padding:10px 15px}
+button:hover,summary:hover{color:#214acb;background:#eff4ff}
+button:focus-visible,input:focus-visible,summary:focus-visible{outline:3px solid #426deb;outline-offset:3px}
+.tools{margin:28px 0 16px;flex-wrap:wrap}
+form{display:flex;flex:1;gap:10px}
+input{min-width:0;width:100%;border-radius:11px;border:1px solid #cdd7eb;padding:11px 15px;background:white;color:#142241}
+button[type=submit]{background:#244cdc;border:1px solid #244cdc;color:white;padding:10px 24px}
+button[type=submit]:hover{background:#183ebf}
+.filters{gap:4px;padding:4px;border-radius:12px;background:#e6ebf4}
+.filters button{border:0;background:transparent;padding:9px 18px}
+.filters [aria-pressed=true]{color:#1f3ea3;background:white;box-shadow:0 2px 6px #27334e1a;border-radius:9px}
+section{overflow:hidden;background:white;border:1px solid #e0e5ef;border-radius:20px;box-shadow:0 8px 26px #16224b06}
+.row{padding:18px 22px;gap:18px}
+.row+.row{border-top:1px solid #e7ebf3}
+.art{width:53px;height:53px;border-radius:16px;flex:none;display:grid;place-items:center}
+.art svg{width:38px;height:38px}
+.row p{font-size:14px}
+.row button{display:flex;align-items:center;justify-content:center;gap:7px;min-width:114px;margin-left:auto}
+.row button[aria-pressed=true]{border-color:#e9cd7e;background:#fff8df;color:#714706}
+.row [aria-pressed=true] path{fill:#ffcb33}
+[hidden]{display:none}
+#feedback{font-size:14px;margin:14px 0 0;color:#33496f;min-height:23px}
+details{margin-top:24px;padding-top:14px;border-top:1px solid #dfe4ef}
+summary{font-weight:630;font-size:15px;color:#234bc7;width:fit-content;padding:6px;border-radius:6px}
+li{margin:8px 0}
+@media(max-width:650px){header{height:76px}.tools form{flex-basis:100%}.row{padding:15px;gap:12px}.row button{min-width:0;padding:9px}.art{width:41px;height:41px}.art svg{width:30px;height:30px}}
+@media(max-width:430px){.art{display:none}.row p{font-size:12px}button{padding:9px}.brand{font-size:15px}}
+</style>
+</head>
+<body>
+<main>
+<header>
+<div class="brand"><div class="logo"><svg width="26" height="26" viewBox="0 0 28 28" aria-hidden="true"><path stroke="currentColor" stroke-linecap="round" stroke-width="2.6" d="M5 12v4m6-10v16m6-13v10m6-7v4"/></svg></div>Voice Station</div>
+<button id="reset">Reset practice</button>
+</header>
+<div class="eyebrow">Local Live practice</div>
+<h1>Project library</h1>
+<p>These sample projects live only on this page. Reload to start over.</p>
+<div class="tools">
+<form role="search">
+<input id="query" type="search" aria-label="Search projects" placeholder="Search projects" autocomplete="off" maxlength="80">
+<button type="submit">Search</button>
+</form>
+<div class="filters" role="group" aria-label="Filter projects">
+<button id="all" aria-pressed="true">All projects</button>
+<button id="only" aria-pressed="false">Starred</button>
+</div>
+</div>
+<section aria-label="Sample projects">
+<div class="row" data-name="Bluebird">
+<div class="art" style="background:#dbeaff"><svg viewBox="0 0 40 40" aria-hidden="true"><path fill="#316ace" d="M4 8l17 12a9 9 0 0116-7l3 2-4 2Q32 37 7 31l9-5Q6 21 4 8"/><path fill="#81baff" d="M4 8Q28 9 24 24Q13 23 4 8"/><circle fill="#fff" cx="30" cy="13" r="1.7"/></svg></div>
+<div><h2>Bluebird</h2><p>Brand identity</p></div>
+</div>
+<div class="row" data-name="Orchard">
+<div class="art" style="background:#fce7d7"><svg viewBox="0 0 40 40" aria-hidden="true"><circle cx="18" cy="24" r="13" fill="#ed7547"/><path fill="#447852" d="M18 12Q18 1 36 4Q33 15 18 12"/><path fill="#fff0b0" d="M9 24q0-9 9-9v3q-6 0-6 6z"/></svg></div>
+<div><h2>Orchard</h2><p>Packaging design</p></div>
+</div>
+<div class="row" data-name="Summit">
+<div class="art" style="background:#d9f3ea"><svg viewBox="0 0 40 40" aria-hidden="true"><path fill="#148373" d="M1 33L16 6l15 27z"/><path fill="#60b79d" d="M16 33l12-21 11 21z"/><path fill="white" d="M10 17l6-11 6 11-6-3z"/></svg></div>
+<div><h2>Summit</h2><p>Field photography</p></div>
+</div>
+<p class="row" id="empty" hidden>No matches. Try All projects or reset practice.</p>
+</section>
+<p id="feedback" role="status" aria-live="polite"></p>
+<details><summary>Try a Local Live conversation</summary>
+<ol>
+<li>Show this page to your local vision model in <strong>Guide</strong>. Ask “Where do I search for a project?” Look for a pointer or explanation.</li>
+<li>Mute with <strong>⌘D</strong> in the bar. Type “Which one is about packaging?” The answer should be Orchard.</li>
+<li>In the Live-Guide build, ask “Where is Bluebird?” Look for a brief highlight. Then star Bluebird yourself and immediately ask “What just changed on the screen?”</li>
+<li>To test controls, reset practice and select an acting mode with this browser as the target. Ask “Star the Bluebird project.” Check for the gold star. Then ask “Show only starred projects.”</li>
+<li>Choose <strong>Stop</strong> in Voice Station and <strong>Reset practice</strong> here.</li>
+</ol>
+<p>The page has no network requests or saved data. Voice Station can still see the screen area you share and control other apps in Drive.</p>
+</details>
+</main>
+<script>
+'use strict'
+const get = id => document.getElementById(id)
+const rows = Array.from(document.querySelectorAll('[data-name]'))
+let search = '', filtered = false
+function draw(update = '') {
+  let total = 0, visible = 0
+  for (const row of rows) {
+    const active = row.querySelector('button').ariaPressed === 'true'
+    if (active) total++
+    const name = row.dataset.name
+    row.hidden = (filtered && !active) || !name.toLowerCase().includes(search)
+    if (!row.hidden) visible++
+  }
+  get('only').ariaPressed = String(filtered)
+  get('all').ariaPressed = String(!filtered)
+  get('empty').hidden = visible !== 0
+  get('feedback').textContent = update + visible + ' of 3 projects shown · ' + total + ' starred'
+}
+function mark(button, active) {
+  button.ariaPressed = String(active)
+  button.querySelector('span').textContent = active ? 'Starred' : 'Star'
+  button.setAttribute('aria-label', (active ? 'Unstar ' : 'Star ') + button.closest('.row').dataset.name)
+}
+for (const row of rows) {
+  const button = document.createElement('button')
+  button.innerHTML = '<svg width="18" height="18" viewBox="0 0 24 24" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M12 2l3 6.5 7 1-5 5 1.2 7-6.2-3.4-6.2 3.4 1.2-7-5-5 7-1z"/></svg><span></span>'
+  row.appendChild(button)
+  mark(button, false)
+  button.onclick = () => {
+    const next = button.ariaPressed !== 'true'
+    mark(button, next)
+    draw(row.dataset.name + (next ? ' starred. ' : ' unstarred. '))
+  }
+}
+document.querySelector('form').onsubmit = event => {
+  event.preventDefault()
+  search = get('query').value.trim().toLowerCase()
+  draw()
+}
+get('query').oninput = () => {
+  if (get('query').value === '' && search) { search = ''; draw() }
+}
+get('only').onclick = () => { filtered = true; draw() }
+get('all').onclick = () => { filtered = false; draw() }
+get('reset').onclick = () => {
+  get('query').value = search = ''
+  filtered = false
+  for (const row of rows) mark(row.querySelector('button'), false)
+  draw('Practice reset. ')
+}
+draw()
+</script>
+</body>
+</html>

@@ -264,3 +264,50 @@ import Testing
         }
     }
 }
+
+extension FlightDispatchTests {
+    private func shot(_ seq: UInt32, changed: [Int]? = [], display: UInt32 = 1) -> CapturedFrame {
+        var geometry = Self.display
+        geometry.id = display
+        return CapturedFrame(jpeg: Data([1]), seq: seq, ts: Double(seq), width: 1512,
+                             height: 982, display: geometry, changedRect: changed)
+    }
+
+    @Test func dragDestinationScopeAndFrameExpiryAreChecked() {
+        let guardFrames = DispatchFrames(staleMs: 1500)
+        let drag = Command.drag(x1: 50, y1: 100, x2: 800, y2: 500)
+        guardFrames.record(shot(1))
+        guardFrames.record(shot(2, changed: [800, 500, 60, 30]))
+        #expect(guardFrames.rejects(drag, seq: 1, now: 3))
+        #expect(!guardFrames.rejects(.move(x: 50, y: 100), seq: 1, now: 3))
+        guardFrames.record(shot(3, display: 2))
+        guardFrames.record(shot(4))
+        #expect(guardFrames.rejects(drag, seq: 2, now: 4))
+        #expect(!guardFrames.rejects(drag, seq: 4, now: 4))
+        guardFrames.suspend()
+        #expect(guardFrames.rejects(drag, seq: 4, now: 4))
+        #expect(!guardFrames.rejects(.releaseMouse, seq: 4, now: 4))
+        guardFrames.record(shot(5))
+        #expect(guardFrames.rejects(drag, seq: 4, now: 5))
+        for seq in 6...72 { guardFrames.record(shot(UInt32(seq))) }
+        #expect(guardFrames.rejects(drag, seq: 5, now: 72))
+        #expect(!guardFrames.rejects(drag, seq: 71, now: 72))
+    }
+
+    @MainActor @Test func captureHoldWhileClickWaitsPreventsDispatch() async throws {
+        let (s, _) = session()
+        defer { s.close() }
+        s.dispatchFrames.record(shot(1))
+        var outcome: ExecOutcome?
+        s.events.commandDone = { _, result in outcome = result }
+        let gate = DispatchSemaphore(value: 0)
+        s.work.async { gate.wait() }
+        s.queue = [WireCommand(cmdID: "race", line: "click 300 500", frameSeq: 1, mode: "dry-run")]
+        s.pump()
+        s.heldFrames(.noBounds, since: 0)
+        s.dispatchFrames.record(shot(2))
+        gate.signal()
+        await waitUntil { outcome != nil }
+        #expect(outcome?.error == "stale_target" && recorded(s).isEmpty)
+    }
+}

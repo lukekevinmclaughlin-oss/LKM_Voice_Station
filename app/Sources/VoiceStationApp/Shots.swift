@@ -162,7 +162,42 @@ enum Shots {
             models: [sampleMLX, sampleGGUF]
         )
 
+        func barSample(_ name: String, on: Bool, compact: Bool) -> (String, AnyView, CGSize) {
+            let sample = AppState(store: state.defaults)
+            sample.tasks = []
+            sample.status = .connected
+            sample.mode = .background
+            if name == "local-caption" {
+                sample.localPreview = "Where do I change the font?"
+            }
+            sample.live = on
+            if on {
+                sample.liveStarted = Date()
+                sample.overlay.model.setMicLevel(0.82)
+                sample.overlay.model.advance(pointer: .zero)
+            }
+            let controller = StationBarController(state: sample)
+            controller.expanded = !compact
+            let size = BarPosition.center.frame(in: CGRect(x: 0, y: 0, width: 900, height: 600), expanded: !compact).size
+            let view = StationBar(state: sample, controller: controller)
+                .frame(width: size.width, height: size.height).shadow(color: .black.opacity(0.2), radius: 8, y: 4)
+                .padding(25).background(LinearGradient(colors: [.cyan.opacity(0.2), .indigo.opacity(0.15)],
+                                                       startPoint: .topLeading, endPoint: .bottomTrailing))
+            return (name, AnyView(view), size)
+        }
+        let local = AppState(store: state.defaults)
+        local.activePlanner = .connection(connectionID: state.connections.last?.id ?? "local", modelID: "qwen2.5-vl-7b-instruct")
+        local.preferredInput = .live
         let items: [(String, AnyView, CGSize)] = [
+            ("settings-local-live", AnyView(SettingsView(state: local, pane: .voice)), CGSize(width: 820, height: 640)),
+            ("setup-sources", AnyView(OnboardingModelSources(state: state).environment(\.onboardingStatic, true)
+                .padding(22).frame(width: 720).background(OB.surface)), CGSize(width: 720, height: 330)),
+            barSample("bar", on: false, compact: false),
+            barSample("listening", on: true, compact: false),
+            barSample("compact", on: true, compact: true),
+            barSample("local-caption", on: true, compact: false),
+            ("settings-general", AnyView(SettingsView(state: state)), CGSize(width: 820, height: 580)),
+            ("settings-voice", AnyView(SettingsView(state: state, pane: .voice)), CGSize(width: 820, height: 580)),
             ("popover", AnyView(PopoverView(state: state)), CGSize(width: 360, height: 690)),
             ("settings-cloud", AnyView(SettingsView(state: state, pane: .cloud)), CGSize(width: 820, height: 580)),
             ("settings-local", AnyView(SettingsView(state: state, pane: .localModels)), CGSize(width: 820, height: 580)),

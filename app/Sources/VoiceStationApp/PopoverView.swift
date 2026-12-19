@@ -148,7 +148,6 @@ struct PopoverView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).fill(P.surfaceSubtle))
         .overlay(RoundedRectangle(cornerRadius: Theme.Radius.card, style: .continuous).stroke(P.warning, lineWidth: 1))
-        .onAppear { if state.chatgptSignIn == .unchecked { state.checkChatGPTPlan() } }
     }
 
     /// Active planner indicator (cloud API connection or local GGUF/MLX engine) with 1-click jump to Settings.
@@ -290,14 +289,14 @@ struct PopoverView: View {
             HStack(spacing: 8) {
                 Circle().fill(state.live ? P.action : P.hairlineStrong).frame(width: 6, height: 6)
                 VStack(alignment: .leading, spacing: 1) {
-                    Text("Live mode").font(.system(size: 12.5, weight: .medium)).foregroundStyle(P.ink)
-                    Text(state.live ? (state.liveDetail ?? "Listening and watching") : "Talk while it watches and acts")
+                    Text(state.usesLocalLive ? "Local Live" : "Live mode").font(.system(size: 12.5, weight: .medium)).foregroundStyle(P.ink)
+                    Text(state.live ? (state.liveDetail ?? "Listening and watching") : (state.usesLocalLive ? state.localSpeechLabel : "Talk while it watches and acts"))
                         .font(T.caption).foregroundStyle(P.ink3).lineLimit(1)
                 }
             }
         }
         .toggleStyle(CanopySwitch())
-        .accessibilityLabel("Live mode")
+        .accessibilityLabel(state.usesLocalLive ? "Local Live" : "Live mode")
     }
 
     var mode: some View {

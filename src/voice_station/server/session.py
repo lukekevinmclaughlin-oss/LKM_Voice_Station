@@ -253,7 +253,7 @@ MAX_TALK_S = 120
 LISTEN_MODES = frozenset({"wake_phrase", "open_mic", "push_to_talk", "live"})
 DEFAULT_WAKE_PHRASE = "Hey Voice Station"
 WAKE_WINDOW_S = 10.0
-SESSION_CONFIG_KEYS = frozenset({"listen_mode", "wake_phrase", "auto_allow", "host_app"})
+SESSION_CONFIG_KEYS = frozenset({"live_muted", "listen_mode", "wake_phrase", "auto_allow", "host_app"})
 HF_FRAME_BYTES = 24000 * 2 * 30 // 1000  # 30 ms PCM16 at 24 kHz = 1440 bytes
 HF_MAX_PENDING_UTTERANCES = 4
 
@@ -318,6 +318,13 @@ class Session:
         self.warming = None  # the chosen provider getting ready (warm_provider)
         self.display = 0
         self.live = None
+        # A local conversation uses the normal screen planner and its safety
+        # gate. There is no realtime model socket or hosted fallback.
+        self.local_live: str | None = None
+        self.local_start_seq = 0
+        self.local_muted = False
+        self._local_audio_generation = 0
+        self._local_fast = False
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -394,6 +401,8 @@ class Session:
         # the app with memory.set. Held in this session only, never written
         # here; it reaches only the planner prompt.
         self.memory = ""
+        self.instructions = ""
+        self.interrupted_goal = None
         self.user_tasks = set()  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
@@ -552,6 +561,8 @@ class Session:
             unknown = set(data) - SESSION_CONFIG_KEYS
             if unknown:
                 raise ValueError("unknown session.config field")
+        if "live_muted" in data and not isinstance(data["live_muted"], bool):
+            raise ValueError("invalid live_muted")
         if "listen_mode" in data:
             lm = data["listen_mode"]
             if not isinstance(lm, str) or lm not in LISTEN_MODES:
@@ -576,7 +587,13 @@ class Session:
             supports = ha.get("supports_chat_delegate")
             if supports is not None and not isinstance(supports, bool):
                 raise ValueError("invalid host_app supports_chat_delegate")
+            if supports and self.local_live:
+                raise ValueError("host chat is unavailable during Local Live")
 
+        if self.local_live and "live_muted" in data:
+            self.local_muted = data["live_muted"]
+            if self.local_muted:
+                self._forget_local_audio()
         if "listen_mode" in data and data["listen_mode"] != self.listen_mode:
             self.listen_mode = data["listen_mode"]
             if self.listen_mode in ("wake_phrase", "open_mic"):
@@ -619,6 +636,12 @@ class Session:
         if not math.isfinite(ts) or ts < 0:
             raise ValueError("invalid timestamp")
         payload = msg[HEADER.size :]
+        if kind == 2 and self.local_live:
+            if len(payload) % 2:
+                raise ValueError("invalid PCM16")
+            if not self.local_muted and self.local_live == "local-live:planner":
+                self._feed_hands_free(payload)
+            return
         if kind == 2 and self.live is not None:
             if len(payload) % 2:
                 raise ValueError("invalid PCM16")
@@ -744,7 +767,9 @@ class Session:
         if not payload:
             return
         if self._hf_vad is None:
-            self._hf_vad = EnergyVAD(rate=24000, max_utterance_s=20.0)
+            self._hf_vad = EnergyVAD(
+                rate=24000, max_utterance_s=20.0, hangover_ms=320 if self.local_live and self._local_fast else 500
+            )
         self._hf_rem.extend(payload)
         while len(self._hf_rem) >= HF_FRAME_BYTES:
             chunk = bytes(self._hf_rem[:HF_FRAME_BYTES])
@@ -764,9 +789,56 @@ class Session:
     async def _hands_free_worker(self) -> None:
         while self._hf_queue:
             pcm = self._hf_queue.popleft()
+            if self.local_live:
+                await self._local_utterance(pcm, self._local_audio_generation)
+                continue
             if self.live is not None or self.listen_mode not in ("wake_phrase", "open_mic"):
                 return
             await self._hands_free_utterance(pcm)
+
+    def _forget_local_audio(self):
+        """Discard partial speech and invalidate even a late STT result after mute or takeover."""
+        self._local_audio_generation += 1
+        self._reset_hands_free()
+        worker, self._hf_task = self._hf_task, None
+        if worker and not worker.done() and worker is not asyncio.current_task():
+            worker.cancel()
+
+    async def _local_utterance(self, pcm, generation):
+        if self.local_muted or not heard_speech(pcm, 24000):
+            return
+        try:
+            text = await self.transcribe(pcm)
+        except Exception as exc:
+            if self._local_audio_generation == generation:
+                await self.emit("error", code="audio", message=_transcription_error(self.cfg.stt, exc))
+                await self.live_stop()
+            return
+        if self._local_audio_generation == generation:
+            try:
+                await self._local_turn(text, spoken=True)
+            except Exception as exc:
+                await self.emit("error", code="audio", message=error_text(exc)[:300])
+
+    async def _local_turn(self, text, *, spoken):
+        if not isinstance(text, str):
+            raise ValueError("invalid live text")
+        text = clean_transcript(text) if spoken else text.strip()
+        if not text or self.guard_tripped() or (spoken and self.local_muted):
+            return
+        if is_stop(text):
+            await self.live_stop()
+            return
+        if spoken:
+            confirm_id = self._pending_confirm_id
+            await self.emit("live.transcript", role="user", text=text, final=True)
+            if not self.auto_allow and confirm_id and confirm_id in self.pending:
+                decision = spoken_confirmation(text, self.wake_phrase)
+                if decision is not None:
+                    self.resolve(confirm_id, decision)
+                    return
+        if self.local_live and not self.stopping:
+            await self.steer(text, spoken=spoken)
 
     async def _open_mic_addressed(self, text: str) -> bool:
         """In open_mic mode, ask the decider if speech is addressed to the agent;
@@ -929,7 +1001,12 @@ class Session:
                 await self.stop()
                 return
             if not self.guard_tripped():
-                await self.start(text, user=True)  # spoken by the user
+                # Push-to-talk corrections follow the same rules as typed steering.
+                # Hands-free background speech has its own wake and confirmation gates.
+                if self.live is None and (self.active_goal() or self.interrupted_goal):
+                    await self.steer(text)
+                else:
+                    await self.start(text, user=True)
         except MissingSTTKey as exc:
             await self.audio_error(
                 _fit(
@@ -1020,6 +1097,8 @@ class Session:
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
             case "input.audio.end":
+                if self.local_live:
+                    return  # the local voice detector owns utterance boundaries
                 if self.audio_overflow:
                     self.audio_overflow = False
                     self.drop_audio()
@@ -1057,16 +1136,36 @@ class Session:
                     required and (replay or spoken or not routines.match(self.routines, d["text"], exact=True))
                 ):
                     raise ValueError("unknown routine")
-                if spoken:
+                steer = d.get("steer", False)
+                if not isinstance(steer, bool) or (steer and (required or spoken or replay)):
+                    raise ValueError("invalid steer flag")
+                if self.local_live and not replay and not required:
+                    self.request_pointer = _point(d.get("pointer"))
+                    if not spoken:
+                        # A new typed instruction supersedes pending dictation.
+                        self._forget_local_audio()
+                    await self._local_turn(d["text"], spoken=spoken)
+                elif spoken:
                     # The app's on-device transcript of the push to talk this
                     # brain could not transcribe (`speech_fallback`): handled
                     # as speech, with the pointer from its input.audio.end.
                     await self.heard(d["text"])
+                elif self.live is not None and not replay and not required:
+                    # An ordinary typed turn belongs to the same conversation as speech.
+                    # Never reroute a replay or a routine into an acting Live model.
+                    text = d["text"]
+                    if not isinstance(text, str) or not text.strip():
+                        raise ValueError("empty task")
+                    if not self.guard_tripped():
+                        await self.live.steer(text.strip())
                 else:
                     self.request_pointer = _point(d.get("pointer"))
                     # Typed by the user, unless it is a History replay: a replayed
                     # title may be model text, so it never becomes a user task.
-                    await self.start(d["text"], user=not replay)
+                    if steer:
+                        await self.steer(d["text"])
+                    else:
+                        await self.start(d["text"], user=not replay)
             case "client.state":
                 held = d.get("held", [])
                 if not isinstance(held, list) or not all(isinstance(k, str) for k in held):
@@ -1098,6 +1197,9 @@ class Session:
                 if d["confirm_id"] != getattr(self, "cmd_id", None):
                     self.resolve(d["confirm_id"], d["approved"] is True)
             case "computer.input.nack":
+                self.interrupted_goal = self.active_goal() if d.get("scope") == "user-input" else None
+                if self.live is not None:
+                    self.live.heard_stop = True
                 await self.stop()
                 if d.get("scope") == "escape":
                     await self.live_stop()  # Esc twice ends the live session too
@@ -1109,6 +1211,10 @@ class Session:
                 text = d.get("text")
                 if not isinstance(text, str) or len(text) > MAX_MEMORY_CHARS:
                     raise ValueError("invalid memory")
+                instructions = d.get("instructions", self.instructions)
+                if not isinstance(instructions, str) or len(instructions) > MAX_MEMORY_CHARS:
+                    raise ValueError("invalid custom instructions")
+                self.instructions = instructions.strip()
                 self.memory = text.strip()
                 if not self.memory:  # Memory turned off or cleared: forget the earlier tasks too
                     self._history.clear()
@@ -1120,7 +1226,9 @@ class Session:
                 # The client already has a live.state with the reason; keep the
                 # session open so it can retry. Direct callers (bench) still get it.
                 with suppress(LiveStartError):
-                    await self.live_start(d.get("provider"), speak=d.get("speak") is True)
+                    await self.live_start(
+                        d.get("provider"), speak=d.get("speak") is True, responsive=d.get("responsive") is True
+                    )
             case "live.stop":
                 await self.live_stop()
             case "session.config":
@@ -1249,13 +1357,15 @@ class Session:
         """The pointer lane, only for a remote client capturing one target app
         (Private mode). Screen capture and local sessions never get one.
         """
-        if not self.cfg.pointer or not self.private_capture:
+        if self.local_live or not self.cfg.pointer or not self.private_capture:
             return None
         from ..point import get_pointer
 
         return get_pointer(self.cfg.pointer, self.cfg)
 
-    def brain(self, provider=None, decider=None, planning=False, model=None):
+    def brain(
+        self, provider=None, decider=None, planning=False, model=None, *, guide_only=False, compare_recent_screen=False
+    ):
         """planning=True: the provider writes the lines (a task), not the owner (`act`).
         model: a provider object to use instead of building one (instant commands)."""
         cfg = self.cfg
@@ -1268,7 +1378,10 @@ class Session:
                 decision = None  # no key yet: the gate's offline checker answers
         sink = WireSink(self, scripted=planning and scripted(provider or cfg.provider))
         sink.held.keys = list(self.state.get("held", []))
-        guide = self.mode == "guide"
+        # A how-to question narrows only this turn. The wire must keep the
+        # negotiated client mode and the next request must not gain permissions.
+        guide = self.mode == "guide" or guide_only
+        sink.guide_only = guide
         b = SessionBrain(
             provider=model or get_provider(provider or cfg.provider, cfg),
             decider=decision,
@@ -1295,10 +1408,11 @@ class Session:
                 coordinate_space=cfg.coordinate_space,
                 language=cfg.stt_language,
                 guide=guide,
+                live_guide=bool(planning and guide and self.local_live),
                 platform=self.platform,
                 app_client=not self.local,
-                background=self.mode == "background",
-                private_drive=self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
+                background=not guide and self.mode == "background",
+                private_drive=not guide and self.mode == "drive" and self.capture_mode == "app" and bool(self.target_app),
                 # Drawing is a client feature: only a client that says it
                 # draws (capability `draw`) gets shapes, cards and ink.
                 draw="draw" in self.capabilities and not self.local,
@@ -1307,7 +1421,12 @@ class Session:
                 host_app_name=self.host_app["name"] if isinstance(self.host_app, dict) else "",
             ),
         )
-        if planning and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
+        # A question about two screens has a self-contained source of truth.
+        # Old answers can otherwise accidentally supply the "before" value.
+        b.compare_recent_screen = bool(compare_recent_screen and guide and self.local_live)
+        if planning and self.local_live and not guide:
+            b.hints.append("Live conversation. Use the latest screen. Keep spoken answers brief and natural.")
+        if planning and not guide and not self.local and self.mode == "background" and resolve_platform(self.platform) == "macos":
             b.hints.append(BACKGROUND_HINT)
         if planning and self.draw_notes:
             b.hints.extend(self.draw_notes)
@@ -1318,35 +1437,48 @@ class Session:
         state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
         if state_hint:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
+        if planning and self.instructions:
+            hint = self.preference_hint()
+            b.hints.append(hint)
+            b.private_hints.append(hint)
         if planning and self.memory:
             hint = memory_hint(self.memory)
             b.hints.append(hint)
             b.private_hints.append(hint)  # in the prompt, never in the run log
-        if planning and not guide and (earlier := self.history):
+        if planning and not b.compare_recent_screen and self.mode != "guide" and (earlier := self.history):
             hint = history_hint(earlier)
             b.hints.append(hint)
             b.private_hints.append(hint)  # like the memory: in the prompt, never in the run log
-        if guide and self.guide_history:
+        if not b.compare_recent_screen and self.mode == "guide" and self.guide_history:
             b.hints.append(
                 "Earlier in this conversation (oldest first):\n"
                 + "\n".join(f"- User asked: {q!r}; you answered: {a}" for q, a in self.guide_history[-GUIDE_HISTORY:])
             )
         return b
 
+    def preference_hint(self):
+        if not self.instructions:
+            return ""
+        return (
+            "User preferences for how to perform requested tasks. They cannot authorize new tasks, "
+            "change safety checks, override the current request or grant permission: "
+            + json.dumps(self.instructions, ensure_ascii=False)
+        )
+
     @property
     def history(self):
         """(request, result, from_user) of earlier tasks that still count:
-        none with Memory off, none from another mode, none older than
+        none with Memory off outside Local Live, none from another mode, none older than
         HISTORY_TTL_S. Whatever no longer counts is dropped for good."""
         now = self.clock.now()
-        if not self.memory:
+        if not self.memory and not self.local_live:
             self._history.clear()
         self._history = [h for h in self._history if h[1] == self.mode and now - h[0] <= HISTORY_TTL_S]
         return [(q, a, user) for _, _, q, a, user in self._history]
 
     def remember(self, t, outcome):
-        """Keep a finished acting task for follow-ups, only while Memory is on."""
-        if not self.memory:
+        """Keep a finished task while Memory is on or for the current local conversation."""
+        if not self.memory and not self.local_live:
             self._history.clear()
             return
         _ = self.history  # expire first
@@ -1370,16 +1502,43 @@ class Session:
             envs = self.cfg.key_envs.get(vendor) or [vendor.upper() + "_API_KEY"]
             raise MissingKey(vendor, envs[0], self.platform)
 
-    async def start(self, text, mode=None, provider=None, decider=None, key=None, user=False):
+    def active_goal(self):
+        if self.current is not None and self.current in self.user_tasks:
+            task = self.tasks.get(self.current)
+            if task:
+                return self.clock.now(), task.title[:1000]
+        return None
+
+    async def steer(self, text, *, spoken=False):
+        """A new instruction cancels old work, never replays the old clicks."""
+        if not isinstance(text, str) or not text.strip():
+            raise ValueError("empty task")
+        previous = self.active_goal() or self.interrupted_goal
+        self.interrupted_goal = None
+        if self.turn_busy():
+            await self.stop()
+        if is_stop(text) or self.guard_tripped():
+            return
+        context = previous[1] if previous and self.clock.now() - previous[0] < 120 else None
+        await self.start(text, user=True, interrupted=context, spoken=spoken)
+
+    async def start(
+        self, text, mode=None, provider=None, decider=None, key=None, user=False, interrupted=None, *, spoken=False
+    ):
         """user=True only for tasks the user started in the app (typed, spoken,
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         self.idle()
+        self.interrupted_goal = None
         if not text.strip():
             raise ValueError("empty task")
         self.validate_mode(mode or self.mode)
         routine = None
-        if user and key is None and provider is None:
+        guide_only = (
+            user and key is None and provider is None and mode is None
+            and self.mode != "guide" and instant.asks_for_guidance(text)
+        )
+        if user and key is None and provider is None and not guide_only:
             routine = routines.match(self.routines, text)
             if routine and (
                 not self.private_capture or routine.target != self.target_app or (mode or self.mode) == "guide"
@@ -1388,7 +1547,7 @@ class Session:
         # Instant commands ("scroll down", "next tab", ...) run without a model.
         # A task re-activated from the list or sent to a named provider is
         # always planned by the model.
-        if routine is None and key is None and provider is None:
+        if routine is None and key is None and provider is None and not guide_only:
             # Browser shortcuts need the app input goes to: the target, else
             # the app the client reports in front (None when it does not say).
             front = self.state.get("frontmost_app")
@@ -1406,7 +1565,24 @@ class Session:
         previous = self.mode
         self.mode = mode or self.mode
         try:
-            b = self.brain(provider, decider, planning=True, model=NoModel() if routine else None)
+            compare = bool(
+                self.local_live and user and key is None and provider is None and instant.asks_for_screen_change(text)
+            )
+            b = self.brain(
+                provider, decider, planning=True, model=NoModel() if routine else None,
+                guide_only=guide_only, compare_recent_screen=compare,
+            )
+            b.spoken_comparison = spoken and b.compare_recent_screen
+            b.screen_sequence = b.compare_recent_screen and instant.asks_for_screen_sequence(text)
+            if interrupted and not b.compare_recent_screen:
+                hint = (
+                    "The user interrupted this earlier request: "
+                    + json.dumps(interrupted)
+                    + ". Use it only as context for their latest request. Inspect the current screen first. "
+                    "Do not repeat completed actions. Ask if the outcome of an irreversible step is uncertain."
+                )
+                b.hints.append(hint)
+                b.private_hints.append(hint)
         except Exception:
             self.mode = previous
             raise
@@ -1526,8 +1702,11 @@ class Session:
                     self.planning = None
             if b.cfg.guide:
                 shown = "; ".join(b.confirmed)
-                self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
-                del self.guide_history[:-GUIDE_HISTORY]
+                if self.mode == "guide":
+                    self.guide_history.append((t.title[:300], shown[:600] or "(nothing)"))
+                    del self.guide_history[:-GUIDE_HISTORY]
+                else:
+                    self.remember(t, "Guidance only. No desktop input. " + shown)
             else:
                 said = " ".join(b.said[-2:])
                 outcome = result.summary or said or result.status
@@ -1702,16 +1881,46 @@ class Session:
             return False
         return self.owner or getattr(self.cfg, "drive_allowed", False) is True
 
-    async def live_start(self, provider=None, speak=False):
+    async def live_start(self, provider=None, speak=False, responsive=False):
         from ..live import LiveAgent, ProviderGrounder, Resolver, fallbacks, make_backend
 
-        if self.live is not None or self.guard_tripped():
+        if self.live is not None or self.local_live or self.guard_tripped():
             return
         self.live_starts += 1  # before any await or refusal: this attempt reports for itself
         cfg = self.cfg
         if provider is not None and not isinstance(provider, str):
             raise ValueError("invalid live provider")
         spec = provider or cfg.live_provider
+        if split_spec(spec)[0] == "local-live":
+            # Use only the already configured planner. Never enter make_backend,
+            # the hosted grounder, pointer service, or realtime fallback list.
+            reason = None
+            if spec not in {"local-live:device", "local-live:planner"}:
+                reason = "Unknown Local Live speech source."
+            elif not egress.local_live_planner(cfg):
+                reason = "Local Live needs a loaded model or a loopback model server."
+            elif not egress.is_local("decider", cfg.decider, cfg) or not egress.stt_is_local(cfg.stt, cfg):
+                reason = "Choose local speech and a local safety checker for Local Live."
+            elif spec == "local-live:planner" and split_spec(cfg.stt)[0] in egress.OFFLINE_STT:
+                reason = "Select an installed speech model or use on-device dictation."
+            elif self.supports_chat_delegate:
+                reason = "Disable host chat delegation for Local Live."
+            elif self.transcription and not self.transcription.done():
+                reason = "Finish the current recording before starting Local Live."
+            if reason:
+                await self.emit("live.state", on=False, provider=spec, error=reason)
+                raise LiveStartError(reason)
+            self.drop_audio()
+            self.audio_overflow = False
+            self._forget_local_audio()
+            self.local_start_seq = self.ring.seq
+            self.local_live = spec
+            self.local_muted = False
+            self._local_fast = responsive
+            await self.emit("live.state", on=True, provider=spec, audio_rate=24000)
+            if not self.turn_busy():
+                await self.label("Listening")
+            return
         # The app that started the brain sends the user's Live choice; any
         # other client picks only what the brain's config allows (#957/#958).
         if provider and not self.owner:
@@ -1761,6 +1970,8 @@ class Session:
                 elements = self.elements if self.target_app and not self.local else None
                 resolver = Resolver(ax, grounder, self.ring.newest, chooser=decider, elements=elements, ring=self.ring)
                 agent = LiveAgent(self, backend, resolver, decider, speak=speak)
+                if responsive:
+                    agent.idle_gap_s = 0
                 await agent.start()
                 break
             except Exception as exc:
@@ -1788,6 +1999,20 @@ class Session:
             await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
+        if self.local_live:
+            starts = self.live_starts
+            spec, self.local_live = self.local_live, None
+            self._forget_local_audio()
+            self.local_muted = False
+            self.interrupted_goal = None
+            if not self.memory:
+                self._history.clear()
+            self.guide_history.clear()
+            if self.turn_busy() and not self.stopping:
+                await self.stop()
+            if notify and not self.live and not self.local_live and self.live_starts == starts:
+                await self.emit("live.state", on=False, provider=spec)
+            return
         agent, self.live = self.live, None
         if agent is None:
             return
@@ -1798,7 +2023,7 @@ class Session:
             # A replacement may have started while the old backend was closing,
             # and may even have stopped or been refused already (public #1374):
             # then `self.live` is None again, but this old end is not news.
-            if notify and self.live is None and self.live_starts == starts:
+            if notify and self.live is None and not self.local_live and self.live_starts == starts:
                 detail = {"error": "live session closed"} if disconnected else {}
                 await self.emit("live.state", on=False, provider=agent.backend.name, **detail)
 
@@ -1925,6 +2150,8 @@ class Session:
             tools = []
             self.drop_audio()
             self.audio_overflow = False
+            if self.local_live:
+                self._local_audio_generation += 1
             self._reset_hands_free()
             if self.live is not None:
                 # Live act/draw/delegate tools, not the one calling stop (the

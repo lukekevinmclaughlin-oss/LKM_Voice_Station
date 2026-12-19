@@ -126,6 +126,7 @@ def _key_vendor(spec: str) -> str | None:
         "lmstudio",
         "vllm",
         "openai-compatible",
+        "local-engine",
         "whisper-local",
         "chatgpt",
         "codex",

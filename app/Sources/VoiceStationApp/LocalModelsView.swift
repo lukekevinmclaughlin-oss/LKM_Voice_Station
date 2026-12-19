@@ -124,6 +124,21 @@ struct LocalModelsView: View {
                             Button("Unload") { state.unloadLocalModel() }.buttonStyle(SecondaryButton())
                         }
                     }
+                    if isActivePlanner {
+                        Divider().overlay(P.hairline)
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text("Local Live").font(.system(size: 13, weight: .medium)).foregroundStyle(P.ink)
+                                Text(loaded.model.isVision
+                                     ? "\(state.localSpeechLabel) · Pause between requests. Use ⌘D in the bar to mute or resume."
+                                     : "Screen tasks need a vision model. Check the vision files before starting.")
+                                    .font(T.callout).foregroundStyle(P.ink3).fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 4)
+                            Button(state.live ? "End Local Live" : "Start Local Live") { state.setLive(!state.live) }
+                                .buttonStyle(SecondaryButton())
+                        }
+                    }
                     engineLogDisclosure
                 }
                 .padding(.vertical, 12)
@@ -178,6 +193,17 @@ struct LocalModelsView: View {
     var localModelsCard: some View {
         StationGroupCard(title: "Local LLMs on this Mac") {
             VStack(alignment: .leading, spacing: 10) {
+                Text("Copy a GGUF file or a complete MLX folder here, then rescan. Keep each vision model with its matching mmproj file.")
+                    .font(T.callout).foregroundStyle(P.ink2).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Text(abbreviateHome(state.localSettings.downloadDir)).font(T.mono).foregroundStyle(P.ink2)
+                        .lineLimit(1).truncationMode(.middle).textSelection(.enabled).help(state.localSettings.downloadDir)
+                    Spacer()
+                    Button("Open models folder") { state.openModelsFolder() }.buttonStyle(SecondaryButton())
+                }
+                if let error = state.localLoadError, case .idle = state.localEngine.state {
+                    Text(error).font(T.callout).foregroundStyle(P.danger)
+                }
                 HStack(spacing: 8) {
                     Button {
                         if let path = AppState.pickFolder(
@@ -427,8 +453,7 @@ struct LocalModelsView: View {
                     }
                     .buttonStyle(SecondaryButton())
                     Button("Reveal") {
-                        try? FileManager.default.createDirectory(atPath: state.localSettings.downloadDir, withIntermediateDirectories: true)
-                        AppState.revealInFinder(state.localSettings.downloadDir)
+                        state.openModelsFolder()
                     }
                     .buttonStyle(SecondaryButton())
                 }

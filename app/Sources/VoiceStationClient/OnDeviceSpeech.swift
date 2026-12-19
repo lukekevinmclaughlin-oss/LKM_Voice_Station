@@ -83,7 +83,21 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
 
     /// Never a server request: on device, final result only.
     public static func request() -> SFSpeechAudioBufferRecognitionRequest {
+        request(locale: .current)
+    }
+
+    static func request(locale: Locale) -> SFSpeechAudioBufferRecognitionRequest {
         let r = SFSpeechAudioBufferRecognitionRequest()
+        // General interface vocabulary only. Never feed screen content,
+        // personal names, command phrases or the expected answer to Speech.
+        if locale.language.languageCode?.identifier == "en" {
+            r.contextualStrings = [
+                "menu bar", "sidebar", "toolbar", "text field", "checkbox",
+                "tab", "window", "Dock", "Finder", "screen", "screenshot",
+                "trackpad", "keyboard shortcut", "Command key", "scroll bar",
+                "dialog", "button", "Voice Station"
+            ]
+        }
         r.requiresOnDeviceRecognition = true
         r.shouldReportPartialResults = false
         return r
@@ -108,34 +122,140 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
             throw OnDeviceSpeechError.notOnDevice
         }
         guard let buffer = Self.buffer(pcm) else { throw OnDeviceSpeechError.noAudio }
-        let request = Self.request()
+        let request = Self.request(locale: locale)
         request.append(buffer)
         request.endAudio()
-        let once = Once()
-        return try await withCheckedThrowingContinuation { c in
-            _ = recognizer.recognitionTask(with: request) { result, error in
-                if let error {
-                    if once.take() { c.resume(throwing: error) }
-                } else if let result, result.isFinal {
-                    let text = result.bestTranscription.formattedString
-                    if once.take() {
-                        if text.isEmpty { c.resume(throwing: OnDeviceSpeechError.nothingHeard) } else { c.resume(returning: text) }
+        let operation = RecognitionOperation()
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                guard operation.begin(continuation) else { return }
+                let task = recognizer.recognitionTask(with: request) { result, error in
+                    if let error {
+                        operation.finish(.failure(error))
+                    } else if let result, result.isFinal {
+                        let text = result.bestTranscription.formattedString
+                        operation.finish(text.isEmpty ? .failure(OnDeviceSpeechError.nothingHeard) : .success(text))
                     }
                 }
+                operation.attach(task)
             }
+        } onCancel: {
+            operation.finish(.failure(CancellationError()), cancel: true)
         }
     }
 }
 
-/// Resumes a continuation once, whichever callback comes first.
-final class Once: @unchecked Sendable {
+/// Cancellation can race with authorization, task creation and the final
+/// callback. Release the task and resume exactly once outside the lock.
+private final class RecognitionOperation: @unchecked Sendable {
     private let lock = NSLock()
     private var done = false
-    func take() -> Bool {
+    private var task: SFSpeechRecognitionTask?
+    private var continuation: CheckedContinuation<String, Error>?
+
+    func begin(_ c: CheckedContinuation<String, Error>) -> Bool {
         lock.lock()
-        defer { lock.unlock() }
-        if done { return false }
-        done = true
+        if done {
+            lock.unlock()
+            c.resume(throwing: CancellationError())
+            return false
+        }
+        continuation = c
+        lock.unlock()
         return true
     }
+
+    func attach(_ t: SFSpeechRecognitionTask) {
+        lock.lock()
+        let ended = done
+        if !ended { task = t }
+        lock.unlock()
+        if ended { t.cancel() }
+    }
+
+    func finish(_ result: Result<String, Error>, cancel: Bool = false) {
+        lock.lock()
+        guard !done else { lock.unlock(); return }
+        done = true
+        let current = task
+        let c = continuation
+        task = nil
+        continuation = nil
+        lock.unlock()
+        if cancel { current?.cancel() }
+        c?.resume(with: result)
+    }
+}
+
+/// Streaming is optional. A recognizer that only accepts complete utterances
+/// continues to use the buffered on-device path.
+protocol LocalSpeechStream: AnyObject {
+    func append(_ pcm: Data)
+    func finish()
+    func cancel()
+}
+
+enum LocalSpeechResult {
+    case partial(String)
+    case final(String)
+    case failed
+}
+
+protocol StreamingOnDeviceRecognizer: OnDeviceRecognizer {
+    func stream(locale: Locale, report: @escaping (LocalSpeechResult) -> Void) -> LocalSpeechStream?
+}
+
+extension AppleOnDeviceSpeech: StreamingOnDeviceRecognizer {
+    static func streamingRequest(locale: Locale = .current) -> SFSpeechAudioBufferRecognitionRequest {
+        let request = Self.request(locale: locale)
+        request.shouldReportPartialResults = true
+        return request
+    }
+
+    func stream(locale: Locale, report: @escaping (LocalSpeechResult) -> Void) -> LocalSpeechStream? {
+        guard SFSpeechRecognizer.authorizationStatus() == .authorized,
+              let recognizer = SFSpeechRecognizer(locale: locale), recognizer.supportsOnDeviceRecognition else { return nil }
+        return AppleUtteranceStream(recognizer, report: report)
+    }
+}
+
+/// One Speech task per utterance. This never opens an audio device. Speech
+/// receives only the PCM that the user has already elected to capture.
+private final class AppleUtteranceStream: LocalSpeechStream {
+    private let recognizer: SFSpeechRecognizer
+    private let request: SFSpeechAudioBufferRecognitionRequest
+    private var task: SFSpeechRecognitionTask?
+    private var ended = false
+
+    init(_ recognizer: SFSpeechRecognizer, report: @escaping (LocalSpeechResult) -> Void) {
+        self.recognizer = recognizer
+        request = AppleOnDeviceSpeech.streamingRequest(locale: recognizer.locale)
+        task = recognizer.recognitionTask(with: request) { result, error in
+            let update: LocalSpeechResult
+            if let result {
+                let text = result.bestTranscription.formattedString
+                update = result.isFinal ? .final(text) : .partial(text)
+            } else if error != nil { update = .failed }
+            else { return }
+            DispatchQueue.main.async { report(update) }
+        }
+    }
+
+    func append(_ pcm: Data) {
+        if !ended, let buffer = AppleOnDeviceSpeech.buffer(pcm) { request.append(buffer) }
+    }
+
+    func finish() {
+        guard !ended else { return }
+        ended = true
+        request.endAudio()
+    }
+
+    func cancel() {
+        ended = true
+        task?.cancel()
+        task = nil
+    }
+
+    deinit { cancel() }
 }

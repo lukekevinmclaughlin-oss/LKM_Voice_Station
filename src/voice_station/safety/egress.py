@@ -46,6 +46,17 @@ def _loopback_server(cfg: Config, vendor: str) -> bool:
     return _is_loopback(urlsplit(url).hostname)
 
 
+def local_live_planner(cfg: Config) -> bool:
+    """Only drivers known to use this exact configured base URL for inference.
+
+    A loopback service may implement a hosted vendor's wire format. This
+    check applies only to the selected planner, never to realtime sockets,
+    provider overrides or auxiliary jobs.
+    """
+    vendor, _ = split_spec(cfg.provider)
+    return vendor in (SELF_HOSTED - {"nemotron"} | {"openai", "anthropic", "gemini"}) and _loopback_server(cfg, vendor)
+
+
 def is_local(kind: str, spec: str, cfg: Config) -> bool:
     """True when `spec` keeps everything on this computer."""
     vendor, rest = split_spec(spec)

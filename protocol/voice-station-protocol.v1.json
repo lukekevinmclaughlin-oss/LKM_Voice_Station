@@ -1063,6 +1063,10 @@
         "text": {
           "type": "string"
         },
+        "steer": {
+          "type": "boolean",
+          "description": "A user follow-up from the command bar. Interrupt an active task and reassess the latest screen, preserving the previous user goal as context."
+        },
         "routine_only": {
           "type": "boolean",
           "description": "Explicit Run button. Reject if the named routine is absent. Never treat the name as a new planner prompt."
@@ -1268,6 +1272,11 @@
         "text": {
           "type": "string",
           "maxLength": 2000
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 2000,
+          "description": "Optional user-authored preferences for the planner and the next Live session. Empty clears them."
         }
       },
       "examples": [
@@ -1704,6 +1713,7 @@
       ],
       "x-direction": "client-to-brain",
       "x-swift": "LiveStart",
+      "description": "local-live:device uses on-device transcripts via input.text.append (spoken = true). local-live:planner segments continuous PCM using local speech recognition. Both require a local planner and local safety checker.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -1712,6 +1722,10 @@
             "string",
             "null"
           ]
+        },
+        "responsive": {
+          "type": "boolean",
+          "description": "Keep the provider's active frame cadence for changes even during a pause."
         },
         "speak": {
           "type": [
@@ -2587,6 +2601,14 @@
         "audio_rate": {
           "type": "integer"
         },
+        "tokens": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "frames": {
+          "type": "integer",
+          "minimum": 0
+        },
         "error": {
           "type": "string"
         }
@@ -2741,6 +2763,10 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "live_muted": {
+          "type": "boolean",
+          "description": "Mute Local Live and discard pending speech. Typed turns remain available."
+        },
         "listen_mode": {
           "enum": [
             "wake_phrase",

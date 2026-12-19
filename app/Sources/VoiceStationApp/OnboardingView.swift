@@ -134,6 +134,7 @@ struct OnboardingView: View {
     }
 
     var primaryEnabled: Bool {
+        if flow.step == .agent, state.localLoading { return false }
         switch flow.step {
         case .share: return !(state.captureMode == .app && state.sharedApp == nil)
         case .practice: return flow.canFinish(facts)
@@ -268,9 +269,11 @@ struct OnboardingView: View {
             Spacer()
             if let note = footerNote {
                 Text(note).font(.system(.callout, weight: .medium)).foregroundStyle(OB.ink2)
+                    .lineLimit(1).truncationMode(.middle).help(note)
             }
             if flow.canSkip {
                 Button("Skip") { move { $0.skip(facts) } }
+                    .disabled(flow.step == .agent && state.localLoading)
                     .buttonStyle(OBTextButton())
                     .obControl("Skip", hint: skipHint)
             }
@@ -289,6 +292,7 @@ struct OnboardingView: View {
 
     var footerNote: String? {
         switch flow.step {
+        case .agent: return state.localLoading ? "Loading local model…" : "Selected · \(state.activePlannerSummary)"
         case .permissions: return "\(grantedCount) of 3 allowed"
         case .practice where !flow.canFinish(facts): return "Agree to what is sent first"
         default: return nil
@@ -301,13 +305,17 @@ struct OnboardingView: View {
 
     var copy: Copy {
         switch flow.step {
-        case .agent: return Copy(title: "Pick your agent", subtitle: "It plans every step. Use an account already on this Mac, or set one up.")
+        case .agent: return Copy(title: "Pick your agent", subtitle: "Choose a model on this Mac, connect a custom API or pick a provider.")
         case .share: return Copy(title: "What is sent, and to whom", subtitle: "Nothing leaves your Mac until you agree.")
         case .permissions:
             return grantedCount == 3
                 ? Copy(title: "All allowed", subtitle: "Voice Station can see, hear and act. Nothing more to do here.")
                 : Copy(title: "Let Voice Station see, hear and act", subtitle: "Allowed ones fold away. Each button opens the right page in System Settings.")
-        case .voice: return Copy(title: "Talk to it", subtitle: "Pick a speech model to keep your voice on this Mac. Answers appear written on screen.")
+        case .voice:
+            let subtitle = state.usesLocalLive
+                ? "You can use the built-in recognizer right away or choose a downloaded model."
+                : "Pick a speech model to keep your voice on this Mac. Answers appear written on screen."
+            return Copy(title: "Talk to it", subtitle: subtitle)
         case .practice: return Copy(title: "Try it safely", subtitle: "Optional. A practice app, right here; nothing on your Mac is touched.")
         }
     }
@@ -399,7 +407,7 @@ struct OnboardingView: View {
         PermissionInfo(icon: "rectangle.dashed.badge.record", name: "Screen Recording",
                        why: "See your screen, so it knows where to click.", pane: "Privacy_ScreenCapture"),
         PermissionInfo(icon: "mic.fill", name: "Microphone",
-                       why: "Hear you while you hold the talk keys.", pane: "Privacy_Microphone"),
+                       why: "Optional for typing. Enable for Live, hands-free requests or push to talk.", pane: "Privacy_Microphone"),
     ]
 
     @ViewBuilder var permissionsStep: some View {
@@ -514,6 +522,8 @@ struct OnboardingView: View {
                            selection: $state.mode)
             }
             VStack(alignment: .leading, spacing: 6) {
+                safetyRow(lead: OBKeycap(text: "⌘ D", small: true),
+                          text: "Switch between voice and typing in the floating bar. Drag its top edge to move it.")
                 safetyRow(lead: HStack(spacing: 4) { OBKeycap(text: "esc", small: true); OBKeycap(text: "esc", small: true) },
                           text: "Press Esc twice to stop everything, any time.",
                           spoken: "Press Escape twice to stop everything, any time.")
@@ -555,22 +565,19 @@ struct OnboardingView: View {
     var openLine: some View {
         let open = state.workingOpenShortcut
         let fallback = "Open Voice Station any time from its menu-bar icon, or open the app again from Finder."
-        return VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 10) {
-                if let open { OBKeycap(text: open.display) }
-                Text(open == nil ? fallback : "opens Voice Station from any app, even when its menu-bar icon is hidden.")
-                    .font(.system(.body, weight: .semibold)).foregroundStyle(OB.ink)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            if let note = state.openShortcutNote {
-                Label(note, systemImage: "exclamationmark.triangle.fill")
-                    .font(.callout).foregroundStyle(OB.ink)
-                    .fixedSize(horizontal: false, vertical: true)
+        return HStack(spacing: 10) {
+            if isStatic, let open { OBKeycap(text: open.display) }
+            Text(open == nil ? fallback : "Open Voice Station from any app, even when its menu-bar icon is hidden.")
+                .font(.system(.body, weight: .semibold)).foregroundStyle(OB.ink)
+                .fixedSize(horizontal: false, vertical: true)
+                .obLabel((open.map { "Press \($0.words) to open Voice Station from any app, even when its menu-bar icon is hidden." }
+                          ?? fallback) + (state.openShortcutNote.map { " " + $0 } ?? ""))
+            Spacer()
+            if !isStatic {
+                ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop],
+                                 clearable: true) { state.companion.open = $0 }
             }
         }
-        .accessibilityElement(children: .ignore)
-        .obLabel((open.map { "Press \($0.words) to open Voice Station from any app, even when its menu-bar icon is hidden." }
-                  ?? fallback) + (state.openShortcutNote.map { " " + $0 } ?? ""))
     }
 
     var demoLine: String? {

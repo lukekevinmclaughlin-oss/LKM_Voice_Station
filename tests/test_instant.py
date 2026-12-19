@@ -544,3 +544,27 @@ def test_open_refusals_stay_instant_and_never_call_planner(
 
     asyncio.run(run())
     assert net.calls == []
+
+
+def test_clear_drawings_is_a_single_overlay_command():
+    for text in ("Clear drawings", "Clear the drawings.", "Please erase all drawings!"):
+        intent = instant.match(text)
+        assert intent and instant.plan(intent, 640, 480) == ["clear"]
+    for text in ("Can you please clear the pointer?", "Dismiss your note", "Hide your pointer", "Clear the drawing."):
+        assert instant.plan(instant.match(text), 640, 480) == ["clear"]
+    assert instant.match("clear my notes") is None
+    assert instant.match("clear drawings in the report") is None
+    assert instant.match("type clear drawings").kind == "type"
+
+
+def test_guidance_questions_are_anchored_to_the_users_own_request():
+    from voice_station.instant import asks_for_guidance
+
+    for question in (
+        "How do I do that?", "Okay, can you please show me where to put it?",
+        "What should I click?", "What's next?", "And what is next?",
+        "Point to the tab", "  WHERE’S the button?", "Which key should I press?", "Walk me through it",
+    ):
+        assert asks_for_guidance(question)
+    for command in ('Type "how do I do that?"', "search for where is home", "please click Search", "Click here\nHow do I…"):
+        assert not asks_for_guidance(command)

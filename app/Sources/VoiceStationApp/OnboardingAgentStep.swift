@@ -8,9 +8,7 @@ enum KeyCheckPhase: Equatable {
     case done(KeyCheck.Verdict)
 }
 
-/// Step 1, Agent: accounts already signed in on this Mac first ("Use
-/// ChatGPT"), then Configure manually (a key into the login Keychain,
-/// checked before it is saved, or Ollama on this Mac), then the Demo model.
+/// Pick a local file, an API connection, a built-in provider or Demo.
 extension OnboardingView {
     static let manualProviders: [(value: String, title: String)] = [
         ("OpenAI", "OpenAI"), ("Anthropic", "Anthropic"), ("Gemini", "Gemini"),
@@ -18,18 +16,9 @@ extension OnboardingView {
     ]
 
     var chosen: BrainLaunch.Provider { BrainLaunch.provider(named: state.provider) }
-    var hasKey: Bool { chosen.keyAccount.map { state.keyIsSaved($0) } ?? true }
+    var hasKey: Bool { state.activePlanner == .builtin ? (chosen.keyAccount.map { state.keyIsSaved($0) } ?? true) : state.missingKey == nil }
 
-    var checkingAccounts: Bool { state.agentAccounts.isEmpty || state.agentAccounts.values.contains(.checking) }
-    var signedInCLIs: [AgentCLI] { AgentAccounts.signedIn(state.agentAccounts) }
-
-    /// Open when nothing is signed in, or when a manual provider is already
-    /// set up (its key saved, or Ollama). A first run on the default provider
-    /// with no key and a signed-in account keeps it folded: the account comes first.
-    var showManual: Bool {
-        let manual = Self.manualProviders.contains { $0.value == state.provider }
-        return manualOpen ?? (signedInCLIs.isEmpty && !checkingAccounts || manual && hasKey)
-    }
+    var showManual: Bool { manualOpen ?? (state.activePlanner == .builtin) }
 
     /// Who receives data with this provider, from the same rule as the
     /// disclosure (Live off, as it is during setup).
@@ -90,10 +79,11 @@ extension OnboardingView {
 
     @ViewBuilder var agentStep: some View {
         VStack(alignment: .leading, spacing: 16) {
+            OnboardingModelSources(state: state)
+                .disabled(state.firstLook)
             firstLookSection
-            signedInSection
             manualSection
-            if state.provider == "Demo" {
+            if state.activePlanner == .builtin && state.provider == "Demo" {
                 HStack(spacing: 10) {
                     OBStatusTag(on: true, onText: "Demo model")
                     Text(Self.demoLine).font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
@@ -103,108 +93,6 @@ extension OnboardingView {
                     .buttonStyle(OBTextButton(accent: true))
                     .obControl("Just looking? Use the Demo model", hint: "A scripted model with no key and no network, for a first look")
             }
-        }
-        // Ask each agent CLI whether it is signed in, once, when this page shows.
-        .onAppear { if state.agentAccounts.isEmpty && !isStatic { state.checkAgentAccounts() } }
-    }
-
-    // MARK: Signed in on this Mac
-
-    @ViewBuilder var signedInSection: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Text("Signed in on this Mac").font(.system(.headline)).foregroundStyle(OB.ink)
-                    .obLabel("Signed in on this Mac").accessibilityAddTraits(.isHeader)
-                Spacer()
-                Button("Check again") { state.checkAgentAccounts() }
-                    .buttonStyle(OBTextButton(accent: true))
-                    .disabled(checkingAccounts && !state.agentAccounts.isEmpty)
-                    .obControl("Check again", hint: "Asks the Codex, Claude and Antigravity command line tools again whether they are signed in")
-            }
-            if checkingAccounts {
-                HStack(spacing: 8) {
-                    if isStatic { Image(systemName: "hourglass").foregroundStyle(OB.ink2) } else { ProgressView().controlSize(.small) }
-                    Text("Looking for agents signed in on this Mac").font(.callout).foregroundStyle(OB.ink2)
-                }
-                .obLabel("Looking for agents signed in on this Mac")
-            } else if signedInCLIs.isEmpty {
-                Text("No signed-in agent found on this Mac. Set one up below.")
-                    .font(.callout).foregroundStyle(OB.ink2)
-                    .obLabel("No signed-in agent found on this Mac. Set one up below.")
-            } else {
-                VStack(spacing: 0) {
-                    ForEach(Array(signedInCLIs.enumerated()), id: \.element) { i, cli in
-                        if i > 0 { Rectangle().fill(OB.line).frame(height: 1).padding(.leading, 58) }
-                        accountRow(cli)
-                    }
-                }
-                .background(RoundedRectangle(cornerRadius: 14).fill(OB.card))
-                .overlay(RoundedRectangle(cornerRadius: 14).stroke(OB.line, lineWidth: 1))
-            }
-            if !checkingAccounts, [.signedOut, .apiKeyOnly].contains(state.agentAccounts[.codex]) || state.chatgptSigningIn != .idle {
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("Codex is on this Mac but not signed in with ChatGPT. Sign in to use your ChatGPT plan, with no API key.")
-                        .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
-                    ChatGPTSignInControls(state: state)
-                }
-            }
-            Text("Voice Station only asks each tool whether it is signed in. It never opens their sign-in files.")
-                .font(.caption).foregroundStyle(OB.ink2)
-        }
-    }
-
-    func accountIcon(_ cli: AgentCLI) -> String {
-        switch cli {
-        case .codex: return "bubble.left.and.text.bubble.right.fill"
-        case .claude: return "asterisk"
-        case .antigravity: return "triangle.fill"
-        }
-    }
-
-    func accountRow(_ cli: AgentCLI) -> some View {
-        let selected: Bool = {
-            switch cli.route {
-            case .provider(let name): return state.provider == name
-            case .manual: return false
-            }
-        }()
-        return HStack(spacing: 12) {
-            Image(systemName: accountIcon(cli)).font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(selected ? OB.actionText : OB.ink)
-                .frame(width: 34, height: 34)
-                .background(RoundedRectangle(cornerRadius: 9).fill(selected ? OB.action : OB.surface))
-                .accessibilityHidden(true)
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(cli.accountName).font(.system(.body, weight: .semibold)).foregroundStyle(OB.ink)
-                    Text("Signed in on this Mac").font(.callout).foregroundStyle(OB.ink2)
-                }
-                Text(cli.cardLine).font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
-                if case .provider(let name) = cli.route {
-                    Text(dataLine(name)).font(.system(.callout, weight: .semibold)).foregroundStyle(OB.ink)
-                }
-            }
-            .accessibilityElement(children: .combine)
-            Spacer(minLength: 8)
-            if selected {
-                Label("Selected", systemImage: "checkmark.circle.fill")
-                    .font(.system(.callout, weight: .semibold)).foregroundStyle(OB.accentText).labelStyle(.titleAndIcon)
-                    .obLabel("\(cli.accountName): selected")
-            } else {
-                Button(cli.buttonTitle) { use(cli) }
-                    .buttonStyle(OBSecondaryButton())
-                    .obControl(cli.buttonTitle, hint: cli.cardLine)
-            }
-        }
-        .padding(.horizontal, 12).padding(.vertical, 10)
-    }
-
-    func use(_ cli: AgentCLI) {
-        switch cli.route {
-        case .provider(let name): pick(name)
-        case .manual(let name):
-            pick(name)
-            withAnimation(pageAnimation) { manualOpen = true }
         }
     }
 
@@ -222,8 +110,8 @@ extension OnboardingView {
             if showManual {
                 VStack(alignment: .leading, spacing: 10) {
                     OBSegments(label: "Provider", options: Self.manualProviders,
-                               selection: Binding(get: { state.provider }, set: { pick($0) }))
-                    if Self.manualProviders.contains(where: { $0.value == state.provider }) {
+                               selection: Binding(get: { state.activePlanner == .builtin ? state.provider : "" }, set: { pick($0) }))
+                    if state.activePlanner == .builtin, Self.manualProviders.contains(where: { $0.value == state.provider }) {
                         if state.provider == "Local" {
                             Text(BrainLaunch.localPullHint(model: state.model))
                                 .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
@@ -234,10 +122,7 @@ extension OnboardingView {
                         ModelPicksNote(provider: state.provider, model: state.model)
                         Text(dataLine(state.provider)).font(.system(.callout, weight: .semibold)).foregroundStyle(OB.ink)
                     }
-                    if !state.chatgptSignIn.usable, state.chatgptSignIn != .unchecked, state.chatgptSignIn != .missing {
-                        Label("ChatGPT plan: \(state.chatgptSignIn.summary)", systemImage: "info.circle")
-                            .font(.callout).foregroundStyle(OB.ink2).fixedSize(horizontal: false, vertical: true)
-                    }
+
                 }
                 .padding(14)
                 .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(OB.card))

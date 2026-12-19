@@ -179,7 +179,14 @@ import UniformTypeIdentifiers
         overlay.model.advance(pointer: .zero, now: BuddyModel.now + 1.5)
         let tip = overlay.model.pose.tip
         #expect(abs(tip.x - center.x) < 1 && abs(tip.y - center.y) < 1, "landed at \(tip), field centre \(center)")
-        #expect(overlay.model.ink.contains { $0.shape == "label" && $0.text == "Search here" })
+        // The companion handles the flight. Its landing marks are in the
+        // overlay's drawing layer, separate from temporary recognition ink.
+        let drawings = overlay.drawing.store.items
+        let label = try #require(drawings.first { $0.spec.shape == .label })
+        #expect(label.spec.text == "Search here")
+        #expect(abs(label.place.anchor.x - center.x) < 1 && label.place.anchor.y > frame.maxY)
+        let outline = try #require(drawings.first { $0.spec.shape == .box })
+        #expect(outline.place.rect.contains(frame))
         print("guide e2e: field \(frame), overlay landed at \(tip), label \"Search here\", lines \(sent)")
 
         // FixtureApp is untouched.

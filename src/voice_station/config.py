@@ -369,7 +369,7 @@ class Config:
 
     def safe_extra_headers(self) -> dict[str, str]:
         """Custom headers stripped of any auth header (keys belong only in env/Keychain)."""
-        blocked = {"authorization", "x-api-key", "api-key", "content-type", "host"}
+        blocked = {"authorization", "x-api-key", "api-key", "x-goog-api-key", "proxy-authorization", "content-type", "host"}
         raw = dict(self.extra_headers)
         env_raw = os.environ.get("VOICE_STATION_EXTRA_HEADERS")
         if env_raw:

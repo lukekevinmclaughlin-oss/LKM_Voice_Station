@@ -169,30 +169,22 @@ struct CloudAccountsView: View {
             }
 
             HStack(spacing: 8) {
+                TextField("Model ID", text: Binding(
+                    get: { currentPick },
+                    set: { selectedModels[conn.id] = $0 }
+                ))
+                .textFieldStyle(.roundedBorder)
+                .font(T.mono)
+                .frame(maxWidth: 270)
+                .help("Enter any model ID accepted by this server.")
                 if !allModels.isEmpty {
-                    Picker("Model", selection: Binding(
-                        get: { currentPick },
-                        set: { selectedModels[conn.id] = $0 }
-                    )) {
+                    Menu("Models") {
                         ForEach(allModels) { m in
                             let ctxNote = m.contextLength.map { " · \($0 / 1000)k" } ?? ""
                             let visNote = m.vision == true ? " · Vision" : ""
-                            Text("\(m.displayName)\(ctxNote)\(visNote)").tag(m.id)
+                            Button("\(m.displayName)\(ctxNote)\(visNote)") { selectedModels[conn.id] = m.id }
                         }
-                    }
-                    .labelsHidden()
-                    .frame(maxWidth: 320)
-                } else {
-                    TextField("Enter model ID (e.g. gpt-4o-mini)", text: Binding(
-                        get: { currentPick },
-                        set: { selectedModels[conn.id] = $0 }
-                    ))
-                    .textFieldStyle(.plain)
-                    .font(T.mono)
-                    .padding(.horizontal, 9)
-                    .frame(maxWidth: 280, minHeight: 28, maxHeight: 28)
-                    .background(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).fill(P.surface))
-                    .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).stroke(P.hairlineStrong, lineWidth: 1))
+                    }.fixedSize()
                 }
 
                 let isUsingThis = activeModelID == currentPick && !currentPick.isEmpty
@@ -222,7 +214,7 @@ struct CloudAccountsView: View {
         let cols = [GridItem(.adaptive(minimum: 150), spacing: 8)]
         return StationGroupCard(title: "Add a connection") {
             VStack(alignment: .leading, spacing: 10) {
-                Text("Keys live only in your macOS Login Keychain and are handed exclusively to the local brain process.")
+                Text("API keys are stored in your login Keychain. Voice Station uses them to list models and send requests to the selected service.")
                     .font(T.callout)
                     .foregroundStyle(P.ink3)
                 LazyVGrid(columns: cols, alignment: .leading, spacing: 8) {
@@ -417,9 +409,11 @@ struct ConnectionEditorSheet: View {
         self.onSave = onSave
         self.onCancel = onCancel
         _name = State(initialValue: initial.name)
-        _baseUrl = State(initialValue: initial.baseUrl)
-        _keyless = State(initialValue: initial.keyless)
-        _wireProtocol = State(initialValue: initial.wireProtocol)
+        let custom = initial.preset == "custom" && isNew
+        _baseUrl = State(initialValue: custom ? "" : initial.baseUrl)
+        _keyless = State(initialValue: custom ? false : initial.keyless)
+        _wireProtocol = State(initialValue: initial.preset == "custom" && initial.wireProtocol == .auto
+            ? .chatCompletions : initial.wireProtocol)
         _customModelsText = State(initialValue: initial.customModelIds.joined(separator: "\n"))
         _headersText = State(initialValue: ProviderValidation.formatHeaderLines(initial.headers))
         _extraBodyText = State(initialValue: initial.extraBodyJSON)
@@ -462,7 +456,16 @@ struct ConnectionEditorSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field).stroke(P.hairlineStrong, lineWidth: 1))
                     }
 
-                    labeledField("Base URL", help: "Remote servers require https://. Local servers (127.0.0.1 / localhost) may use http://.") {
+                    if initial.preset == "custom" {
+                        labeledField("API format") {
+                            Picker("API format", selection: $wireProtocol) {
+                                ForEach(ProviderWireProtocol.allCases.filter { $0 != .auto }) { p in
+                                    Text(p.title).tag(p)
+                                }
+                            }.labelsHidden()
+                        }
+                    }
+                    labeledField("Base URL", help: "Use the API root, including its version path. HTTPS is required outside localhost.") {
                         TextField("https://api.example.com/v1", text: $baseUrl)
                             .textFieldStyle(.plain)
                             .font(T.mono)
@@ -471,8 +474,10 @@ struct ConnectionEditorSheet: View {
                             .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field).stroke(P.hairlineStrong, lineWidth: 1))
                     }
 
-                    Toggle("No API key required (local / keyless server)", isOn: $keyless)
-                        .toggleStyle(CanopySwitch())
+                    if wireProtocol == .chatCompletions || (wireProtocol == .auto && initial.kind == .openaiCompat) {
+                        Toggle("No API key required", isOn: $keyless)
+                            .toggleStyle(CanopySwitch())
+                    }
 
                     if !keyless {
                         labeledField("API key (stored in macOS Keychain)",
@@ -505,7 +510,7 @@ struct ConnectionEditorSheet: View {
 
                     DisclosureGroup("Advanced request options (protocol, headers, extra JSON, retries)", isExpanded: $showAdvanced) {
                         VStack(alignment: .leading, spacing: 12) {
-                            if initial.kind != .anthropic {
+                            if initial.kind != .anthropic && initial.preset != "custom" {
                                 labeledField("Wire protocol") {
                                     Picker("", selection: $wireProtocol) {
                                         ForEach(ProviderWireProtocol.allCases) { p in
@@ -584,6 +589,9 @@ struct ConnectionEditorSheet: View {
             .background(P.surfaceChrome)
         }
         .frame(width: 520, height: 520)
+        .onChange(of: wireProtocol) { _, protocolChoice in
+            if protocolChoice != .chatCompletions && protocolChoice != .auto { keyless = false }
+        }
     }
 
     func labeledField<Content: View>(_ label: String, help: String? = nil, @ViewBuilder content: () -> Content) -> some View {
@@ -650,7 +658,15 @@ struct ConnectionEditorSheet: View {
         updated.timeoutSeconds = timeoutVal
         updated.retries = retriesVal
         updated.lastError = nil
-
-        onSave(updated, apiKey.isEmpty ? nil : apiKey, clearKey || keyless)
+        let changedEndpoint = updated.baseUrl != initial.baseUrl || updated.effectiveKind != initial.effectiveKind
+        if changedEndpoint { updated.models = [] }
+        let newKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !keyless && newKey.isEmpty && (changedEndpoint || !hasExistingKey || clearKey) {
+            errorMessage = changedEndpoint && hasExistingKey
+                ? "Enter a key for the new endpoint. The previous key stays with the original endpoint."
+                : "Enter an API key or choose a server that requires no key."
+            return
+        }
+        onSave(updated, newKey.isEmpty ? nil : newKey, keyless)
     }
 }

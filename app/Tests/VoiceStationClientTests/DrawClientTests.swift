@@ -125,7 +125,8 @@ import Testing
         #expect(hit(CGPoint(x: 100, y: 140)) == .shape(box.id))  // on the left edge
         #expect(hit(CGPoint(x: 200, y: 140)) == nil)  // inside: the app under it gets the click
         #expect(hit(CGPoint(x: 320, y: 140)) == .shape(box.id))  // the label beside the box
-        #expect(hit(CGPoint(x: 300, y: 100), hover: box.id) == .close(box.id))  // the close button
+        #expect(hit(CGPoint(x: 100, y: 100), hover: box.id) == .close(box.id))  // upper-left close button
+        #expect(hit(CGPoint(x: 300, y: 100), hover: box.id) == .shape(box.id))
         store.cardFrames["x"] = CGRect(x: 500, y: 500, width: 100, height: 100)
         #expect(hit(CGPoint(x: 550, y: 550)) == nil)  // a frame without its card is ignored
         store.dismiss(id: box.id)

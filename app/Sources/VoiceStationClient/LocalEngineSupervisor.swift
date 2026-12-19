@@ -100,8 +100,19 @@ public final class LocalEngineSupervisor: ObservableObject {
     private var logBuffer: [String] = []
     private var process: Process?
     private var outPipe: Pipe?
-    private var loadGeneration: UInt64 = 0
+    // Loading polls on the engine queue. Cancellation has to reach that loop
+    // immediately, even while the queue is waiting for the server to start.
+    private let generationLock = NSLock()
+    private var generationCounter: UInt64 = 0
+    private var loadGeneration: UInt64 { generationLock.withLock { generationCounter } }
+    @discardableResult private func newGeneration() -> UInt64 {
+        generationLock.withLock {
+            generationCounter &+= 1
+            return generationCounter
+        }
+    }
     private var idleTimer: DispatchWorkItem?
+    private var liveActive = false
     private var currentTTLMinutes: Int = 30
 
     public init(autoDetect: Bool = true) {
@@ -312,10 +323,16 @@ public final class LocalEngineSupervisor: ObservableObject {
     /// Load `model` on an ephemeral loopback port. Unloads any currently loaded local model first.
     public func load(model: LocalModelEntry, settings: LocalRuntimeSettings,
                      completion: @escaping (Result<LoadedLocalModel, Error>) -> Void) {
+        let gen = newGeneration()
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.loadGeneration == gen else { return }
+            self.state = .loading(model: model, message: "Starting \(model.format.engineLabel)…")
+        }
         queue.async { [weak self] in
-            guard let self else { return }
-            self.loadGeneration &+= 1
-            let gen = self.loadGeneration
+            guard let self, self.loadGeneration == gen else {
+                DispatchQueue.main.async { completion(.failure(EngineError.cancelled)) }
+                return
+            }
             self.currentTTLMinutes = settings.ttlMinutes
             self.cancelIdleTimer()
             self.stopProcessSync()
@@ -324,7 +341,6 @@ public final class LocalEngineSupervisor: ObservableObject {
             let avail = Self.detectRuntimes()
             DispatchQueue.main.async {
                 self.runtimes = avail
-                self.state = .loading(model: model, message: "Starting \(model.format.engineLabel)…")
             }
 
             let ctx = max(2048, settings.contextLimit)
@@ -335,23 +351,34 @@ public final class LocalEngineSupervisor: ObservableObject {
 
     /// Stop the running local inference engine, if any.
     public func unload() {
+        let gen = newGeneration()
         queue.async { [weak self] in
-            guard let self else { return }
-            self.loadGeneration &+= 1
+            guard let self, self.loadGeneration == gen else { return }
             self.cancelIdleTimer()
             self.stopProcessSync()
             DispatchQueue.main.async {
-                self.state = .idle
+                if self.loadGeneration == gen { self.state = .idle }
             }
         }
     }
 
     /// Stop synchronously (for `applicationWillTerminate`).
     public func stopSync() {
+        newGeneration()
         queue.sync {
-            loadGeneration &+= 1
             cancelIdleTimer()
             stopProcessSync()
+        }
+    }
+
+    /// Keep a live conversation resident even through a long pause or mute.
+    /// Explicit unload and the memory pressure handler still take precedence.
+    public func setLiveActive(_ on: Bool) {
+        queue.async { [weak self] in
+            guard let self, self.liveActive != on else { return }
+            self.liveActive = on
+            if on { self.cancelIdleTimer() }
+            else if self.process?.isRunning == true { self.scheduleIdleTimer(minutes: self.currentTTLMinutes) }
         }
     }
 
@@ -379,7 +406,9 @@ public final class LocalEngineSupervisor: ObservableObject {
 
         let executable: String
         let args: [String]
-        var env = ProcessInfo.processInfo.environment
+        var env = ProcessInfo.processInfo.environment.filter { !$0.key.uppercased().hasSuffix("_API_KEY") }
+        env["HF_HUB_OFFLINE"] = "1"
+        env["TRANSFORMERS_OFFLINE"] = "1"
         let token: String
         let engineLabel: String
 
@@ -400,10 +429,20 @@ public final class LocalEngineSupervisor: ObservableObject {
                 "--host", "127.0.0.1",
                 "--port", String(port),
                 "--ctx-size", String(contextLimit),
-                "--api-key", token,
+                "--parallel", "1",
                 "--alias", model.displayName,
             ]
-            if let mm = model.mmprojPath, FileManager.default.fileExists(atPath: mm) {
+            env["LLAMA_API_KEY"] = token
+            env["LLAMA_ARG_OFFLINE"] = "1"
+            if model.displayName.lowercased().contains("qwen") {
+                env["LLAMA_ARG_REASONING"] = "off"
+            }
+            if let mm = model.mmprojPath {
+                guard FileManager.default.fileExists(atPath: mm) else {
+                    finishFailure(model: model, error: EngineError.startFailed("The vision file is missing. Restore it and rescan."),
+                                  generation: generation, completion: completion)
+                    return
+                }
                 a += ["--mmproj", mm]
             }
             if settings.politeMode {
@@ -418,6 +457,11 @@ public final class LocalEngineSupervisor: ObservableObject {
                     "No Apple Silicon MLX runtime was found. Install MLX in AI Station Alpha (Models & folders → Runtimes) or install mlx-vlm / mlx-lm."
                 )
                 finishFailure(model: model, error: err, generation: generation, completion: completion)
+                return
+            }
+            guard !model.isVision || avail.mlxHasVLM else {
+                finishFailure(model: model, error: EngineError.runtimeMissing("This vision model needs mlx-vlm."),
+                              generation: generation, completion: completion)
                 return
             }
             executable = py
@@ -519,12 +563,13 @@ public final class LocalEngineSupervisor: ObservableObject {
                     let tail = self.lastLogLine() ?? "The local model server exited unexpectedly (code \(proc.terminationStatus))."
                     self.stopProcessSync()
                     DispatchQueue.main.async {
-                        self.state = .failed(model: model, message: tail)
+                        if self.loadGeneration == generation { self.state = .failed(model: model, message: tail) }
                     }
                 }
             }
             scheduleIdleTimer(minutes: settings.ttlMinutes)
             DispatchQueue.main.async {
+                guard self.loadGeneration == generation else { completion(.failure(EngineError.cancelled)); return }
                 self.state = .running(loaded)
                 completion(.success(loaded))
             }
@@ -540,6 +585,7 @@ public final class LocalEngineSupervisor: ObservableObject {
             let smallerCtx = max(4096, contextLimit / 2)
             appendLogs("Detected memory pressure — retrying with \(smallerCtx) token context…")
             DispatchQueue.main.async {
+                guard self.loadGeneration == generation else { return }
                 self.state = .loading(model: model, message: "Memory pressure — retrying with \(smallerCtx) context…")
             }
             attemptStart(model: model, settings: settings, avail: avail, contextLimit: smallerCtx,
@@ -552,8 +598,8 @@ public final class LocalEngineSupervisor: ObservableObject {
 
     private func finishFailure(model: LocalModelEntry, error: Error, generation: UInt64,
                                completion: @escaping (Result<LoadedLocalModel, Error>) -> Void) {
-        guard generation == loadGeneration else { return }
         DispatchQueue.main.async {
+            guard self.loadGeneration == generation else { completion(.failure(EngineError.cancelled)); return }
             self.state = .failed(model: model, message: error.localizedDescription)
             completion(.failure(error))
         }
@@ -575,7 +621,7 @@ public final class LocalEngineSupervisor: ObservableObject {
 
     private func scheduleIdleTimer(minutes: Int) {
         cancelIdleTimer()
-        guard minutes > 0 else { return }
+        guard !liveActive, minutes > 0 else { return }
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.appendLogs("Idle timeout (\(minutes) min) reached — unloading local model to free memory.")

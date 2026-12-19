@@ -36,6 +36,49 @@ the bound app), guide (explain, point and draw; the client refuses every
 acting command itself) and drive (needs the app's consent flow, so the
 headless binaries refuse it).
 
+## Desktop controls
+
+The floating bar is a source installation with an optional Qt dependency. From the repository
+root, use an active virtual environment with Python 3.12 or 3.13 and a recent Rust toolchain.
+Build the client for the current OS. On Wayland enable the Linux client's PipeWire feature
+and install the development packages described below. Voice I/O requires PortAudio.
+
+```sh
+python -m pip install -e ".[desktop]"
+# Windows
+cargo build --locked --release --manifest-path clients/Cargo.toml -p voice-station-windows
+# Linux X11
+cargo build --locked --release --manifest-path clients/Cargo.toml -p voice-station-linux
+# Linux with Wayland support
+cargo build --locked --release --manifest-path clients/Cargo.toml -p voice-station-linux --features pipewire
+```
+
+With the matching binary in the build directory or on PATH, run `voice-station-desktop --fake`
+and type a request. This uses a fixture screen, a scripted model, and no devices. Omit
+`--fake` to connect to the configured planner. The controls start a private local service
+with a new owner token. A disclosure names recipients before the first frame is sent.
+**Dry-run** prevents input but can share the screen with a model. **Drive** needs separate
+permission. A headless invocation still refuses Drive.
+
+Choose **Settings** before connecting to set the mode, application scope, instructions,
+pacing, Live provider and microphone mode. Choose **One request** to tap once to record
+and again to submit. **Wake phrase** and **Open mic** need a configured speech recognizer.
+**Ctrl+D** toggles the microphone in the bar. **Ctrl+Shift+Space** toggles the bar on
+Windows if available. On Linux use the tray to reopen it. The Wayland portal provides the
+stop shortcut when supported. Stop ends the session and clears the in-memory transcript.
+
+For **Local Live**, select **Settings → Voice model → Local Live** and keep the
+microphone mode on **Live**. Configure a vision planner on loopback and an installed
+speech model or local Whisper server in the service config. With no speech model
+specified, the desktop controls look for a downloaded one. Each pause ends a turn.
+Replies appear as text. **Ctrl+D** mutes or resumes, and typed follow-ups work
+while muted. **Fast responses** shortens the pause between speech and planning.
+A loopback server can still be a proxy, so check its own settings.
+
+Only full-display sessions advertise the drawing overlay. Overlay placement, global
+shortcuts, real audio and real input need testing on a native desktop. The existing
+MSI and AppImage packaging scripts target the command-line clients.
+
 ## Linux client
 
 ```

@@ -644,3 +644,20 @@ def test_session_create_rejects_malformed_displays(display):
             await session.close()
 
     asyncio.run(run())
+
+
+def test_scope_change_blocks_even_recent_pointer_commands():
+    s = Session(Config())
+    try:
+        s.media(frame())
+        old = s.ring.newest()
+        old.meta.update(display=1, region=[4, 5, 40, 30], scale=1)
+        s.media(frame(18))
+        latest = s.ring.newest()
+        cmd = parse_line("click 5 5")
+        for diff in (dict(display=2), dict(region=[40, 5, 40, 30]), dict(scale=2)):
+            latest.meta = {**old.meta, **diff}
+            assert stale(cmd, old, latest, old.t + 0.01)
+            assert not stale(parse_line("inspect 2 2 20 20"), old, latest, old.t + 0.01)
+    finally:
+        s.tasks.close()

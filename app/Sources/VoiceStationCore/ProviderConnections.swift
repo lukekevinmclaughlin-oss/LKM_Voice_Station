@@ -23,6 +23,7 @@ public enum ProviderWireProtocol: String, Codable, CaseIterable, Identifiable, S
     case responses = "responses"
     case chatCompletions = "chat-completions"
     case geminiNative = "gemini-native"
+    case anthropicMessages = "anthropic-messages"
 
     public var id: String { rawValue }
     public var title: String {
@@ -31,6 +32,7 @@ public enum ProviderWireProtocol: String, Codable, CaseIterable, Identifiable, S
         case .responses: return "OpenAI Responses (/v1/responses)"
         case .chatCompletions: return "Chat Completions (/v1/chat/completions)"
         case .geminiNative: return "Gemini Native (v1beta)"
+        case .anthropicMessages: return "Anthropic Messages (/v1/messages)"
         }
     }
 }
@@ -141,7 +143,7 @@ public struct ProviderPreset: Equatable, Identifiable, Sendable {
                        isLocalServer: true),
         ProviderPreset(preset: "custom", name: "Custom server", kind: .openaiCompat,
                        baseUrl: "http://127.0.0.1:8080/v1", keyless: true,
-                       note: "Any local or remote server that speaks the OpenAI API.",
+                       note: "Choose the API format your server supports. Use a vision model for screen tasks.",
                        isLocalServer: true),
     ]
 
@@ -233,6 +235,7 @@ public struct ProviderConnection: Codable, Equatable, Identifiable, Sendable {
         case .responses: return .openaiResponses
         case .chatCompletions: return .openaiCompat
         case .geminiNative: return .gemini
+        case .anthropicMessages: return .anthropic
         }
     }
 
@@ -298,6 +301,7 @@ public struct ProviderConnection: Codable, Equatable, Identifiable, Sendable {
     /// Who receives data for disclosure purposes (empty when loopback).
     public var disclosureRecipient: String? {
         if isLoopback { return nil }
+        if preset == "custom", let host = URL(string: baseUrl)?.host { return host }
         if !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return name }
         return URL(string: baseUrl)?.host
     }
@@ -305,7 +309,7 @@ public struct ProviderConnection: Codable, Equatable, Identifiable, Sendable {
 
 /// Request policy validation matching AI Station Alpha's `provider-requests.ts`.
 public enum ProviderValidation {
-    public static let blockedHeaderNames: Set<String> = ["authorization", "x-api-key", "api-key", "content-type", "host"]
+    public static let blockedHeaderNames: Set<String> = ["authorization", "x-api-key", "api-key", "x-goog-api-key", "proxy-authorization", "content-type", "host"]
     public static let protectedBodyKeys: Set<String> = ["model", "messages", "input", "tools", "stream", "contents"]
 
     public static func validateBaseURL(_ raw: String) -> String? {
@@ -317,6 +321,9 @@ public enum ProviderValidation {
         }
         if url.user != nil || url.password != nil {
             return "Do not put credentials inside the URL. Use the API key field instead."
+        }
+        if url.query != nil || url.fragment != nil {
+            return "Enter the API base URL without a query or fragment. Put secrets in the API key field."
         }
         let lower = host.lowercased()
         let loopback = lower == "localhost" || lower == "127.0.0.1" || lower == "::1" || lower == "[::1]"

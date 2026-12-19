@@ -47,8 +47,8 @@ struct SettingsView: View {
 
         var keywords: String {
             switch self {
-            case .general: return "general appearance theme dark manta light accent mode speed buddy overlay drawing cursor startup login updates onboarding"
-            case .voice: return "voice mic microphone speech stt whisper parakeet language speak replies tts rate"
+            case .general: return "general custom instructions focus responsiveness appearance theme dark manta light accent mode speed buddy overlay drawing cursor startup login updates onboarding"
+            case .voice: return "local live voice mic microphone speech stt whisper parakeet language speak replies tts rate"
             case .cloud: return "cloud accounts models brain url provider api key keychain openai anthropic gemini openrouter deepseek groq mistral xai together ollama lmstudio vllm custom headers chatgpt codex models.dev"
             case .localModels: return "models folders local llm gguf mlx llama.cpp llama-server folder load scan hugging face download token context ttl polite oom memory fit ai station alpha lm studio"
             case .safety: return "safety confirm risky countdown drive mode stop esc pointer tolerance"
@@ -239,12 +239,13 @@ struct SettingsView: View {
 
     var general: some View {
         VStack(alignment: .leading, spacing: 20) {
+            stationControls
             appearanceCard
             StationGroupCard(title: "Behaviour") {
                 StationFieldRow(label: "Input mode", help: state.mode.note) {
                     ModeSegments(mode: $state.mode, driveAllowed: state.driveConsent).frame(width: 290)
                 }
-                StationFieldRow(label: "Speed", help: "Careful waits for the screen to settle after every step.") {
+                StationFieldRow(label: "Action speed", help: "Adjust the minimum time between steps. Fast removes the extra delay.") {
                     HStack(spacing: 8) {
                         Text("Careful").font(T.caption).foregroundStyle(P.ink3)
                         Slider(value: $state.speed, in: 0...1, step: 0.5).frame(width: 130)
@@ -289,12 +290,51 @@ struct SettingsView: View {
         }
     }
 
+    @ViewState private var preferences = ""
+    var stationControls: some View {
+        StationGroupCard(title: "Voice Station") {
+            StationFieldRow(label: "Keep typing after sending", help: "Keep the bar expanded and ready for your next instruction.") {
+                Toggle("", isOn: $state.keepFocus).labelsHidden().accessibilityLabel("Keep typing after sending")
+            }
+            StationFieldRow(label: "Live responsiveness", help: state.usesLocalLive ? "Fast shortens the pause before a spoken turn is sent to your model. Applies next session." : "Fast keeps watching for changes at the provider’s active frame rate. This can increase usage. Applies next session.") {
+                StationSegmented(options: [(false, "Adaptive"), (true, "Fast")], selection: $state.responsiveLive)
+            }
+            StationFieldRow(label: "Live time limits", help: "Minutes on this Mac, including muted time. Live ends at halfway for review and again at the limit. Zero turns a limit off.") {
+                VStack(alignment: .trailing) {
+                    Stepper("5 hours · " + (state.fiveHourLimit == 0 ? "Off" : "\(state.fiveHourLimit) min"),
+                            value: $state.fiveHourLimit, in: 0...300, step: 5)
+                    Stepper("Week · " + (state.weeklyLimit == 0 ? "Off" : "\(state.weeklyLimit) min"),
+                            value: $state.weeklyLimit, in: 0...10080, step: 15)
+                }.fixedSize()
+            }
+            if let started = state.liveStarted {
+                StationFieldRow(label: "Live session", help: state.liveDetail ?? "Connected") {
+                    VStack(alignment: .trailing) {
+                        Text(started, style: .timer).monospacedDigit()
+                        if !state.liveUsage.isEmpty { Text(state.liveUsage).font(T.caption) }
+                    }
+                }
+            }
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Custom instructions").foregroundStyle(P.ink)
+                TextField("For example, use Apple Mail for email", text: $preferences, axis: .vertical)
+                    .lineLimit(2...5).textFieldStyle(.roundedBorder)
+                    .onChange(of: preferences) { _, value in preferences = value.prefixScalars(WireLimits.memoryChars) }
+                HStack {
+                    Text("Sent to the planner and to new Live sessions.").font(T.caption).foregroundStyle(P.ink3)
+                    Spacer()
+                    Button("Save") { state.instructions = preferences }.disabled(preferences == state.instructions)
+                }
+            }.padding(16).onAppear { preferences = state.instructions }
+        }
+    }
+
     var appearanceCard: some View {
         StationGroupCard(title: "Appearance") {
-            StationFieldRow(label: "Theme", help: "Manta Black and crisp Light match AI Station Alpha.") {
+            StationFieldRow(label: "Theme", help: "Follow macOS or choose a fixed appearance.") {
                 StationSegmented(options: Theme.Appearance.allCases.map { ($0, $0.title) }, selection: $state.appearance)
             }
-            StationFieldRow(label: "Accent colour", help: "Cobalt Blue matches AI Station Alpha by default.", divider: false) {
+            StationFieldRow(label: "Accent colour", help: "Used for the pointer, highlights and controls.", divider: false) {
                 HStack(spacing: 8) {
                     ForEach(Theme.Accent.allCases) { a in
                         let selected = state.accent == a
@@ -454,7 +494,7 @@ struct SettingsView: View {
                     if let s { state.companion.talk = s }
                 }
             }
-            StationFieldRow(label: "Open the command box", help: state.openShortcutNote ?? "Reach Voice Station even behind a MacBook notch.") {
+            StationFieldRow(label: "Open Voice Station", help: state.openShortcutNote ?? "Show or hide the floating bar from any app. Use ⌘D in the bar for voice.") {
                 ShortcutRecorder(current: state.companion.open, others: [state.companion.talk, state.companion.stop],
                                  clearable: true) { s in
                     state.companion.open = s
@@ -503,11 +543,50 @@ struct SettingsView: View {
                 }
             }
 
+            StationGroupCard(title: "Command bar microphone") {
+                StationFieldRow(label: "Voice input", help: "Use ⌘D in the bar to switch. Hold the talk shortcut for a single request.") {
+                    Picker("Voice input", selection: $state.preferredInput) {
+                        Text("Live conversation").tag(ListenMode.live)
+                        Text("One request").tag(ListenMode.pushToTalk)
+                        Text("Wake phrase").tag(ListenMode.wakePhrase)
+                        Text("Open microphone").tag(ListenMode.openMic)
+                    }.labelsHidden().frame(width: 182).disabled(state.micOpen || state.live)
+                }
+                if state.preferredInput == .live && state.usesLocalLive {
+                    StationFieldRow(label: "Local Live", help: "Pause between requests. Your model checks the screen each turn. Type while muted or press ⌘D to resume.", divider: false) {
+                        VStack(alignment: .trailing, spacing: 3) {
+                            Text(state.activePlannerSummary)
+                                .lineLimit(3).multilineTextAlignment(.trailing).fixedSize(horizontal: false, vertical: true)
+                            Text(state.localSpeechLabel).font(T.caption).foregroundStyle(P.ink3)
+                        }.frame(width: 212, alignment: .trailing).help(state.activePlannerSummary)
+                    }
+                } else if state.preferredInput == .live {
+                    StationFieldRow(label: "Live model", help: "Requires a provider API key. Live can use a different model from the task planner.") {
+                        Picker("Live model", selection: Binding(get: { state.liveProvider }, set: { value in
+                            state.liveProvider = value
+                            state.applyBrainSettings()
+                        })) {
+                            Text("Gemini Live").tag(LiveProviders.appDefault)
+                            Text("Gemini Duplex").tag("gemini-duplex:gemini-live-duplex-1")
+                            Text("OpenAI Realtime").tag("openai-realtime:gpt-realtime-2.1")
+                            if ![LiveProviders.appDefault, "gemini-duplex:gemini-live-duplex-1", "openai-realtime:gpt-realtime-2.1"].contains(state.liveProvider) {
+                                Text(state.liveProvider).tag(state.liveProvider)
+                            }
+                        }.labelsHidden().frame(width: 182).disabled(state.live || state.wantsLive)
+                    }
+                }
+                if state.preferredInput == .wakePhrase {
+                    StationFieldRow(label: "Wake phrase", help: "Audio is transcribed while listening, including before the phrase.") {
+                        TextField("Hey Voice Station", text: $state.wakePhrase).frame(width: 180).disabled(state.micOpen)
+                    }
+                }
+            }
+
             StationGroupCard(title: "Speech to text") {
-                StationFieldRow(label: "Voice stays on this Mac",
-                                help: "Uses a local Whisper server (\(BrainLaunch.Voice.localURL)). Live mode stays off while enabled.") {
+                StationFieldRow(label: state.usesLocalLive ? "Use a Whisper server" : "Voice stays on this Mac",
+                                help: "Uses a local Whisper server (\(BrainLaunch.Voice.localURL)) when no downloaded speech model is selected. Supports Local Live.") {
                     Toggle("", isOn: Binding(get: { state.voiceLocal }, set: { on in state.setVoiceLocal(on) })).labelsHidden()
-                        .accessibilityLabel("Voice stays on this Mac")
+                        .accessibilityLabel(state.usesLocalLive ? "Use a Whisper server" : "Voice stays on this Mac")
                 }
                 StationFieldRow(label: "Language", help: "Applies to speech to text and tells the model how to read your request.", divider: false) {
                     Picker("", selection: Binding(get: { state.voiceLanguage }, set: { code in
@@ -526,7 +605,14 @@ struct SettingsView: View {
                 StationFieldRow(label: "Speak replies", help: "Off by default. Answers are always written on screen; this reads them aloud too.") {
                     Toggle("", isOn: $state.voiceOn).labelsHidden().accessibilityLabel("Speak replies")
                 }
-                StationFieldRow(label: "Voice engine", help: state.voiceEngine == .system
+                if state.usesLocalLive && state.voiceOn {
+                    StationFieldRow(label: "Talk over replies", help: "Headphones only. Speak to interrupt a reply. Enable during Local Live each session. Switching output devices turns this off.") {
+                        Toggle("", isOn: Binding(get: { state.headphoneOutput != nil }, set: state.talkOverReplies))
+                            .labelsHidden().disabled(!state.live)
+                            .accessibilityLabel("Talk over replies with headphones")
+                    }
+                }
+                StationFieldRow(label: "Voice engine", help: state.replyEngine == .system
                                 ? "Spoken on this Mac: no key, nothing leaves your computer."
                                 : (KeychainStore.has(account: "OPENAI_API_KEY")
                                    ? "Streams via OpenAI using your saved OpenAI key."
@@ -534,14 +620,14 @@ struct SettingsView: View {
                     StationSegmented(options: [
                         (SpeechSettings.Engine.system, "On this Mac"),
                         (.openai, "OpenAI (cloud)"),
-                    ], selection: $state.voiceEngine)
-                        .disabled(!state.voiceOn)
+                    ], selection: Binding(get: { state.replyEngine }, set: { state.voiceEngine = $0 }))
+                        .disabled(!state.voiceOn || state.usesLocalLive)
                         .onChange(of: state.voiceEngine) { _, _ in state.voiceName = "" }
                 }
                 StationFieldRow(label: "Voice") {
                     Picker("", selection: $state.voiceName) {
                         Text("Default").tag("")
-                        if state.voiceEngine == .system {
+                        if state.replyEngine == .system {
                             ForEach(SystemSpeech.voices, id: \.id) { v in Text(v.name).tag(v.id) }
                         } else {
                             ForEach(SpeechSettings.cloudVoices, id: \.self) { Text($0.capitalized).tag($0) }
@@ -571,6 +657,7 @@ struct SettingsView: View {
 
     // MARK: - Startup, Memory, Notes, About
 
+    @ViewState var showInDock = false
     @ViewState var launchAtLogin = false
     @ViewState var launchNote: String?
 
@@ -583,12 +670,21 @@ struct SettingsView: View {
                     launchNote = state.loginItem.note
                 })).labelsHidden().accessibilityLabel("Open Voice Station at login")
             }
+            StationFieldRow(label: "Show in Dock", help: "Click the Dock icon to open Voice Station. Right-click for models, settings and stop controls.") {
+                Toggle("", isOn: Binding(get: { showInDock }, set: { show in
+                    if NSApp.setActivationPolicy(show ? .regular : .accessory) {
+                        showInDock = show
+                        state.defaults.set(show, forKey: "showInDock")
+                    }
+                })).labelsHidden().accessibilityLabel("Show in Dock")
+            }
             StationFieldRow(label: "Check for updates once a day",
                             help: "Asks GitHub for a newer signed release and only tells you; nothing downloads without your OK.", divider: false) {
                 Toggle("", isOn: $state.updateDaily).labelsHidden().accessibilityLabel("Check for updates once a day")
             }
         }
         .onAppear {
+            showInDock = state.defaults.bool(forKey: "showInDock")
             launchAtLogin = state.loginItem.isOn
             launchNote = state.loginItem.note
         }

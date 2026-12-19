@@ -139,6 +139,17 @@ final class FakeSink: PCMSink {
         #expect(ClientSession.mark(for: .click(x: 1, y: 1, button: .left, count: 1), mapping: m) == nil)
     }
 
+    @Test func clearingAFlightDismissesGuidanceAndPreservesTheSafetyPreview() {
+        let b = BuddyModel()
+        let target = CGPoint(x: 640, y: 300)
+        b.point(to: target)
+        b.clearInk()
+        #expect(b.holdUntil == nil && b.flight == nil)
+        b.preview(to: target)
+        b.clearInk()
+        #expect(b.previewing)
+    }
+
     @Test func companionLandsHoldsAndInkFades() {
         let b = BuddyModel()
         let target = CGPoint(x: 640, y: 300)

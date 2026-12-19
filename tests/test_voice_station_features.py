@@ -12,7 +12,6 @@ import sys
 import tempfile
 from io import BytesIO
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 from jsonschema import Draft202012Validator
@@ -28,7 +27,7 @@ from voice_station.decide.base import Answer
 from voice_station.decide.fake import FakeDecider
 from voice_station.providers.fake import FakeProvider
 from voice_station.safety.gate import SafetyGate
-from voice_station.server import Hub, owner_proof, socket_path
+from voice_station.server import socket_path
 from voice_station.server.dispatch import WireGate
 from voice_station.server.session import HEADER, Session
 

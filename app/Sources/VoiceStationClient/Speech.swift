@@ -58,9 +58,20 @@ public enum Speech {
 
 // MARK: - On-device
 
-public final class SystemSpeech: SpeechEngine {
+/// Only the on-device engine may play generated text during Local Live.
+protocol LocalReplySpeaker: SpeechEngine {
+    var isSpeaking: Bool { get }
+}
+
+public final class SystemSpeech: SpeechEngine, LocalReplySpeaker {
+    var isSpeaking: Bool { synth.isSpeaking }
     public let name = "system"
     let synth = AVSpeechSynthesizer()
+#if DEBUG
+    public func observeBenchmarkPlayback(_ delegate: AVSpeechSynthesizerDelegate) {
+        synth.delegate = delegate
+    }
+#endif
     let voice: AVSpeechSynthesisVoice?
     let rate: Float
 

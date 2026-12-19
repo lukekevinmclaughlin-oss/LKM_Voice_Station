@@ -119,3 +119,26 @@ import Testing
     #expect(Disclosure.company(vendor: "xai") == "xAI")
     #expect(Disclosure.company(vendor: "together") == "Together AI")
 }
+
+@Test func customServerAcceptsUnlistedModelIDsAndRoutesEachSupportedFormat() throws {
+    var custom = ProviderConnection.from(preset: try #require(ProviderPreset.named("custom")))
+    custom.baseUrl = "https://models.example.org/team/v1/"
+    custom.keyless = false
+    custom.models = [ProviderModelInfo(id: "listed")]
+    custom.customModelIds = ["team/private:latest", " listed "]
+    #expect(custom.allModels.map(\.id) == ["listed", "team/private:latest"])
+    #expect(custom.disclosureRecipient == "models.example.org")
+    let cases: [(ProviderWireProtocol, String)] = [
+        (.chatCompletions, "openai-compatible"), (.responses, "openai"),
+        (.anthropicMessages, "anthropic"), (.geminiNative, "gemini")
+    ]
+    for (wire, vendor) in cases {
+        custom.wireProtocol = wire
+        let launch = custom.brainLaunch(modelId: "team/private:latest", apiKey: "test-key")
+        #expect(launch.spec == vendor + ":team/private:latest")
+        #expect(launch.env[custom.brainRouting.baseUrlEnv] == "https://models.example.org/team/v1")
+        #expect(launch.env[custom.brainRouting.keyEnv] == "test-key")
+    }
+    #expect(ProviderValidation.validateBaseURL("https://models.example.org/v1?key=secret") != nil)
+    #expect(ProviderValidation.parseHeaderLines("X-Goog-Api-Key: secret").error != nil)
+}

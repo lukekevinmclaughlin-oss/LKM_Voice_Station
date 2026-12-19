@@ -81,20 +81,24 @@ def crop_png(frame, a):
 READS_ITS_FRAME = frozenset({"inspect"})
 
 
+def frame_scope(frame):
+    return (frame.width, frame.height, frame.meta.get("display"), frame.meta.get("region"), frame.meta.get("scale"))
+
+
 def stale(cmd, frame, latest, now):
     if cmd.verb in ELEMENT_REF_VERBS:
         return False  # the client re-reads the element itself before acting
     if cmd.verb in READS_ITS_FRAME:
         return False  # posts no input; its zoom comes from the turn's own frame (public #938)
     point = target(cmd, frame)
-    if not point or latest is frame or now - frame.t <= 1.5:
+    if not point or latest is frame:
         return False
-    if (frame.width, frame.height, frame.meta.get("display")) != (
-        latest.width,
-        latest.height,
-        latest.meta.get("display"),
-    ):
+    # Pixel coordinates cannot survive a change of window bounds, display
+    # or pixel scale, even while the planner is within its normal grace period.
+    if latest is None or frame_scope(frame) != frame_scope(latest):
         return True
+    if now - frame.t <= 1.5:
+        return False
     if frame.jpeg == latest.jpeg:
         return False
     x, y = point["x"], point["y"]
@@ -265,6 +269,8 @@ def scripted(spec: str | None) -> bool:
 
 
 class WireSink(Executor):
+    guide_only: bool = False
+
     def __init__(self, session, scripted=False):
         super().__init__(DryRunBackend(), session.clock)
         self.s = session
@@ -280,7 +286,7 @@ class WireSink(Executor):
         s = self.s
         if self.scripted and not s.scripted_ok(s.mode):
             return ExecResult(cmd, error="dry_run_only")
-        if s.mode == "guide" and cmd.verb not in GUIDE_VERBS:
+        if (self.guide_only or s.mode == "guide") and cmd.verb not in GUIDE_VERBS:
             # The brain refuses these first; this holds even if a caller skips it.
             return ExecResult(cmd, error="guide_mode: Guide never acts")
         if cmd.verb == "say":
@@ -412,7 +418,23 @@ def client_to_session(at, frame):
     return at + (frame.t - client_ts)
 
 
+def guide_draft(buffer: str) -> str:
+    """Only a single plain-text response, with or without the opening quote."""
+    line = buffer.lstrip(" ")
+    for prefix in ("say ", "answer "):
+        if line.startswith(prefix):
+            fragment = line[len(prefix):].lstrip(" ").removeprefix('"')
+            if (not 3 <= len(fragment) <= 240 or '"' in fragment or "\\" in fragment
+                    or not fragment.isprintable() or not fragment.strip()):
+                return ""
+            return fragment.strip()
+    return ""
+
+
 class SessionBrain(Brain):
+    compare_recent_screen = False
+    spoken_comparison = False
+    screen_sequence = False
     recording: Recording | None = None
     _recoveries = 0
     stops_on_refused_line = False  # _dispatch below stops or recovers on each line
@@ -422,6 +444,107 @@ class SessionBrain(Brain):
         if isinstance(self.executor, WireSink):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
+
+    _draft_at = float("-inf")
+    _draft_len = 0
+
+    async def _preview_answer(self, buffer: str, now: float) -> None:
+        # This is display-only, only for a local Guide answer. The line
+        # parser, command gate and speaker still require a complete line.
+        s = self.executor.s
+        if (not self.cfg.guide or not s.local_live or s.planning is not self or self._stopping()
+                or s.stopping or s.frame_hold() or s.guard_tripped() or now - self._draft_at < 0.075):
+            return
+        text = guide_draft(buffer)
+        if text and len(text) > self._draft_len:
+            self._draft_at, self._draft_len = now, len(text)
+            await s.emit("live.transcript", role="agent", text=text, final=False)
+
+    def _turn_frames(self, turn: int):
+        """Compare two screens or describe a short sequence, with the current screen last."""
+        if not self.compare_recent_screen or not self.cfg.guide:
+            return super()._turn_frames(turn)
+        s = self.executor.s
+        frames = self.ring.latest(s.cfg.ring_size)
+        current = frames[-1]
+        if turn != 1 or not s.local_live:
+            return [current]
+
+        earlier = self._previous_screen(frames)
+        if earlier is not None and self.screen_sequence:
+            # Search only the contiguous approved portion of the existing
+            # ring. Adjacent copies are idle heartbeats, but A-B-A matters.
+            first = self._previous_screen([f for f in frames if f.seq <= earlier.seq])
+            if first is not None:
+                self.feedback.append(
+                    f"Three screens in time order. Image 1 was {current.t - first.t:.1f}s ago, "
+                    f"image 2 was {current.t - earlier.t:.1f}s ago, and image 3 is current. "
+                    "Describe the sequence briefly, including visible values in order. Only point on image 3."
+                )
+                return [first, earlier, current]
+        if earlier is not None:
+            self.feedback.append(
+                f"Image 1 is the earlier screen, {current.t - earlier.t:.1f} seconds before image 2. "
+                "Image 2 is current. Answer the comparison briefly. Point or draw only on image 2."
+            )
+            if self._numbers is not None:
+                seq, latest, readings = self._numbers
+                if earlier.seq == seq and latest == current.seq:
+                    hint = (
+                        f"Local OCR estimates: image 1 reads {readings[0]}, image 2 reads {readings[1]}. "
+                        "Verify against both images before calculating. Mention uncertainty if they disagree."
+                    )
+                    self.hints.append(hint)
+                    self.private_hints.append(hint)
+            return [earlier, current]
+        self.feedback.append(
+            "Only the current screen is available. Say you could not verify a recent change. Do not invent one."
+        )
+        return [current]
+
+    _numbers = None
+
+    def _previous_screen(self, frames):
+        s = self.executor.s
+        current = frames[-1]
+        if s.frame_hold(current) is not None:
+            return None
+
+        if current.meta.get("meta_received") and current.meta.get("display") is not None:
+            # A spoken question can take several seconds to reach us after
+            # the change. Allow a bounded grace period for speech and final
+            # recognition, without retaining anything beyond the existing ring.
+            cutoff = self.clock.now() - (10.0 if self.spoken_comparison else 5.0)
+            for earlier in reversed(frames[:-1]):
+                # Never step past a display switch, privacy hold or former
+                # session, even if the user later returns to that display.
+                if (earlier.seq <= s.local_start_seq or earlier.t < cutoff or not earlier.meta.get("meta_received")
+                        or frame_scope(earlier) != frame_scope(current) or s.frame_hold(earlier) is not None):
+                    break
+                if earlier.jpeg != current.jpeg:
+                    return earlier
+        return None
+
+    async def _check_numbers(self):
+        from .screen_numbers import read_pair
+
+        s = self.executor.s
+        if not self.cfg.guide or not s.local_live or not self.compare_recent_screen:
+            return
+        if "how much did the " not in " ".join(self.task.casefold().split()):
+            return
+        frames = self.ring.latest(s.cfg.ring_size)
+        if not frames:
+            return
+        before = self._previous_screen(frames)
+        if before is None:
+            return
+        after = frames[-1]
+        numbers = await read_pair(before.jpeg, after.jpeg)
+        # _turn_frames rechecks freshness, privacy holds, display, region
+        # and both sequence numbers after this asynchronous operation.
+        if numbers:
+            self._numbers = (before.seq, after.seq, numbers)
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -647,6 +770,8 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        if turn == 1 and self.compare_recent_screen:
+            await self._check_numbers()
         result = await super()._turn(turn)
         await self.report_updates()
         return result

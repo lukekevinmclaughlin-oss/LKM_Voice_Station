@@ -29,19 +29,15 @@ private func freshState(suite: String = "com.lkm.voice-station.first-model-tests
     #expect(store.string(forKey: "model") == s.model)
 }
 
-@MainActor @Test func theSlowChecksUpgradeThePickBeforeTheFirstConnect() {
+@MainActor @Test func firstLaunchDoesNotInspectOrSelectDesktopAccounts() {
     let (s, _) = freshState()
-    s.checkCodexSignIn = { [unowned s] done in
-        s.chatgptSignIn = .chatgpt
-        done()
-    }
+    s.checkCodexSignIn = { done in Issue.record("Unexpected account probe"); done() }
+    s.chatgptSignIn = .chatgpt
     var finished = false
     s.pickFirstModel { finished = true }
-    let deadline = Date().addingTimeInterval(2)
-    while !finished, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
     #expect(finished)
-    #expect(s.provider == ChatGPTPlan.providerName)
-    #expect(s.providerPickedForMe, "still the app's pick, not the user's")
+    #expect(s.provider == "Demo")
+    #expect(s.providerPickedForMe)
 }
 
 @MainActor @Test func aPulledOllamaVisionModelIsUsedWhenNothingElseWorks() {

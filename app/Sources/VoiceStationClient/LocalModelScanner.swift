@@ -129,9 +129,21 @@ public enum LocalModelScanner {
         let fm = FileManager.default
         guard let entries = try? fm.contentsOfDirectory(atPath: dir) else { return }
 
-        // First collect any mmproj companion file in this folder.
-        let projectors = entries.filter { LocalModelNaming.isProjectorFile($0) }.map { "\(dir)/\($0)" }
-        let defaultProjector = projectors.first
+        let projectors = projectorPaths(in: dir, entries: entries)
+        let weights = entries.filter { $0.lowercased().hasSuffix(".gguf") &&
+            !LocalModelNaming.isProjectorFile($0) && !LocalModelNaming.isSecondarySplitPart($0) }
+        let folder = URL(fileURLWithPath: dir)
+        // Some GGUF repos place a shared mmproj above separate quantization folders.
+        // Look up exactly one level only for a quantization folder in a matching repo.
+        let parent = folder.deletingLastPathComponent()
+        let repo = LocalModelNaming.prettyName(from: parent.lastPathComponent).lowercased()
+        var inherited: String?
+        if projectors.isEmpty, !weights.isEmpty, !repo.isEmpty,
+           LocalModelNaming.quantization(from: folder.lastPathComponent) != nil,
+           let files = try? fm.contentsOfDirectory(atPath: parent.path) {
+            let candidates = projectorPaths(in: parent.path, entries: files)
+            if candidates.count == 1 { inherited = candidates[0] }
+        }
 
         for name in entries {
             if name.hasPrefix(".") || name.hasSuffix(".part") || name.hasSuffix(".tmp") || name.hasSuffix(".download") {
@@ -147,7 +159,20 @@ public enum LocalModelScanner {
                 let size = totalGGUFSize(firstFile: full, siblings: entries, in: dir)
                 guard size >= 10 * 1024 * 1024 else { continue }  // ignore tiny non-model stubs
                 let pretty = LocalModelNaming.prettyName(from: name)
-                let isVision = defaultProjector != nil || LocalModelNaming.looksLikeVision(name: pretty)
+                var projector: String?
+                if projectors.count == 1 && weights.count == 1 {
+                    projector = projectors[0]
+                } else if projectors.isEmpty && pretty.lowercased().hasPrefix(repo + "-") {
+                    projector = inherited
+                } else {
+                    // In a mixed library, pair only an unambiguous named companion.
+                    let stem = pretty.replacingOccurrences(of: #"(?i)[-_.](UD-)?(I?Q\d[\w]*|BF16|F16|F32)$"#,
+                                                           with: "", options: .regularExpression).lowercased()
+                    let matches = projectors.filter {
+                        URL(fileURLWithPath: $0).lastPathComponent.lowercased().contains(stem + "-")
+                    }
+                    if matches.count == 1 { projector = matches[0] }
+                }
                 out.append(LocalModelEntry(
                     id: "gguf:\(full)",
                     displayName: pretty,
@@ -155,10 +180,10 @@ public enum LocalModelScanner {
                     folderPath: dir,
                     format: .gguf,
                     source: source,
-                    sizeBytes: size,
+                    sizeBytes: size + (projector.map(fileSize) ?? 0),
                     quantization: LocalModelNaming.quantization(from: name),
-                    isVision: isVision,
-                    mmprojPath: defaultProjector
+                    isVision: projector != nil,
+                    mmprojPath: projector
                 ))
             }
         }
@@ -189,13 +214,16 @@ public enum LocalModelScanner {
         let hasTokenizer = entries.contains("tokenizer.json") || entries.contains("tokenizer_config.json") || entries.contains("tokenizer.model")
         guard hasTokenizer else { return nil }
 
-        var totalBytes: UInt64 = 0
-        for f in entries {
-            if let attrs = try? fm.attributesOfItem(atPath: "\(dir)/\(f)"),
-               let sz = attrs[.size] as? UInt64 {
-                totalBytes += sz
-            }
+        let index = URL(fileURLWithPath: dir).appendingPathComponent("model.safetensors.index.json")
+        if entries.contains(index.lastPathComponent) {
+            guard let data = try? Data(contentsOf: index),
+                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let weights = object["weight_map"] as? [String: String], !weights.isEmpty,
+                  Set(weights.values).isSubset(of: Set(weightFiles)) else { return nil }
         }
+        let sizes = weightFiles.map { fileSize("\(dir)/\($0)") }
+        guard !sizes.contains(0) else { return nil }
+        let totalBytes = sizes.reduce(0, +)
         guard totalBytes >= 20 * 1024 * 1024 else { return nil }
 
         let folderName = URL(fileURLWithPath: dir).lastPathComponent
@@ -280,19 +308,33 @@ public enum LocalModelScanner {
         }
     }
 
+    private static func fileSize(_ path: String) -> UInt64 {
+        let real = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: real),
+              attrs[.type] as? FileAttributeType == .typeRegular else { return 0 }
+        return attrs[.size] as? UInt64 ?? 0
+    }
+
+    private static func projectorPaths(in dir: String, entries: [String]) -> [String] {
+        entries.filter { !$0.hasPrefix(".") && LocalModelNaming.isProjectorFile($0) }
+            .map { "\(dir)/\($0)" }.filter { fileSize($0) > 0 }
+    }
+
     private static func totalGGUFSize(firstFile: String, siblings: [String], in dir: String) -> UInt64 {
-        let fm = FileManager.default
         let name = URL(fileURLWithPath: firstFile).lastPathComponent
-        if let r = name.range(of: #"-00001-of-(\d{5})\.gguf$"#, options: [.regularExpression, .caseInsensitive]) {
-            let prefix = String(name[..<r.lowerBound])
-            var total: UInt64 = 0
-            for sib in siblings where sib.hasPrefix(prefix) && sib.lowercased().hasSuffix(".gguf") {
-                if let attrs = try? fm.attributesOfItem(atPath: "\(dir)/\(sib)"), let sz = attrs[.size] as? UInt64 {
-                    total += sz
-                }
-            }
-            if total > 0 { return total }
+        guard let split = name.range(of: #"-00001-of-\d{5}\.gguf$"#, options: [.regularExpression, .caseInsensitive])
+        else { return fileSize(firstFile) }
+        let suffix = String(name[split].dropFirst(6))
+        guard let count = Int(suffix.dropFirst(4).prefix(5)), count > 0, count <= siblings.count else { return 0 }
+        let files = Set(siblings)
+        var total: UInt64 = 0
+        for part in 1...count {
+            let file = String(name[..<split.lowerBound]) + String(format: "-%05d", part) + suffix
+            guard files.contains(file) else { return 0 }
+            let bytes = fileSize("\(dir)/\(file)")
+            guard bytes > 0 else { return 0 }
+            total += bytes
         }
-        return ((try? fm.attributesOfItem(atPath: firstFile))?[.size] as? UInt64) ?? 0
+        return total
     }
 }

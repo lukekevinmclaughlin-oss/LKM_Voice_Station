@@ -62,12 +62,12 @@ step "Release plan: $MODE ($WHY)"
 # ---------------------------------------------------------------- app
 step "VoiceStation.app (release build)"
 # Never a local identity in a DMG for other Macs: ad hoc, or VOICE_STATION_SIGN_ID.
-VOICE_STATION_CONFIG=release VOICE_STATION_SIGNING=adhoc VOICE_STATION_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
+VOICE_STATION_BUILD_OUT="$WORK/bundle" VOICE_STATION_CONFIG=release VOICE_STATION_SIGNING=adhoc VOICE_STATION_LOCAL_SIGN=0 "$ROOT/app/scripts/bundle.sh"
 mkdir -p "$WORK" "$DIST"
 STAGE="$WORK/stage"
 rm -rf "$STAGE"
 mkdir -p "$STAGE"
-ditto "$ROOT/app/build/VoiceStation.app" "$STAGE/VoiceStation.app"
+ditto "$WORK/bundle/VoiceStation.app" "$STAGE/VoiceStation.app"
 APP="$STAGE/VoiceStation.app"
 # Debug symbols carry this machine's build paths (object files, home folder):
 # strip them before signing. check_dmg.sh greps the result for the build root.

@@ -29,6 +29,7 @@ pub struct Args {
     pub mode: Mode,
     pub private: Option<String>,
     pub fake: bool,
+    pub desktop: bool,
     pub seconds: u64,
     /// Accept the recipients the run names without being asked (real runs
     /// ask in the terminal before the first frame).
@@ -42,6 +43,7 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
         mode: Mode::DryRun,
         private: None,
         fake: false,
+        desktop: false,
         seconds: 30,
         yes: false,
     };
@@ -55,20 +57,18 @@ pub fn parse_args(args: &[String]) -> Result<Args, String> {
             "--private" => a.private = Some(value()?),
             "--seconds" => a.seconds = value()?.parse().map_err(|_| "seconds must be a number")?,
             "--fake" => a.fake = true,
+            "--desktop" => a.desktop = true,
             "--yes" => a.yes = true,
             "--help" | "-h" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
-    // TODO(drive): drive stays refused until (1) a consent flow exists and
-    // (2) the drive fixes from the #55 review have run on a real Windows
-    // desktop: held keys left out of the modifier guard and released on Esc
-    // twice, takeover, a cut-short SendInput and exit (plan::Held,
-    // Input::release_all, Client's Drop); takeover firing while a batch runs
-    // (Client::poll_user before every command); drive points and keys
-    // refused outside the target in Private mode (keys::require_on_target).
-    // All are built and tested with fakes; none has run on Windows yet.
-    if a.mode == Mode::Drive {
+    // Drive requires the interactive consent flow. Headless runs have no
+    // consent UI. The native hooks still require qualification on each OS.
+    if a.desktop && (a.text.is_some() || a.yes) {
+        return Err("desktop sessions use interactive consent and input".into());
+    }
+    if a.mode == Mode::Drive && !a.desktop {
         return Err("drive mode needs the app's consent flow, which this headless client does not have".into());
     }
     // Background acts only on a bound app, and only --private binds one: a full
@@ -215,6 +215,13 @@ pub fn run_with_output(
     cfg.owner_token = hooks.owner_token.clone().or_else(|| owner::from_env(&a.brain));
     let verified = cfg.owner_token.is_some();
     cfg.mode = a.mode;
+    if a.desktop && !verified {
+        return Err("Desktop control requires a brain started by Voice Station".into());
+    }
+    if a.desktop && a.mode == Mode::Drive {
+        crate::desktop::drive_consent(&mut output)?;
+        cfg.drive_consent = true;
+    }
     if let Some(name) = &a.private {
         // Select once. Capture still checks the bound instance on every frame.
         let display = if cfg.platform.as_deref() == Some("windows") {
@@ -235,8 +242,12 @@ pub fn run_with_output(
     }
     let t = WsTransport::connect(&a.brain, Duration::from_secs(5))?;
     let mut c = Client::new(cfg, t, backends);
+    c.desktop = a.desktop;
     c.set_user_monitor(hooks.user_events);
     let created = c.start(Duration::from_secs(5))?;
+    if a.desktop {
+        return crate::desktop::run(&mut c, &created, output);
+    }
     output(format!("session {} with {}", created.session, created.brain));
     if verified {
         output("brain verified: it is the brain this launch started".into());

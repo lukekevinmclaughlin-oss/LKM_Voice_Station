@@ -15,7 +15,7 @@ import sys
 import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
-from typing import Callable, TextIO, Protocol
+from typing import Any, Callable, TextIO, Protocol
 
 from ..console import pad, truncate
 from ..act.events import HeldState, OSEvent
@@ -187,6 +187,7 @@ class BrainConfig:
     # refused here before the safety gate or the client sees it. A turn that
     # does not ask to inspect ends the run: the user acts next.
     guide: bool = False
+    live_guide: bool = False
     # The client's OS from session.create: macos, windows or linux. The
     # planner prompt names ctrl shortcuts instead of cmd off macOS.
     platform: str | None = None  # None: the brain's own OS (platforms.py)
@@ -1761,9 +1762,15 @@ class Brain:
             or (self.frame_ready and frame is not None and not self.frame_ready(frame))
         )
 
+    async def _preview_answer(self, buffer: str, now: float) -> None:
+        """A session can preview the first line without committing a command."""
+
+    def _turn_frames(self, turn: int) -> list[Frame]:
+        return self.ring.latest(self.cfg.frames_per_turn)
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
-        frames = self.ring.latest(self.cfg.frames_per_turn)
+        frames = self._turn_frames(turn)
         frame = frames[-1]
         self.draw_budget.new_turn()
         # The element table read for this frame (the client sends it just
@@ -1837,6 +1844,7 @@ class Brain:
             draw_visible=self.cfg.draw_visible,
             chat_delegate=self.cfg.chat_delegate,
             host_app_name=self.cfg.host_app_name,
+            live_guide=self.cfg.live_guide,
         )
         messages = [Message("system", prompt), Message("user", context)]
         self.print(
@@ -1971,6 +1979,8 @@ class Brain:
                     line_start = now if parser.buffer.strip() else None
                 else:
                     parser.feed(chunk)
+                    if self.cfg.guide and self.cfg.live_guide and not n_cmds and not rejected:
+                        await self._preview_answer(parser.buffer, now)
             else:
                 if guard.missing:
                     # A gap that was never filled: the lines after it never run.

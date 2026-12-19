@@ -76,3 +76,94 @@ def test_local_engine_egress_is_local_only_on_loopback(monkeypatch: pytest.Monke
 
     monkeypatch.setenv("VOICE_STATION_LOCAL_ENGINE_BASE_URL", "https://remote.example.com/v1")
     assert is_local("provider", "local-engine:qwen2.5-vl", cfg) is False
+
+
+def test_local_engine_does_not_require_a_hosted_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from voice_station.cli import serve_notes
+
+    monkeypatch.delenv("LOCAL_ENGINE_API_KEY", raising=False)
+    monkeypatch.delenv("OPENAI_COMPATIBLE_API_KEY", raising=False)
+    cfg = Config(provider="local-engine:my-mlx-model", decider="local", stt="off")
+    assert not any("needs" in note for note in serve_notes(cfg))
+
+
+@pytest.mark.parametrize(
+    ("vendor", "key", "header", "endpoint", "event"),
+    [
+        (
+            "openai-compatible",
+            "OPENAI_COMPATIBLE_API_KEY",
+            "authorization",
+            "chat/completions",
+            {"choices": [{"delta": {"content": "ok"}}]},
+        ),
+        (
+            "openai",
+            "OPENAI_API_KEY",
+            "authorization",
+            "responses",
+            {"type": "response.output_text.delta", "delta": "ok"},
+        ),
+        (
+            "anthropic",
+            "ANTHROPIC_API_KEY",
+            "x-api-key",
+            "messages",
+            {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "ok"}},
+        ),
+        (
+            "gemini",
+            "GEMINI_API_KEY",
+            "x-goog-api-key",
+            "models/unlisted-vision:streamGenerateContent?alt=sse",
+            {"candidates": [{"content": {"parts": [{"text": "ok"}]}}]},
+        ),
+    ],
+)
+def test_custom_api_streams_to_user_base_url_without_model_discovery(
+    monkeypatch: pytest.MonkeyPatch, vendor, key, header, endpoint, event
+) -> None:
+    """The app supplies a base URL, key, and exact model. No real API call or model list."""
+    import asyncio
+
+    from voice_station.types import Frame, Message
+
+    received = []
+
+    async def serve(reader, writer):
+        request = await reader.readline()
+        headers = {}
+        while line := (await reader.readline()).strip():
+            name, value = line.decode().split(":", 1)
+            headers[name.lower()] = value.strip()
+        body = await reader.readexactly(int(headers["content-length"]))
+        received.append((request, headers, body))
+        end = json.dumps({"type": "message_stop"}) if vendor == "anthropic" else "[DONE]"
+        payload = f"data: {json.dumps(event)}\n\ndata: {end}\n\n".encode()
+        writer.write(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n"
+            + f"Content-Length: {len(payload)}\r\n\r\n".encode()
+            + payload
+        )
+        await writer.drain()
+        writer.close()
+        await writer.wait_closed()
+
+    async def exercise():
+        async with await asyncio.start_server(serve, "127.0.0.1", 0) as listener:
+            port = listener.sockets[0].getsockname()[1]
+            url = f"http://127.0.0.1:{port}/custom/v1"
+            monkeypatch.setenv(f"VOICE_STATION_{vendor.upper().replace('-', '_')}_BASE_URL", url)
+            monkeypatch.setenv(key, "test-connection-key")
+            client = get_provider(f"{vendor}:unlisted-vision", Config())
+            assert client.base_url == url
+            sample = Frame(b"fixture", 1, 1, 0)
+            pieces = [s async for s in client.stream([Message("user", "read")], images=[sample])]
+            assert "".join(pieces) == "ok"
+
+    asyncio.run(exercise())
+    (request, headers, body), = received
+    assert request.startswith(f"POST /custom/v1/{endpoint} ".encode())
+    assert headers[header] == ("Bearer " if header == "authorization" else "") + "test-connection-key"
+    assert b"unlisted-vision" in body or b"unlisted-vision" in request
+    assert b"Zml4dHVyZQ==" in body

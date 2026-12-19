@@ -204,6 +204,7 @@ public struct HostAppInfo: Codable, Equatable, Sendable {
 
 /// `session.config`: only the fields present change.
 public struct SessionConfigUpdate: Codable, Equatable, Sendable {
+    public var live_muted: Bool? = nil
     public var listen_mode: String?
     public var wake_phrase: String?
     public var auto_allow: Bool?
@@ -214,7 +215,7 @@ public struct SessionConfigUpdate: Codable, Equatable, Sendable {
         self.auto_allow = autoAllow
         self.host_app = hostApp
     }
-    public var isEmpty: Bool { listen_mode == nil && wake_phrase == nil && auto_allow == nil && host_app == nil }
+    public var isEmpty: Bool { live_muted == nil && listen_mode == nil && wake_phrase == nil && auto_allow == nil && host_app == nil }
 }
 
 /// `host.chat.result`: the host chat LLM's reply (`ok`) or why it could not ask.
@@ -288,13 +289,13 @@ public struct LocalSpeechModel: Equatable, Sendable, Identifiable {
 
     public static let all: [LocalSpeechModel] = [
         .init(id: "parakeet:v3", name: "Parakeet v3", size: "670 MB",
-              note: "Recommended. Accurate and quick, 25 European languages."),
+              note: "Fast and accurate across 25 European languages."),
         .init(id: "canary:180m-flash", name: "Canary 180M Flash", size: "580 MB",
-              note: "Fastest, but misses more words. English, French, German or Spanish. Uses your Mac's language by default."),
+              note: "Fastest. Supports English, French, German and Spanish."),
         .init(id: "whisper:small", name: "Whisper Small", size: "250 MB",
-              note: "Smallest, 99 languages. About 2 s a sentence on an Intel Mac; weak on single words."),
+              note: "Smallest download. Supports 99 languages. Can miss single words."),
         .init(id: "whisper:turbo", name: "Whisper Turbo", size: "1.1 GB",
-              note: "Accurate, 99 languages. Slow without a recent Mac: about 10 s a sentence on Intel. Uses up to 4 GB of memory."),
+              note: "Supports 99 languages. Uses up to 4 GB of memory. Slower on Intel Macs."),
     ]
 
     /// The saved choice, or nil (cloud) when it names no model here.
@@ -345,16 +346,27 @@ public struct LiveStart: Codable, Equatable, Sendable {
     /// Play the live model's voice. Spoken replies are opt-in: the brain sends
     /// no voice unless this is true.
     public var speak: Bool?
-    public init(provider: String? = nil, speak: Bool? = nil) {
+    public var responsive: Bool?
+    public init(provider: String? = nil, speak: Bool? = nil, responsive: Bool? = nil) {
+        self.responsive = responsive
         self.provider = provider
         self.speak = speak
     }
 }
 
 public struct LiveState: Codable, Equatable, Sendable {
+    public init(on: Bool, provider: String?, fps: Double?, error: String?) {
+        self.on = on
+        self.provider = provider
+        self.fps = fps
+        self.error = error
+    }
+
     public var on: Bool
     public var provider: String?
     public var fps: Double?
+    public var tokens: Int? = nil
+    public var frames: Int? = nil
     public var error: String?
 }
 
@@ -502,11 +514,13 @@ public struct InputNack: Codable, Equatable, Sendable {
 public struct InputTextAppend: Codable, Equatable, Sendable {
     public var text: String
     public var replay: Bool?
+    public var steer: Bool? = nil
     public var routine_only: Bool? = nil
     /// The app's on-device transcript of a push to talk the brain could not
     /// transcribe: handled as speech (docs/PROTOCOL.md).
     public var spoken: Bool? = nil
-    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil) {
+    public init(text: String, replay: Bool? = nil, spoken: Bool? = nil, steer: Bool? = nil) {
+        self.steer = steer
         self.text = text
         self.replay = replay
         self.spoken = spoken

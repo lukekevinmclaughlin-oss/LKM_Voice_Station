@@ -532,7 +532,7 @@ def leak_needles(root: Path = ROOT, home: str | None = None) -> list[bytes]:
 
 
 # The brain's own import package inside the bundled runtime's site-packages.
-PACKAGE = "voice-station"
+PACKAGE = "voice_station"
 
 
 def _files(top: Path) -> list[Path]:
@@ -552,7 +552,7 @@ def own_files(app: Path) -> list[Path]:
     binaries = [p for p in outside if contents / "MacOS" in p.parents]
     sites = sorted(runtime.glob("lib/python*/site-packages"))
     package = [p for s in sites for p in _files(s / PACKAGE)]
-    dist = [p for s in sites for d in sorted(s.glob("voice-station-*.dist-info")) for p in _files(d)]
+    dist = [p for s in sites for d in sorted(s.glob(f"{PACKAGE}-*.dist-info")) for p in _files(d)]
     missing = [
         name
         for name, group in (

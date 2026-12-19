@@ -121,7 +121,17 @@ fn refusal_hint(events: &[plan::PlannedEvent]) -> Option<&'static str> {
 
 pub struct Client<T: Transport> {
     pub cfg: ClientConfig,
-    t: T,
+    pub(crate) t: T,
+    pub(crate) desktop: bool,
+    pub(crate) update: Option<Envelope>,
+    pub(crate) voice: Option<Vec<u8>>,
+    pub(crate) interrupted: bool,
+    planning: bool,
+    awaiting_pause: bool,
+    pub(crate) annotations: Vec<Value>,
+    pub(crate) pending_confirmation: Option<(String, Instant)>,
+    pub(crate) action_gap: Duration,
+    action_due: Option<Instant>,
     b: Backends,
     started: Instant,
     ids: u64,
@@ -160,6 +170,16 @@ impl<T: Transport> Client<T> {
             cfg,
             t,
             b,
+            desktop: false,
+            update: None,
+            voice: None,
+            interrupted: false,
+            planning: false,
+            awaiting_pause: false,
+            annotations: Vec::new(),
+            pending_confirmation: None,
+            action_gap: Duration::ZERO,
+            action_due: None,
             started: Instant::now(),
             ids: 0,
             session: None,
@@ -191,7 +211,7 @@ impl<T: Transport> Client<T> {
         self.stopped
     }
 
-    fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
+    pub(crate) fn send(&mut self, kind: &str, data: &impl Serialize) -> Result<(), String> {
         self.ids += 1;
         let text = encode(kind, self.session.as_deref(), self.now(), self.ids, data);
         self.t.send_text(text)
@@ -212,6 +232,9 @@ impl<T: Transport> Client<T> {
             CaptureScope::FullScreen { .. } => None,
         };
         let mut capabilities = vec![CAPABILITIES[0].to_string()];
+        if self.desktop && target_app.is_none() {
+            capabilities.push("draw".into());
+        }
         if target_app.is_some() {
             capabilities.push(CAPABILITIES[1].to_string()); // element tables need a bound target
         }
@@ -402,11 +425,39 @@ impl<T: Transport> Client<T> {
         let text = match self.t.recv(timeout)? {
             // Only when nothing has arrived: a stop already sent comes first.
             None => return self.run_queue().map(|_| None),
-            Some(Incoming::Binary(_)) => return Ok(None), // agent voice: not in this skeleton
+            Some(Incoming::Binary(frame)) => {
+                if self.desktop
+                    && let Ok((MediaKind::VoiceOut, _, _, pcm)) = media::decode(&frame)
+                    && !pcm.is_empty()
+                    && pcm.len() <= 48000 * 4
+                    && pcm.len() % 2 == 0
+                {
+                    self.voice = Some(pcm.to_vec());
+                }
+                return self.run_queue().map(|_| None);
+            }
             Some(Incoming::Closed) => return Err(closed(self.t.close_reason())),
             Some(Incoming::Text(t)) => t,
         };
         let event = BrainEvent::parse(&text)?;
+        if self.desktop {
+            let envelope: Envelope = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            if matches!(
+                envelope.kind.as_str(),
+                ev::LIVE_STATE
+                    | ev::LIVE_TRANSCRIPT
+                    | ev::LIVE_ACTIVITY
+                    | ev::LABEL_UPDATED
+                    | ev::TASK_UPDATED
+                    | ev::SAY
+                    | ev::ERROR
+                    | ev::CONFIRM_REQUEST
+                    | ev::INK_DRAW
+                    | ev::VOICE_TRANSCRIPT
+            ) {
+                self.update = Some(envelope);
+            }
+        }
         self.handle(&event)?;
         Ok(Some(event))
     }
@@ -415,9 +466,12 @@ impl<T: Transport> Client<T> {
         match event {
             BrainEvent::SessionCreated(c) => self.session = Some(c.session.clone()),
             BrainEvent::Label(l) => {
+                self.planning = self.desktop && matches!(l.label.as_str(), "Thinking" | "Working");
                 if matches!(l.label.as_str(), "Paused" | "Listening") {
                     // The task ended. As on macOS, what is left never runs and
                     // nothing stays held; the brain forgets its holds here too.
+                    self.awaiting_pause = false;
+                    self.pending_confirmation = None;
                     self.queue.clear();
                     self.wake = None;
                     self.release_input();
@@ -427,10 +481,22 @@ impl<T: Transport> Client<T> {
             BrainEvent::Say(s) => self.said.push(s.text.clone()),
             BrainEvent::Error(e) => self.log.push(format!("brain error {}: {}", e.code, e.message)),
             BrainEvent::Commands(c) => {
-                self.queue.extend(c.cmds.iter().cloned());
+                // A batch written before the brain received our NACK can still be in transit.
+                if self.awaiting_pause && !self.stopped {
+                    return Ok(());
+                }
+                self.queue.extend(c.cmds.iter().cloned().map(|mut cmd| {
+                    cmd.frame_seq = cmd.frame_seq.or(c.frame_seq);
+                    cmd
+                }));
                 self.run_queue()?;
             }
             BrainEvent::ConfirmRequest(r) => {
+                if self.desktop && !self.stopped && !self.awaiting_pause {
+                    let until = Instant::now() + Duration::from_secs_f64(r.countdown_s.clamp(0.0, 30.0));
+                    self.pending_confirmation = Some((r.confirm_id.clone(), until));
+                    return Ok(());
+                }
                 let approved = self.cfg.confirm == ConfirmPolicy::Approve && !self.stopped;
                 self.log.push(format!("confirm {:?}: {}", approved, r.summary));
                 self.send(
@@ -491,6 +557,12 @@ impl<T: Transport> Client<T> {
                 }
                 self.wake = None;
             }
+            if self.desktop {
+                if self.action_due.is_some_and(|due| Instant::now() < due) {
+                    break;
+                }
+                self.action_due = Some(Instant::now() + self.action_gap);
+            }
             let result = self.execute(&c);
             self.finished.push(result);
             self.queue.pop_front();
@@ -531,6 +603,36 @@ impl<T: Transport> Client<T> {
     fn run(&mut self, c: &WireCommand) -> Result<Value, String> {
         if self.stopped {
             return Err("bad_command: stopped by the user".into());
+        }
+        // Only a bar on the full display can render free desktop annotations.
+        // Keep private sessions scoped to the target, and never send input lines to the UI.
+        if self.desktop && self.binding().is_none() {
+            let verb = c.line.split_whitespace().next().unwrap_or("");
+            if voice_station_lines::draw::is_draw_verb(verb) || verb == "point" {
+                let seq = c.frame_seq.or(c.seq);
+                let (_, m) = self
+                    .frames
+                    .iter()
+                    .rev()
+                    .find(|(s, _)| seq.is_none_or(|n| n == *s))
+                    .ok_or("no_frame_mapping")?;
+                let [w, h] = m.frame;
+                let parsed = voice_station_lines::parse_line(&c.line, Some(w.into()), Some(h.into()), 0, None, false);
+                if let Some(voice_station_lines::Parsed::Command(mark)) = parsed
+                    && (voice_station_lines::draw::is_draw_verb(&mark.verb) || mark.verb == "point_at")
+                {
+                    if self.annotations.len() >= 64 {
+                        return Err("annotation limit".into());
+                    }
+                    self.annotations.push(json!({"type":"annotation","data":{
+                        "kind":mark.verb,"args":mark.args,"frame":m.frame,"region":m.region
+                    }}));
+                    return Ok(json!({"via":"overlay"}));
+                }
+                if verb != "point" {
+                    return Err("invalid drawing".into());
+                }
+            }
         }
         let line = lines::parse(&c.line).map_err(|e| format!("bad_command: {e}"))?;
         if !line.posts_input() {
@@ -733,11 +835,20 @@ impl<T: Transport> Client<T> {
     /// in every mode. Both let go of whatever the agent holds.
     pub fn on_user_event(&mut self, e: UserEvent) -> Result<Decision, String> {
         let interrupts = !matches!(self.cfg.mode, Mode::Background | Mode::Guide);
-        let busy = interrupts && (!self.queue.is_empty() || !self.b.input.held().is_empty());
+        let busy = interrupts
+            && !self.awaiting_pause
+            && ((self.planning && self.pending_confirmation.is_none())
+                || !self.queue.is_empty()
+                || !self.b.input.held().is_empty());
         let d = self.arbiter.observe(e, busy);
         let scope = match d {
             Decision::Ignore => return Ok(d),
-            Decision::Interrupt => NackScope::UserInput,
+            Decision::Interrupt => {
+                self.interrupted = self.desktop;
+                self.awaiting_pause = self.desktop;
+                self.pending_confirmation = None;
+                NackScope::UserInput
+            }
             Decision::KillAll => {
                 self.stopped = true;
                 NackScope::Escape
@@ -797,6 +908,66 @@ impl<T: Transport> Drop for Client<T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn desktop_takeover_blocks_late_batches_and_allows_a_new_request_after_pause() {
+        let (local, _peer) = crate::transport::mem_pair();
+        let mut client = Client::new(
+            ClientConfig::new("voice-station-linux/0.3"),
+            local,
+            crate::fakes::backends(None).0,
+        );
+        client.desktop = true;
+        client.capture_once().unwrap();
+        let label = |word: &str| {
+            BrainEvent::Label(LabelUpdated {
+                label: word.into(),
+                detail: None,
+            })
+        };
+        client.handle(&label("Thinking")).unwrap();
+        let decision = client
+            .on_user_event(UserEvent {
+                kind: safety::UserEventKind::MouseDown,
+                tag: 0,
+                t: 4.0,
+            })
+            .unwrap();
+        assert_eq!(decision, Decision::Interrupt);
+        let batch = BrainEvent::Commands(
+            serde_json::from_value(json!({
+                "cmds":[{"cmd_id":"mark","line":"box 8 8 200 70"}]
+            }))
+            .unwrap(),
+        );
+        client.handle(&batch).unwrap();
+        assert!(client.annotations.is_empty() && client.results.is_empty());
+        client.handle(&label("Paused")).unwrap();
+        client.handle(&label("Working")).unwrap();
+        client.handle(&batch).unwrap();
+        assert_eq!(client.annotations.len(), 1);
+        assert_eq!(client.annotations[0]["data"]["args"]["w"], 200);
+    }
+
+    #[test]
+    fn desktop_speaker_accepts_even_pcm_voice_only() {
+        let (local, mut peer) = crate::transport::mem_pair();
+        let mut client = Client::new(
+            ClientConfig::new("voice-station-linux/0.3"),
+            local,
+            crate::fakes::backends(None).0,
+        );
+        client.desktop = true;
+        for (kind, pcm, accepted) in [
+            (MediaKind::AudioIn, vec![1, 2], false),
+            (MediaKind::VoiceOut, vec![0], false),
+            (MediaKind::VoiceOut, vec![0, 4], true),
+        ] {
+            peer.send_binary(media::encode(kind, 1.0, 0, &pcm)).unwrap();
+            client.pump(Duration::ZERO).unwrap();
+            assert_eq!(client.voice.take(), accepted.then_some(pcm));
+        }
+    }
 
     #[test]
     fn a_refusal_hint_needs_one_unambiguous_input_family() {

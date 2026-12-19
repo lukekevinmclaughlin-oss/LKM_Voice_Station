@@ -98,6 +98,13 @@ public final class BuddyModel: ObservableObject {
     @Published public var micLevel: Double = 0
     @Published public var ink: [Ink] = []
     @Published public var visible = true
+    @Published public var barPresented = false
+    var showsPointer: Bool {
+        guard visible else { return false }
+        if !barPresented { return true }
+        return (state != .idle && state != .listening) || flight != nil || previewing ||
+            tracePath != nil || bubble?.style == .say || (holdUntil ?? 0) > pose.time
+    }
     @Published public private(set) var burstStart: Double?
     @Published public private(set) var ripple: (point: CGPoint, time: Double)? {
         didSet {}
@@ -230,6 +237,12 @@ public final class BuddyModel: ObservableObject {
     /// `clear`, and Esc: every drawing goes at once.
     public func clearInk() {
         if !ink.isEmpty { ink.removeAll() }
+        // Only a guidance flight owns a hold. Never cancel an input flight
+        // or interfere with the safety gate's pending preview.
+        if holdUntil != nil {
+            flight = nil
+            ripple = nil
+        }
         holdUntil = nil
         tracePath = nil
     }

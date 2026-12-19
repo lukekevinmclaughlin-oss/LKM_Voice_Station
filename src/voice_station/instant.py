@@ -39,6 +39,65 @@ from .commands import MAX_TYPE_CHARS, quote
 from .commands import MAX_OPEN_CHARS as MAX_LINK_CHARS
 from .open_links import instant_link, link_error
 
+# Match the beginning of a user's own question, never a quoted instruction
+# inside "type …". A match can only restrict what a turn may do.
+_GUIDANCE = re.compile(
+    r"^(?:(?:hey|ok|okay|actually|instead|please)[ ,]+){0,3}"
+    r"(?:(?:can|could|would|will) you (?:please )?)?(?:just )?"
+    r"(?:"
+    r"(?:show|tell|explain to) me (?:how|where|which|what to (?:click|press|select))"
+    r"|(?:guide|walk|talk) me through"
+    r"|point (?:out|to|at)"
+    r"|where(?:'s| is| are| do i| can i| should i)"
+    r"|how (?:do i|can i|would i|should i|to)"
+    r"|which (?:button|menu|setting|tab|key|option) (?:do|can|should) i"
+    r"|what (?:do|can|should|would) i (?:click|press|choose|select|do next)"
+    r"|(?:and )?what(?:'s| is) next"
+    r"|explain (?:how|where)"
+    r")\b"
+)
+
+
+_SCREEN_CHANGE = re.compile(
+    r"(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:"
+    r"(?:(?:show|tell) me )?"
+    r"(?:what (?:just |has |has just )?changed|what's changed|what's different|what (?:just )?appeared)"
+    r"(?: (?:on (?:my |the |this )?screen|here|in (?:the |this )?(?:window|app)|since (?:then|a moment ago)))?"
+    r"|compare (?:this|the current) screen (?:with|to) (?:the )?(?:last|previous) (?:screen|one)"
+    r"|(?:tell me )?how much did the (?:number|score|total|count|price|value) "
+    r"(?:change|increase|decrease) (?:since|from) the (?:previous|last) screen"
+    r")[.?!]*"
+)
+
+
+_SCREEN_SEQUENCE = re.compile(
+    r"(?:(?:can|could|would) you )?(?:please )?"
+    r"(?:(?:summarize|summarise|describe|walk me through|show me) (?:the )?(?:last few|recent|last two) screen changes"
+    r"|what (?:just )?happened on (?:my |the |this )?screen"
+    r"|how (?:did|has) (?:my |the |this )?screen (?:change|changed) (?:over time|in the last few seconds))"
+    r"[.?!]*"
+)
+
+
+def asks_for_screen_sequence(text: str) -> bool:
+    if len(text) > 160 or any(c in text.strip() for c in "\r\n"):
+        return False
+    return bool(_SCREEN_SEQUENCE.fullmatch(" ".join(text.casefold().split())))
+
+
+def asks_for_screen_change(text: str) -> bool:
+    """Only direct questions about the recent screen warrant extra images."""
+    if len(text) > 160 or any(c in text.strip() for c in "\r\n"):
+        return False
+    return asks_for_screen_sequence(text) or bool(_SCREEN_CHANGE.fullmatch(" ".join(text.casefold().replace("’", "'").split())))
+
+
+def asks_for_guidance(text: str) -> bool:
+    prefix = " ".join(text[:512].casefold().replace("’", "'").split())
+    return bool(_GUIDANCE.match(prefix)) or asks_for_screen_change(text)
+
+
 REPEAT_WINDOW_S = 15.0
 NOTCH_PX = 120  # one scroll notch: 3 lines of 40 px in screenshot space
 DEFAULT_NOTCHES = 3
@@ -167,7 +226,7 @@ class InstantError(ValueError):
 
 @dataclass(frozen=True)
 class Intent:
-    kind: str  # open | scroll | press | click | type | repeat
+    kind: str  # open | scroll | press | click | type | repeat | clear
     text: str = ""  # open: the name; type: the text
     keys: tuple[str, ...] = ()
     dx: int = 0
@@ -239,6 +298,14 @@ def match(
     if not s:
         return None
     low = s.lower()
+    # Restrict notes to our own overlay. "Clear my notes" can refer to a document.
+    if low.rstrip("?") in {
+        "clear drawings", "clear the drawings", "clear all drawings", "erase all drawings",
+        "clear the pointer", "clear your pointer", "hide the pointer", "hide your pointer",
+        "clear the drawing", "clear your drawings", "clear the overlay", "clear your annotations",
+        "clear your note", "clear your notes", "dismiss your note",
+    }:
+        return Intent("clear")
     # Split the verb on any whitespace run, not just a literal space: pasted
     # or dictated text may carry a tab or nonbreaking space after the verb
     # ("press\tcmd+t"), which must not send the command to the model (#422).
@@ -386,6 +453,8 @@ def plan(intent: Intent, width: int, height: int, pointer: tuple[int, int] | Non
         pointer = None
     x, y = pointer if pointer is not None else (width // 2, height // 2)
     k = intent.kind
+    if k == "clear":
+        return ["clear"]
     if k == "scroll":
         dy = intent.dy
         if intent.pages:

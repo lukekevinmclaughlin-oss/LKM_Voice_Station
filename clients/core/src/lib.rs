@@ -8,6 +8,7 @@
 
 pub mod backend;
 pub mod consent;
+mod desktop;
 pub mod disclosure;
 pub mod fakes;
 pub mod lines;

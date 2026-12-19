@@ -70,6 +70,11 @@ public struct SessionConfig {
     /// Demo model (which never looks at the frame), so the test proves the
     /// brain and the session without recording anything.
     public var blankFrames = false
+#if DEBUG
+    /// The local benchmark uses synthetic frames only. Accept only the
+    /// calibration phrase before sending a transcript to the owned service.
+    public var benchmarkSpeech: ((String) -> Bool)?
+#endif
     /// The model sees its own drawings in the frames (Settings > Drawings,
     /// on by default). Full-screen capture only: Private mode frames never
     /// hold the drawing layer.
@@ -122,6 +127,13 @@ public struct SessionEvents {
     public var frame: (CapturedFrame) -> Void = { _ in }
     public var liveState: (LiveState) -> Void = { _ in }
     public var liveTranscript: (LiveTranscript) -> Void = { _ in }
+    /// Incomplete local captions stay on the Mac and never enter task history.
+    public var localPreview: (String) -> Void = { _ in }
+    /// Incomplete Guide text, never spoken, executed or committed to history.
+    public var localReplyDraft: (String) -> Void = { _ in }
+    public var localWatch: (String?) -> Void = { _ in }
+    public var localSpeechReady: () -> Void = {}
+    public var outputChanged: () -> Void = {}
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
     /// A point or ink line was shown on the overlay.
@@ -145,6 +157,12 @@ public final class ClientSession {
     /// Pill timeout, copied from `config` so Settings can change it on the
     /// session that is already open.
     public var confirmCountdown: Double
+    /// Optional minimum spacing between desktop actions. Never sleep on the input queue.
+    public var actionInterval: TimeInterval = 0
+    private var lastAction: TimeInterval?
+    private var pacing = false
+    public var onEmergencyStop: (() -> Void)?
+    public var onTakeover: (() -> Void)?
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
     public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
@@ -179,7 +197,8 @@ public final class ClientSession {
     }
     var capturer: ScreenCapturer?
     var tap: UserInputTap?
-    var history: FrameHistory
+    let dispatchFrames: DispatchFrames
+    private var captureEpoch = UUID()
     var frames: [UInt32: Mapping] = [:]
     var latest: Mapping?
     /// Runs dry-run commands. Internal so tests can read what it recorded.
@@ -210,6 +229,81 @@ public final class ClientSession {
     let work = DispatchQueue(label: "voice_station.exec")
     let axWork = DispatchQueue(label: "voice_station.ax")
     public private(set) var live: LiveState?
+    private var localRoute: LocalLive?
+    private var draftTaskID: String?
+    private func endReplyDraft() {
+        guard draftTaskID != nil else { return }
+        draftTaskID = nil
+        events.localReplyDraft("")
+    }
+    var labelPreview = LocalLabelPreview()
+
+    /// Only shared, already redacted frames can be offered for text matching.
+    /// The output is ink on this Mac, never a tool call or an input event.
+    func previewLabel(_ text: String) {
+        guard let route = localRoute, live?.provider == route.rawValue, !closed, !stopped,
+              let overlay, overlay.model.confirm == nil, !overlay.model.previewing,
+              config.captureEnabled, !config.blankFrames, framesHeld == nil else { labelPreview.cancel(); return }
+        labelPreview.update(text, now: clock.now())
+    }
+
+    public func dismissLocalPreview() { labelPreview.cancel() }
+
+    private var hasWatchSource: Bool {
+#if DEBUG
+        if config.benchmarkSpeech != nil && config.ownerToken != nil && config.targetApp == nil
+            && !config.captureEnabled && !config.inputTap { return true }
+#endif
+        return config.captureEnabled && !config.blankFrames
+    }
+
+    /// An explicit local visual notification is inert, even if the label
+    /// contains words that happen to name an action.
+    private func localWatchRequest(_ text: String) -> Bool {
+        let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if labelPreview.watching {
+            labelPreview.cancel()
+            if ["stop watching", "cancel watch", "stop watching the screen"].contains(words) { return true }
+        }
+        guard let route = localRoute, live?.provider == route.rawValue, config.mode == .guide,
+              hasWatchSource, !closed, !stopped, !planning, !inputUnfinished,
+              framesHeld == nil, lastCaptureFailure == nil, let overlay, overlay.model.confirm == nil,
+              !overlay.model.previewing, let name = LocalLabelPreview.watchTarget(text) else { return false }
+        labelPreview.watch(name, now: clock.now()) { [weak self] outcome in
+            guard let self else { return }
+            self.events.localWatch(nil)
+            guard !self.closed, !self.stopped, self.localRoute == route else { return }
+            switch outcome {
+            case .found: self.say("I can see “\(name)” now.")
+            case .expired: self.say("I didn’t spot “\(name)” in 45 seconds.")
+            case .cancelled: break
+            }
+        }
+        events.localWatch(name)
+        return true
+    }
+
+    func offerLabelFrame(_ frame: CapturedFrame) {
+        guard localRoute != nil, overlay != nil else { return }
+        let map = frame.mapping
+        labelPreview.offer(frame, now: clock.now) { [weak self] rect in
+            guard let self, self.localRoute != nil, !self.closed, !self.stopped,
+                  self.framesHeld == nil, self.lastCaptureFailure == nil,
+                  let model = self.overlay?.model, model.confirm == nil, !model.previewing else { return nil }
+            if self.config.isPrivate && self.capturer?.bound == nil { return nil }
+            let clip = self.inkClip(map)
+            if let clip, !clip.contains(where: { $0.contains(CGPoint(x: rect.midX, y: rect.midY)) }) { return nil }
+            return (model, .init(shape: "highlight", rect: rect, color: Theme.Palette.canopy,
+                                 until: BuddyModel.now + 1.65, clip: clip, fade: 0.35))
+        }
+    }
+    private var dictation: LocalDictation?
+    private var localMuted = false
+    private var echoUntil: TimeInterval = 0
+    private var replyDetector = LocalUtterance(fast: true)
+    public var headphoneOutput: LocalOutput?
+    var currentOutput: () -> LocalOutput? = LocalOutput.current
+    var playbackActive: Bool { (speaker as? LocalReplySpeaker)?.isSpeaking == true }
     /// Whether the app's microphone is capturing right now (push to talk
     /// held, or Live on). The app owns the microphone, so it answers; nil
     /// counts Live alone. Read on the main thread, where brain events land.
@@ -263,7 +357,7 @@ public final class ClientSession {
         simulation.targetApp = config.targetApp  // element commands check the target even in dry-run
         simulation.allowSelfTarget = config.allowSelfTarget
         connection = BrainConnection(url: config.brainURL)
-        history = FrameHistory(staleMs: config.staleMs)
+        dispatchFrames = DispatchFrames(staleMs: config.staleMs)
         let browser: () -> URL? = { [weak self] in
             guard let self, let target = self.config.targetApp else { return nil }
             let bound = self.capturer?.bound
@@ -303,6 +397,7 @@ public final class ClientSession {
     /// Esc twice still stops everything.
     func escapePressed() {
         stopSpeaking()
+        dismissLocalPreview()
         overlay?.model.clearInk()
         overlay?.drawing.store.clear(byUser: true)
     }
@@ -368,6 +463,7 @@ public final class ClientSession {
 
     public func close() {
         closed = true
+        finishLocalLive()
         stopped = true
         stopSessionMicrophone(flush: false)
         continuousMicActive = false
@@ -381,6 +477,7 @@ public final class ClientSession {
         appObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
         appObservers.removeAll()
         capturing = true  // no more retries
+        captureEpoch = UUID()
         capturer?.stop()
         // Electron apps and browsers asked for their accessibility tree go
         // back as they were: here, not on a capture restart inside the session.
@@ -454,10 +551,17 @@ public final class ClientSession {
     /// the numbering: the brain refuses a frame whose seq is not above the
     /// last one it has.
     func newCapturer() -> ScreenCapturer {
+        let epoch = UUID()
+        captureEpoch = epoch
+        if lastFrameSeq > 0 {
+            dispatchFrames.suspend()
+            dismissLocalPreview()
+        }
         let c = ScreenCapturer(options: configCapture(), clock: clock) { [weak self] f in
             DispatchQueue.main.async {
-                self?.noteScreenFrame()
-                self?.sendFrame(f)
+                guard let self, self.captureEpoch == epoch, !self.closed else { return }
+                self.noteScreenFrame()
+                self.sendFrame(f)
             }
         }
         c.seq = max(c.seq, lastFrameSeq)
@@ -467,12 +571,19 @@ public final class ClientSession {
     func startCapture() {
         let c = newCapturer()
         c.onLog = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
-        c.onHold = { [weak self] why, since in
-            DispatchQueue.main.async { self?.heldFrames(why, since: since) }
-        }
-        c.onError = { [weak self] e in
+        c.onHold = { [weak self, weak c] why, since in
             DispatchQueue.main.async {
+                guard let self, let c, self.capturer === c, !self.closed else { return }
+                self.heldFrames(why, since: since)
+            }
+        }
+        c.onError = { [weak self, weak c] e in
+            DispatchQueue.main.async {
+                guard let c, self?.capturer === c, self?.closed == false else { return }
+                self?.dispatchFrames.suspend()
+                self?.endReplyDraft()
                 self?.events.log(e)
+                self?.dismissLocalPreview()
                 if e.contains("target app exited") { self?.capturing = false }
                 if e == ScreenCapturer.needsAccessibility {
                     self?.overlay?.model.showError("Allow Accessibility to share the screen")
@@ -565,9 +676,17 @@ public final class ClientSession {
 
     /// `replay: true` (History's replay) asks the brain to start it as a
     /// model task: the title may be model text, so it is never remembered.
-    public func sendText(_ text: String, replay: Bool = false) {
+    public func sendText(_ text: String, replay: Bool = false, steer: Bool = false) {
+        if localRoute != nil {
+            endReplyDraft()
+            dictation?.reset()
+            stopSpeaking()
+            if !replay && !steer && localWatchRequest(text) { return }
+            if labelPreview.watching { labelPreview.cancel() }
+            previewLabel(replay ? "" : text)
+        }
         resumeInput()
-        send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil))
+        send(EventType.inputTextAppend, InputTextAppend(text: text, replay: replay ? true : nil, steer: steer && !replay ? true : nil))
     }
 
     public func sendAudio(_ chunk: Data, seq: UInt32) {
@@ -858,8 +977,10 @@ public final class ClientSession {
     public func taskAction(_ type: String, id: String) { send(type, ["task_id": id]) }
 
     /// Planner context from the local memory ("" clears it on the brain).
-    public func setMemory(_ text: String) {
-        send(EventType.memorySet, ["text": text.prefixScalars(WireLimits.memoryChars)])  // the brain refuses longer
+    public func setMemory(_ text: String, instructions: String? = nil) {
+        var payload = ["text": text.prefixScalars(WireLimits.memoryChars)]
+        if let instructions { payload["instructions"] = instructions.prefixScalars(WireLimits.memoryChars) }
+        send(EventType.memorySet, payload)
     }
 
     /// Ask the brain to type `text` into the focused field. It runs as a
@@ -897,18 +1018,137 @@ public final class ClientSession {
 
     /// Start the always-on live session (voice + screen). Audio then goes to
     /// the live model continuously via `sendAudio`; no `endAudio` needed.
-    public func startLive(provider: String? = nil) {
+    public func startLive(provider: String? = nil, responsive: Bool = false) {
+        if let provider, let route = LocalLive(rawValue: provider) {
+            guard BrainLaunch.localEndpoint(config.brainURL.absoluteString) != nil, config.ownerToken != nil else {
+                events.liveState(LiveState(on: false, provider: provider, fps: nil,
+                                           error: "Local Live requires the built-in service on this Mac."))
+                return
+            }
+            localRoute = route
+            if route == .device, let recognizer = config.onDeviceSpeech {
+                let input = LocalDictation(recognizer, locale: config.speechLocale, fast: responsive)
+                input.prepared = { [weak self, weak input] in
+                    guard let self, self.dictation === input, self.live?.provider == route.rawValue,
+                          !self.localMuted, !self.closed, !self.stopped else { return }
+                    self.events.localSpeechReady()
+                }
+                input.abandonPreview = { [weak self, weak input] in
+                    guard let self, self.dictation === input else { return }
+                    self.dismissLocalPreview()
+                }
+                input.preview = { [weak self, weak input] text in
+                    guard let self, self.dictation === input, !self.closed else { return }
+                    if !text.isEmpty { self.endReplyDraft() }
+                    self.events.localPreview(text)
+                    if !self.localMuted, !text.isEmpty { self.previewLabel(text) }
+                    // Stop outstanding actions on the first recognized word of
+                    // a correction. Only a final transcript may issue a task.
+                    if !self.localMuted, self.live?.provider == route.rawValue, self.acceptsTakeover,
+                       self.overlay?.model.confirm == nil, text.contains(where: { $0.isLetter || $0.isNumber }) {
+                        self.halt(nack: .userInput, keepingDictation: true)
+                    }
+                }
+                input.transcript = { [weak self, weak input] text in
+                    guard let self, self.dictation === input, self.live?.provider == route.rawValue,
+                          !self.localMuted, !self.closed, !self.stopped else { return }
+                    self.stopSpeaking()
+#if DEBUG
+                    if let accepts = self.config.benchmarkSpeech, !accepts(text) { return }
+#endif
+                    if self.localWatchRequest(text) { return }
+                    self.resumeInput()
+                    self.previewLabel(text)
+                    self.send(EventType.inputTextAppend, InputTextAppend(text: text, spoken: true))
+                }
+                input.problem = { [weak self, weak input] message in
+                    guard let self, self.dictation === input else { return }
+                    self.stopLive()
+                    self.events.liveState(LiveState(on: false, provider: provider, fps: nil, error: message))
+                }
+                dictation = input
+            } else if route == .device {
+                localRoute = nil
+                events.liveState(LiveState(on: false, provider: provider, fps: nil,
+                                           error: "Choose a speech model in Settings → Voice."))
+                return
+            }
+        }
         stopped = false
         tap?.resetKillSwitch()
-        send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive))
+        send(EventType.liveStart, LiveStart(provider: provider, speak: speakLive, responsive: responsive ? true : nil))
+    }
+
+    /// Called only on the main queue. A local mic never falls through to
+    /// sendAudio while the ownership or Live response is still pending.
+    public func localLiveAudio(_ chunk: Data, seq: UInt32) {
+        guard let route = localRoute, live?.provider == route.rawValue, !localMuted, !closed, !stopped else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if playbackActive { echoUntil = now + 0.30 }
+        if let output = headphoneOutput, currentOutput() != output {
+            headphoneOutput = nil
+            // Flush the partial utterance on both speech paths. Otherwise
+            // words from two different routes can become a single request.
+            muteLocalLive(true)
+            muteLocalLive(false)
+            events.outputChanged()
+            return
+        }
+        if now < echoUntil {
+            // Speaker playback is suppressed unless the user has identified
+            // the current output as headphones for this session.
+            guard headphoneOutput != nil else { return }
+            if overlay?.model.confirm != nil { return }
+            _ = replyDetector.append(chunk)
+            if replyDetector.recording {
+                stopSpeaking()
+                echoUntil = 0
+                replyDetector = LocalUtterance(fast: true)
+            }
+        }
+        switch route {
+        case .device: dictation?.feed(chunk)
+        case .planner: sendAudio(chunk, seq: seq)
+        }
+    }
+
+    public func muteLocalLive(_ muted: Bool) {
+        guard localRoute != nil else { return }
+        localMuted = muted
+        if muted {
+            dismissLocalPreview()
+            dictation?.reset()
+            replyDetector = LocalUtterance(fast: true)
+        } else { dictation?.prepare() }
+        var update = SessionConfigUpdate()
+        update.live_muted = muted
+        send(EventType.sessionConfig, update)
+    }
+
+    private func finishLocalLive() {
+        guard localRoute != nil else { return }
+        endReplyDraft()
+        dismissLocalPreview()
+        dictation?.reset()
+        dictation = nil
+        replyDetector = LocalUtterance(fast: true)
+        headphoneOutput = nil
+        localMuted = false
+        localRoute = nil
+        echoUntil = 0
+        stopSpeaking()
     }
 
     public func stopLive() {
+        finishLocalLive()
         send(EventType.liveStop, [String: String]())
         voice.flush()
     }
 
     func answerAX(_ q: AXQuery) {
+#if DEBUG
+        if config.benchmarkSpeech != nil { return }
+#endif
         // A session with a target app answers about that target only (in
         // Private mode, the process the capture is bound to); the query's own
         // `app` is ignored.
@@ -962,6 +1202,16 @@ public final class ClientSession {
         return NSBitmapImageRep(cgImage: img).representation(using: .jpeg, properties: [.compressionFactor: 0.7])
     }
 
+#if DEBUG
+    public func benchmarkFrame(_ jpeg: Data, width: Int, height: Int) {
+        guard config.benchmarkSpeech != nil, config.mode == .guide, !config.captureEnabled,
+              !config.inputTap, config.ownerToken != nil, config.targetApp == nil, !closed else { return }
+        let display = DisplayGeometry(id: 1, x: 0, y: 0, widthPt: Double(width), heightPt: Double(height), scale: 1)
+        sendFrame(CapturedFrame(jpeg: jpeg, seq: lastFrameSeq &+ 1, ts: clock.now(),
+                                width: width, height: height, display: display))
+    }
+#endif
+
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
         lastCaptureFailure = nil
@@ -971,11 +1221,12 @@ public final class ClientSession {
         if framesHeld != nil { heldFrames(nil, since: 0) }
         connection.send(media: MediaFrame(kind: .jpeg, ts: f.ts, seq: f.seq, payload: f.jpeg))
         send(EventType.mediaFrameMeta, f.meta)
-        history.record(seq: f.seq, ts: f.ts, changedRect: f.changedRect)
+        dispatchFrames.record(f)
         frames[f.seq] = f.mapping
         if frames.count > 64, let oldest = frames.keys.min() { frames[oldest] = nil }
         latest = f.mapping
         events.frame(f)
+        offerLabelFrame(f)
         refreshElements(seq: f.seq, mapping: f.mapping)
     }
 
@@ -1088,6 +1339,11 @@ public final class ClientSession {
     }
 
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
+        if why != nil {
+            dispatchFrames.suspend()
+            endReplyDraft()
+            dismissLocalPreview()
+        }
         framesHeld = why.map { ($0, since) }
         if let why {
             events.log("frames held for \(Int(clock.now() - since)) s: \(why.rawValue)")
@@ -1100,6 +1356,9 @@ public final class ClientSession {
     }
 
     func publishState(force: Bool = false) {
+#if DEBUG
+        if config.benchmarkSpeech != nil { return }
+#endif
         guard mayTalk else { return }
         let front = Apps.frontmost
         let p = Displays.pointer
@@ -1210,6 +1469,11 @@ public final class ClientSession {
             if let s = try? env.payload(SayEvent.self) { say(s.text) }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
+                if localRoute != nil {
+                    if t.state == "active" && labelPreview.watching { labelPreview.cancel() }
+                    if t.state == "active", !stopped, !takeoverPending, !closed { draftTaskID = t.task_id }
+                    else if draftTaskID == t.task_id { endReplyDraft() }
+                }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 events.task(t)
             }
@@ -1217,7 +1481,19 @@ public final class ClientSession {
             if let q = try? env.payload(AXQuery.self) { answerAX(q) }
         case EventType.liveState:
             if let l = try? env.payload(LiveState.self) {
+                if l.on, l.tokens != nil {
+                    if live != nil { events.liveState(l) }
+                    return
+                }
+                if l.on, let route = localRoute, l.provider != route.rawValue {
+                    stopLive()
+                    events.liveState(LiveState(on: false, provider: nil, fps: nil,
+                                               error: "Local Live could not verify the selected model."))
+                    return
+                }
+                if !l.on { finishLocalLive() }
                 live = l.on ? l : nil
+                if l.on && !localMuted { dictation?.prepare() }
                 if !l.on { voice.flush() }
                 if listenMode == .live { syncContinuousMicrophone() }
                 overlay?.model.set(state: l.on && config.sendsMicrophone ? .listening : .idle)
@@ -1242,6 +1518,13 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
+                if t.role == "agent", t.final == false, localRoute != nil || live == nil {
+                    guard draftTaskID != nil, let route = localRoute, live?.provider == route.rawValue,
+                          framesHeld == nil, !closed, !stopped, !takeoverPending else { return }
+                    events.localReplyDraft(String(t.text.prefix(240)))
+                    return
+                }
+                if localRoute == .planner, !localMuted, t.role == "user", t.final == true { previewLabel(t.text) }
                 if t.role == "user" { overlay?.model.transcript(t.text) } else { overlay?.model.say(t.text) }
                 events.liveTranscript(t)
             }
@@ -1300,6 +1583,7 @@ public final class ClientSession {
     }
 
     func confirm(_ r: ConfirmRequest) {
+        dismissLocalPreview()
         if let o = overlay {
             o.model.requestConfirm(id: r.confirm_id, summary: r.summary,
                                    countdown: Self.confirmWait(requested: r.countdown_s, limit: confirmCountdown))
@@ -1327,8 +1611,16 @@ public final class ClientSession {
 
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
+        endReplyDraft()
         overlay?.model.say(text)
-        if live == nil, !stopped { speaker?.speak(text) }
+        if live == nil, !stopped {
+            speaker?.speak(text)
+        } else if localRoute != nil, speakLive, !stopped, let system = speaker as? LocalReplySpeaker {
+            // Suppress the speaker tail and the brief synth startup delay.
+            replyDetector = LocalUtterance(fast: true)
+            echoUntil = ProcessInfo.processInfo.systemUptime + 0.35
+            system.speak(text)
+        }
         events.say(text)
     }
 
@@ -1375,6 +1667,7 @@ public final class ClientSession {
     /// Draw lines go through `runDraw`, which can refuse them.
     func show(_ c: Command, mapping: Mapping?, outcome out: ExecOutcome) {
         guard let mark = Self.mark(for: c, mapping: mapping, area: out.area, at: out.cursor) else { return }
+        dismissLocalPreview()
         events.guide(mark)
         guard let o = overlay else { return }
         let store = o.drawing.store
@@ -1406,6 +1699,7 @@ public final class ClientSession {
     /// (draw_secure_field, draw_limit, draw_paused); the brain only tells the
     /// model, the run goes on.
     func runDraw(_ cmd: WireCommand, _ spec: DrawSpec, mapping: Mapping?, element: (node: AXNode, frame: CGRect)?, ticket: UUID) {
+        dismissLocalPreview()
         func done(_ out: ExecOutcome) { if generation == ticket { finish(cmd, out) } }
         guard let o = overlay else {
             done(ExecOutcome(ok: true, via: "overlay", postedAt: clock.now()))
@@ -1490,7 +1784,19 @@ public final class ClientSession {
 
     /// Run queued commands one at a time; acknowledge each.
     func pump() {
-        guard inFlight == nil, !queue.isEmpty else { return }
+        guard inFlight == nil, !queue.isEmpty, !pacing else { return }
+        let now = ProcessInfo.processInfo.systemUptime
+        if let lastAction, now - lastAction < actionInterval {
+            pacing = true
+            let ticket = generation
+            DispatchQueue.main.asyncAfter(deadline: .now() + actionInterval - (now - lastAction)) { [weak self] in
+                guard let self, self.generation == ticket else { return }
+                self.pacing = false
+                self.pump()
+            }
+            return
+        }
+        lastAction = now
         let cmd = queue.removeFirst()
         inFlight = cmd
         busy = true
@@ -1516,6 +1822,10 @@ public final class ClientSession {
             finish(cmd, ExecOutcome(ok: false, error: "bad_command: \(reason)", via: "none"))
             return
         }
+        if dispatchFrames.rejects(command, seq: cmd.frame_seq, now: clock.now()) {
+            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+            return
+        }
         if command.element != nil {
             runElement(cmd, command, backend: backend, ticket: ticket)
             return
@@ -1524,14 +1834,6 @@ public final class ClientSession {
             // No screen point to act on, so no stale check: the picture is the
             // frame region the model chose, cut by the brain.
             finish(cmd, backend.copyPicture(cmd.image.flatMap { Data(base64Encoded: $0.png) }))
-            return
-        }
-        // inspect posts no input, and the brain cuts its zoom from the turn's
-        // own frame: a screen that changed since is not a reason to fail it
-        // (public #938).
-        let readsItsFrame: Bool = { if case .inspect = command { return true } else { return false } }()
-        if !readsItsFrame, let pt = command.point, history.isStale(seq: cmd.frame_seq, now: clock.now(), point: pt) {
-            finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
             return
         }
         // Never block the serial input queue (and therefore Stop) on a wait.
@@ -1562,6 +1864,13 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            if self.dispatchFrames.rejects(command, seq: cmd.frame_seq, now: self.clock.now()) {
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                }
+                return
+            }
             let out = backend.execute(command, mapping: mapping)
             DispatchQueue.main.async {
                 guard self.generation == ticket else { return }
@@ -1587,6 +1896,13 @@ public final class ClientSession {
         work.async { [weak self] in
             // Stopped while this waited on the queue: post nothing.
             guard let self, self.generation == ticket else { return }
+            if self.dispatchFrames.rejects(command, seq: cmd.frame_seq, now: self.clock.now()) {
+                DispatchQueue.main.async {
+                    guard self.generation == ticket else { return }
+                    self.finish(cmd, ExecOutcome(ok: false, error: "stale_target", via: "none"))
+                }
+                return
+            }
             let out = backend.executeElement(command, node: entry.ref, expected: entry.snapshot, mapping: mapping,
                                              axOnly: cmd.ax_only == true)
             DispatchQueue.main.async {
@@ -1634,10 +1950,13 @@ public final class ClientSession {
     func userInput(_ d: InputArbiter.Decision) {
         switch d {
         case .ignore: return
-        case .interrupt: halt(nack: .userInput)
+        case .interrupt:
+            halt(nack: .userInput)
+            if takeoverPending { onTakeover?() }
         case .killAll:
             halt(nack: .escape)
             stopped = true
+            onEmergencyStop?()
             overlay?.model.set(state: .paused, text: "Stopped")
         }
     }
@@ -1645,16 +1964,26 @@ public final class ClientSession {
     public func userStop() {
         stopped = true
         halt(nack: .escape)
+        onEmergencyStop?()
     }
 
     /// Cancel pending work, release held input, tell the brain.
-    func halt(nack scope: NackScope?) {
+    func halt(nack scope: NackScope?, keepingDictation: Bool = false) {
+        endReplyDraft()
+        if !keepingDictation { dismissLocalPreview() }
         let interruptPlan = scope == .userInput && config.interruptsOnInput && planning && !takeoverPending
         planning = false
         overlay?.model.cancelPreview()  // nothing previewed runs after a stop
         let ids = ([inFlight] + queue.map { Optional($0) }).compactMap { $0?.cmd_id }
         queue.removeAll()
+        pacing = false
+        lastAction = nil
         insertPending = false
+        if scope == .escape { finishLocalLive() }
+        if scope == .userInput, interruptPlan || !ids.isEmpty {
+            if !keepingDictation { dictation?.reset() }
+            stopSpeaking()
+        }
         if scope == .escape {
             voice.flush()
             escapePressed()

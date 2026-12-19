@@ -123,7 +123,7 @@ struct SpeechRecognitionSection: View {
             StationGroupCard(title: "Speech recognition") {
                 StationFieldRow(label: "Understand speech with", help: note, divider: false) {
                     Picker("", selection: $state.speechModel) {
-                        Text("Cloud").tag("")
+                        Text(state.voiceLocal ? "Local Whisper" : (state.usesLocalLive ? "Apple on-device" : "Cloud")).tag("")
                         ForEach(LocalSpeechModel.all.filter { models.state($0.id) == .ready || $0.id == state.speechModel }) {
                             Text($0.name + " (on this Mac)").tag($0.id)
                         }
@@ -136,7 +136,7 @@ struct SpeechRecognitionSection: View {
             StationGroupCard(title: "Models on this Mac") {
                 if models.available {
                     if models.needsRuntime {
-                        Text("On-device speech is not part of this brain. VoiceStation.dmg includes it; for a source install with Python 3.12 or 3.13, run in the Voice Station folder: make app")
+                        Text("Downloaded speech models need the runtime included in VoiceStation.dmg. For a source install with Python 3.12 or 3.13, run make app in the project folder.")
                             .font(T.callout).foregroundStyle(P.ink3).padding(.vertical, 10)
                         Divider().overlay(P.hairline)
                     }
@@ -144,7 +144,7 @@ struct SpeechRecognitionSection: View {
                         row(m, divider: idx < LocalSpeechModel.all.count - 1)
                     }
                 } else {
-                    Text("On-device speech needs Python 3.12 or 3.13. Install Python 3.13, delete the .venv folder in the Voice Station folder, then run: make app")
+                    Text("Downloaded speech models need Python 3.12 or 3.13. Use VoiceStation.dmg or rebuild the app with a supported version.")
                         .font(T.callout).foregroundStyle(P.ink3).padding(.vertical, 12)
                 }
             }
@@ -190,7 +190,10 @@ struct SpeechRecognitionSection: View {
     }
 
     var note: String {
-        state.speechModel.isEmpty
+        if state.usesLocalLive {
+            return "Local Live uses \(state.localSpeechLabel). Apple speech requires a supported language and Speech Recognition permission. Downloaded models also work offline."
+        }
+        return state.speechModel.isEmpty
             ? "Your voice goes to a cloud service. Download a model below (from Hugging Face) to transcribe on this Mac instead, with no key."
             : "Used for the talk keys. Your voice stays on this Mac; the text of what you say still goes to your model. Live mode stays off while a model here is in use, because it streams your voice to its model."
     }

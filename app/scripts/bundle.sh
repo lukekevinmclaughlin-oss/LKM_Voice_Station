@@ -28,7 +28,7 @@ cd "$(dirname "$0")/.."
 
 CONFIG="${VOICE_STATION_CONFIG:-release}"
 SIGN_ID="${VOICE_STATION_SIGN_ID:-}"
-OUT="build"
+OUT="${VOICE_STATION_BUILD_OUT:-build}"
 # A secure timestamp needs a certificate Apple's timestamp server accepts; a local one has none.
 TIMESTAMP="--timestamp"
 SIGN_KC=""

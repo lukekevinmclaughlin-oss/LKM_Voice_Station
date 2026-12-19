@@ -238,15 +238,16 @@ def test_point_snaps_to_the_smallest_element_under_it():
     assert rec.seen == ['point #2 "Go"', "point 60 70"]
 
 
-def test_wire_sink_refuses_acting_lines_in_guide_even_without_the_brain():
+@pytest.mark.parametrize("session_mode, turn_only", [("guide", False), ("drive", True), ("background", True)])
+def test_wire_sink_refuses_acting_lines_in_guide_even_without_the_brain(session_mode, turn_only):
     class S:
-        mode, local = "guide", False
+        mode, local = session_mode, False
 
         def scripted_ok(self, mode):
             return True
 
     sink = WireSink.__new__(WireSink)
-    sink.s, sink.scripted = S(), False
+    sink.s, sink.scripted, sink.guide_only = S(), False, turn_only
     for line in ACTING[:-1]:  # the pointer lane line never reaches a sink
         cmd = parse_line(line, width=W, height=H, elements=table(FIELD))
         res = asyncio.run(sink.execute(cmd, None))
@@ -391,3 +392,122 @@ def test_scripted_planner_may_guide():
 @pytest.mark.parametrize("lines", [parse_all('say "x"\npoint 1 1\ncircle 1 1 1\nclear\n', width=W, height=H)])
 def test_showing_lines_are_not_mutating(lines):
     assert all(c.verb not in MUTATING for c in lines)
+
+
+def test_local_live_how_to_is_one_guidance_turn_and_keeps_background_mode(monkeypatch):
+    """The model attempts to click on both turns. Only the explicit request may click."""
+    planner = FakeProvider(
+        script=['say "Use Search."\npoint 30 20 "Search"\nclick 30 20\n', "click 30 20\ndone\n"]
+    )
+    monkeypatch.setattr("voice_station.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(mode="background") as (ws, s):
+            s.cfg.provider = "local-engine:vision"
+            s.cfg.stt = "off"
+            await send(ws, "ax.elements", **payload(FIELD, SEARCH))
+            await send(ws, "live.start", provider="local-live:device")
+            await until(ws, "live.state", on=True)
+            question = "Could you show me where to search?"
+            await send(ws, "input.text.append", spoken=True, text=question)
+            for verb in ("say", "point"):
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                assert cmd["mode"] == "background" and cmd["line"].startswith(verb + " ")
+                await send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+            await until(ws, "task.updated", state="done")
+            assert s.mode == "background" and not s.acted
+            assert s.history[0][0] == question and "Use Search" in s.history[0][1] and s.history[0][2]
+            await send(ws, "input.text.append", text="Click that field for me")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["mode"] == "background" and cmd["line"].startswith("click ")
+            await send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+            assert "Use Search" in planner.calls[1]["messages"][1].content
+
+    asyncio.run(run())
+
+
+def test_local_live_compares_recent_frames_in_order_without_acting(monkeypatch):
+    planner = FakeProvider(script=['say "A new item appeared."\nclick 10 10\n', 'say "At the top."\n'])
+    monkeypatch.setattr("voice_station.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(mode="background", target=None) as (ws, s):
+            s.cfg.provider = "local-engine:vision"
+            s.cfg.stt = "off"
+            await send(ws, "live.start", provider="local-live:device")
+            await until(ws, "live.state", on=True)
+            # Seven seconds elapsed while the user was speaking. The earlier
+            # screen is still in the ring despite six idle heartbeats.
+            push = s.ring.push
+
+            def received(image, *, seq):
+                if seq == 18:
+                    image.t -= 7
+                return push(image, seq=seq)
+
+            monkeypatch.setattr(s.ring, "push", received)
+            for seq, color in [(18, "black"), *[(i, "red") for i in range(19, 26)]]:
+                await ws.send(frame(seq=seq, color=color))
+                await send(ws, "media.frame.meta", seq=seq, display=7)
+            for question in ("What just changed on my screen?", "Where is the menu?"):
+                await send(ws, "input.text.append", spoken=True, text=question)
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                assert cmd["line"].startswith("say ") and cmd["frame_seq"] == 25
+                await send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+                await until(ws, "task.updated", state="done")
+            assert not s.acted and s.mode == "background"
+            assert [call["images"] for call in planner.calls] == [2, 1]
+            assert "Image 2 is current" in planner.calls[0]["messages"][1].content
+
+    asyncio.run(run())
+
+
+def test_local_live_streams_only_the_answer_and_sees_recent_changes_in_order(monkeypatch):
+    planner = FakeProvider(script=['say "Back to the first color."\n', "say I see it.\n"], chunk=4)
+    monkeypatch.setattr("voice_station.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(mode="background", target=None) as (ws, s):
+            s.cfg.provider = "local-engine:vision"
+            s.cfg.stt = "off"
+            await send(ws, "live.start", provider="local-live:device")
+            await until(ws, "live.state", on=True)
+            for seq, color in enumerate(("black", "red", "red", "black"), 18):
+                await ws.send(frame(seq=seq, color=color))
+                await send(ws, "media.frame.meta", seq=seq, display=7)
+            for question in ("Walk me through the last few screen changes.", "What changed?"):
+                await send(ws, "input.text.append", text=question)
+                draft = await until(ws, "live.transcript", role="agent", final=False)
+                assert draft["text"] in ("Back to the first color." if question.startswith("Walk") else "I see it.")
+                cmd = (await until(ws, "computer.commands"))["cmds"][0]
+                assert cmd["line"].startswith("say ") and cmd["frame_seq"] == 21
+                await send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+                await until(ws, "task.updated", state="done")
+            assert not s.acted
+            assert [call["images"] for call in planner.calls] == [3, 2]
+            assert "image 3 is current" in planner.calls[0]["messages"][1].content
+            assert "Image 2 is current" in planner.calls[1]["messages"][1].content
+
+    asyncio.run(run())
+
+
+def test_guide_draft_excludes_actions_escapes_and_already_completed_lines():
+    from voice_station.server.dispatch import guide_draft
+
+    assert guide_draft('say "Hello') == "Hello"
+    assert guide_draft('answer "Hello') == "Hello"
+    assert guide_draft("say Hello") == "Hello"
+    for text in ('click 12 34', 'type "hello', 'say "ends"', 'say "hello\\nworld', 'say ok\nclick 1 1',
+                 'say "answer" then click', 'note "something', 'say \x00hidden', 'say ' + 'x'*241):
+        assert not guide_draft(text)
+
+
+def test_local_live_prompt_preserves_platform_language_coordinates_and_mode():
+    regular = system_prompt(guide=True, platform="macos")
+    live = system_prompt(guide=True, platform="macos", live_guide=True)
+    assert len(live) < len(regular) * 0.5 and "Never act" in live
+    assert "erase @id" in live
+    no_ink = system_prompt("norm1000", guide=True, platform="windows", live_guide=True, draw=False, language="fr")
+    assert "Windows" in no_ink and "French" in no_ink and "1000" in no_ink
+    assert "erase @id" not in no_ink
+    assert system_prompt(guide=False, live_guide=True) == system_prompt(guide=False)

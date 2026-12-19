@@ -5,13 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "voice-station"
 version = "0.3.0"
-description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, with an experimental Windows CLI"
+description = "Open-source, model-agnostic voice-and-screen computer-use agent for macOS, Windows and Linux"
 readme = "README.md"
 requires-python = ">=3.11"
 authors = [{ name = "LKM" }]
 classifiers = [
   "Operating System :: MacOS :: MacOS X",
   "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
   "Programming Language :: Python :: 3",
 ]
 # Exact pins on purpose: this tool injects input into your computer, so the
@@ -75,6 +76,7 @@ dependencies = [
 [project.optional-dependencies]
 # Live microphone input. Not needed for --voice-file.
 voice = ["sounddevice==0.5.6"]
+desktop = ["PySide6-Essentials==6.12.1", "sounddevice==0.5.6"]
 # On-device speech-to-text (audio/local_speech.py), about 121 MB. Not in the
 # default dependencies: VoiceStation.dmg's brain ships with these pins (hashed in
 # scripts/brain-lock.txt) and install.sh adds them on Python 3.12 or 3.13.
@@ -99,6 +101,7 @@ dev = ["pytest==9.2.0", "iniconfig==2.3.1", "packaging==26.4", "pluggy==1.7.0", 
 
 [project.scripts]
 voice-station = "voice_station.cli:main"
+voice-station-desktop = "voice_station.desktop:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

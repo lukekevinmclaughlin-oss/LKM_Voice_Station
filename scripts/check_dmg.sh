@@ -55,10 +55,10 @@ LEAKS="$(grep -r -l -a -F -e "$ROOT" "$APP" 2>/dev/null | head -5 || true)"
 RUNTIME="$APP/Contents/Resources/brain/python"
 OWN_PKG=""
 OWN_DIST=""
-for d in "$RUNTIME"/lib/python3*/site-packages/voice-station; do [ -d "$d" ] && OWN_PKG="$d"; done
-for d in "$RUNTIME"/lib/python3*/site-packages/voice-station-*.dist-info; do [ -d "$d" ] && OWN_DIST="$d"; done
-[ -n "$OWN_PKG" ] || fail "no brain package (site-packages/voice-station) inside the app"
-[ -n "$OWN_DIST" ] || fail "no voice-station dist-info in the app's site-packages"
+for d in "$RUNTIME"/lib/python3*/site-packages/voice_station; do [ -d "$d" ] && OWN_PKG="$d"; done
+for d in "$RUNTIME"/lib/python3*/site-packages/voice_station-*.dist-info; do [ -d "$d" ] && OWN_DIST="$d"; done
+[ -n "$OWN_PKG" ] || fail "no brain package (site-packages/voice_station) inside the app"
+[ -n "$OWN_DIST" ] || fail "no voice_station dist-info in the app's site-packages"
 LEAKS="$({
   find "$APP" -path "$RUNTIME" -prune -o -type f -exec grep -l -a -F -e "$HOME" -e "$HOME_P" {} +
   grep -r -l -a -F -e "$HOME" -e "$HOME_P" "$OWN_PKG" "$OWN_DIST"

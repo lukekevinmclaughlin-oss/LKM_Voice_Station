@@ -89,14 +89,14 @@ enum DrawMetrics {
                                          pointer: pointer, in: bounds, margin: 8, topInset: 8)
     }
 
-    /// The close button of a drawing: its top-right corner.
+    /// The dismiss button sits at the upper left of a drawing.
     static func closeRect(for item: DrawItem) -> CGRect {
         let p = item.place
         let corner: CGPoint
         switch item.spec.shape {
         case .arrow, .line: corner = p.points.first ?? p.anchor
-        case .step, .label, .text: corner = CGPoint(x: p.anchor.x + 14, y: p.anchor.y - 14)
-        default: corner = CGPoint(x: p.rect.maxX, y: p.rect.minY)
+        case .step, .label, .text: corner = CGPoint(x: p.anchor.x - 14, y: p.anchor.y - 14)
+        default: corner = CGPoint(x: p.rect.minX, y: p.rect.minY)
         }
         return CGRect(x: corner.x - close / 2, y: corner.y - close / 2, width: close, height: close)
     }

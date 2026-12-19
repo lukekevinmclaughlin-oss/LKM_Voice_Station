@@ -22,12 +22,31 @@ extension AppState {
                 return "\(conn.name) · \(mid)"
             }
             return mid
-        case .localModel(_, let name):
-            if let loaded = localEngine.loaded {
+        case .localModel(let id, let name):
+            if let loaded = localEngine.loaded, loaded.model.id == id {
                 return "Local (\(loaded.engineLabel)) · \(loaded.model.displayName)"
             }
             return "Local · \(name) (not loaded)"
         }
+    }
+
+    var directModelID: String? {
+        if case .localModel(let id, _) = activePlanner { return id }
+        return nil
+    }
+
+    var localLoading: Bool {
+        if case .loading = localEngine.state { return true }
+        return false
+    }
+
+    func openModelsFolder() {
+        let dir = URL(fileURLWithPath: localSettings.downloadDir, isDirectory: true)
+        do {
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true,
+                                                    attributes: [.posixPermissions: 0o700])
+            localLoadError = NSWorkspace.shared.open(dir) ? nil : "Finder could not open the models folder."
+        } catch { localLoadError = error.localizedDescription }
     }
 
     var activePlannerIsLocal: Bool {
@@ -51,7 +70,7 @@ extension AppState {
             let key = conn.keyless ? nil : KeychainStore.read(account: conn.keychainAccount)
             return conn.brainLaunch(modelId: mid, apiKey: key).env
         case .localModel:
-            guard let loaded = localEngine.loaded else { return [:] }
+            guard let loaded = localEngine.loaded, loaded.model.id == directModelID else { return [:] }
             localEngine.touchActivity()
             return loaded.brainLaunch.env
         }
@@ -69,6 +88,9 @@ extension AppState {
             AppState.keyPresence.clear()
         }
         if let idx = connections.firstIndex(where: { $0.id == connection.id }) {
+            if live, case .connection(let id, _) = activePlanner, id == connection.id {
+                endLive(notify: true)
+            }
             connections[idx] = connection
         } else {
             connections.append(connection)
@@ -100,7 +122,9 @@ extension AppState {
         ProviderClient.fetchModels(connection: conn, apiKey: key) { [weak self] result in
             guard let self else { return }
             self.refreshingConnectionIDs.remove(id)
-            guard let idx = self.connections.firstIndex(where: { $0.id == id }) else { return }
+            guard let idx = self.connections.firstIndex(where: { $0.id == id }),
+                  self.connections[idx].baseUrl == conn.baseUrl,
+                  self.connections[idx].effectiveKind == conn.effectiveKind else { return }
             switch result {
             case .success(var models):
                 // Enrich context/vision metadata from models.dev cache if enabled
@@ -220,30 +244,33 @@ extension AppState {
     /// Spawn `llama-server` or Apple Silicon MLX for `entry` on loopback and switch Voice Station's planner to it.
     func loadAndUseLocalModel(_ entry: LocalModelEntry) {
         localLoadError = nil
+        let previous = activePlanner
         localEngine.load(model: entry, settings: localSettings) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let loaded):
+                guard self.activePlanner == previous else { self.localEngine.unload(); return }
                 self.providerPickedForMe = false
                 self.activePlanner = .localModel(modelID: loaded.model.id, displayName: loaded.model.displayName)
                 self.localLoadError = nil
-                self.brainSettingsChanged()
-                if self.session == nil && self.disclosureAccepted {
+                if self.live { self.endLive(notify: true) }
+                if self.onboarded && self.session == nil && self.disclosureAccepted {
                     self.connect()
+                } else {
+                    self.brainSettingsChanged()
                 }
             case .failure(let err):
+                if case LocalEngineSupervisor.EngineError.cancelled = err { return }
                 self.localLoadError = err.localizedDescription
             }
         }
     }
 
-    /// Stop the running local inference server. If Voice Station was pointing at it, revert activePlanner to `.builtin`.
+    /// Keep the local choice after unloading. Never silently switch to a saved cloud provider.
     func unloadLocalModel() {
         localEngine.unload()
-        if case .localModel = activePlanner {
-            activePlanner = .builtin
-            brainSettingsChanged()
-        }
+        localLoadError = nil
+        if directModelID != nil { closeLocalSession() }
     }
 
     // MARK: - Finder Folder Pickers

@@ -99,3 +99,52 @@ private func makeSparseFile(at url: URL, sizeBytes: UInt64) throws {
     #expect(HuggingFaceClient.normalizeRepoID("https://huggingface.co/bartowski/Qwen2.5-7B-Instruct-GGUF/tree/main") == "bartowski/Qwen2.5-7B-Instruct-GGUF")
     #expect(HuggingFaceClient.normalizeRepoID("invalid") == nil)
 }
+
+@Test func localLibraryPairsQuantizedSplitsOnlyWithMatchingParentProjector() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("vs-models-\(UUID().uuidString)")
+    let repo = root.appendingPathComponent("Example-VL-UD-GGUF")
+    let quant = repo.appendingPathComponent("UD-Q5_K_XL")
+    try fm.createDirectory(at: quant, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let settings = LocalRuntimeSettings(downloadDir: root.path,
+        disabledSources: LocalModelSource.allCases.map(\.rawValue))
+    let mb: UInt64 = 1024 * 1024
+    try makeSparseFile(at: repo.appendingPathComponent("mmproj-BF16.gguf"), sizeBytes: 11 * mb)
+    let name = "Example-VL-UD-Q5_K_XL"
+    try makeSparseFile(at: quant.appendingPathComponent("\(name)-00001-of-00002.gguf"), sizeBytes: 29 * mb)
+    try makeSparseFile(at: quant.appendingPathComponent("\(name)-other.gguf"), sizeBytes: 19 * mb)
+    let first = LocalModelScanner.scan(settings: settings)
+    #expect(first.models.count == 1)
+    #expect(first.models.first?.displayName == "\(name)-other")
+    try makeSparseFile(at: quant.appendingPathComponent("\(name)-00002-of-00002.gguf"), sizeBytes: 20 * mb)
+    try makeSparseFile(at: quant.appendingPathComponent("Unrelated-Q5.gguf"), sizeBytes: 12 * mb)
+    let scan = LocalModelScanner.scan(settings: settings)
+    let model = try #require(scan.models.first { $0.displayName == name })
+    #expect(model.isVision && model.mmprojPath?.hasSuffix("/mmproj-BF16.gguf") == true)
+    #expect(model.sizeBytes == 60 * mb)
+    #expect(scan.models.first { $0.displayName == "Unrelated-Q5" }?.isVision == false)
+    try makeSparseFile(at: repo.appendingPathComponent("mmproj-F16.gguf"), sizeBytes: 12 * mb)
+    let ambiguous = LocalModelScanner.scan(settings: settings).models.filter { $0.isVision }
+    #expect(ambiguous.isEmpty)
+}
+
+@Test func localLibrarySkipsIncompleteIndexedMLXAndResolvesLinkedWeights() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let model = root.appendingPathComponent("Vision-4bit")
+    try fm.createDirectory(at: model, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let settings = LocalRuntimeSettings(downloadDir: root.path, disabledSources: LocalModelSource.allCases.map(\.rawValue))
+    for file in ["config.json", "tokenizer.json"] {
+        try Data("{}".utf8).write(to: model.appendingPathComponent(file))
+    }
+    let index = #"{"weight_map":{"one":"a.safetensors","two":"b.safetensors"}}"#
+    try Data(index.utf8).write(to: model.appendingPathComponent("model.safetensors.index.json"))
+    try makeSparseFile(at: model.appendingPathComponent("a.safetensors"), sizeBytes: 28 * 1024 * 1024)
+    #expect(LocalModelScanner.scan(settings: settings).models.isEmpty)
+    let blob = root.appendingPathComponent("blob")
+    try makeSparseFile(at: blob, sizeBytes: 2 * 1024 * 1024)
+    try fm.createSymbolicLink(at: model.appendingPathComponent("b.safetensors"), withDestinationURL: blob)
+    #expect(LocalModelScanner.scan(settings: settings).models.first?.sizeBytes == 30 * 1024 * 1024)
+}

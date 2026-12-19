@@ -33,11 +33,6 @@ enum OnboardingRender {
         }
     }
 
-    /// Fake accounts for the agent page: no CLI runs while rendering.
-    static func accounts(_ signedIn: [AgentCLI]) -> [AgentCLI: AgentAccount] {
-        Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, signedIn.contains($0) ? .signedIn : .missing) })
-    }
-
     /// A fake installer state: `ready` installed, `downloading` at `progress`.
     nonisolated static func speech(ready: [String] = [], downloading: String? = nil, progress: Double = 0) -> SpeechInstall {
         var s = SpeechInstall()
@@ -47,23 +42,17 @@ enum OnboardingRender {
     }
 
     static let shots: [Shot] = [
-        Shot(name: "1-agent", step: .agent) { s in
-            s.agentAccounts = accounts([.codex, .claude, .antigravity])
-            s.chatgptSignIn = .chatgpt
-        },
-        Shot(name: "1-agent-chatgpt", step: .agent) { s in
-            s.agentAccounts = accounts([.codex, .claude])
-            s.chatgptSignIn = .chatgpt
-            s.provider = ChatGPTPlan.providerName
-            s.model = "default"
+        Shot(name: "1-agent", step: .agent, manualOpen: false),
+        Shot(name: "1-agent-local", step: .agent, manualOpen: false) { s in
+            let model = LocalModelEntry(id: "gguf:example", displayName: "Example-VL-7B-Q4_K_M",
+                                        path: "Example-VL-7B-Q4_K_M.gguf", folderPath: "Models",
+                                        format: .gguf, source: .downloads, sizeBytes: 4_900_000_000,
+                                        quantization: "Q4_K_M", isVision: true, mmprojPath: "mmproj.gguf")
+            s.localScan = .init(models: [model])
         },
         Shot(name: "1-agent-manual", step: .agent, keyCheck: .done(.refused)) { s in
-            s.agentAccounts = accounts([])
             s.provider = "Anthropic"
             s.model = BrainLaunch.provider(named: "Anthropic").defaultModel
-        },
-        Shot(name: "1-agent-checking", step: .agent) { s in
-            s.agentAccounts = Dictionary(uniqueKeysWithValues: AgentCLI.allCases.map { ($0, AgentAccount.checking) })
         },
         Shot(name: "1-share", step: .share),
         Shot(name: "1-share-private", step: .share) { s in s.captureMode = .app; s.privateApp = "Safari" },
@@ -71,6 +60,10 @@ enum OnboardingRender {
         Shot(name: "2-permissions-none", step: .permissions, grants: [false, false, false]),
         Shot(name: "2-permissions-all", step: .permissions, grants: [true, true, true]),
         Shot(name: "3-voice", step: .voice),
+        Shot(name: "3-voice-local", step: .voice) { s in
+            s.activePlanner = .localModel(modelID: "gguf:example", displayName: "Example-VL-7B-Q4_K_M")
+            s.preferredInput = .live
+        },
         Shot(name: "3-voice-downloading", step: .voice,
              speech: speech(ready: ["whisper:small"], downloading: LocalSpeechModel.defaultID, progress: 0.68)),
         Shot(name: "3-voice-ready", step: .voice, speech: speech(ready: [LocalSpeechModel.defaultID])) { s in
@@ -89,7 +82,7 @@ enum OnboardingRender {
         s.provider = "OpenAI"
         s.model = "gpt-6-luna"
         s.chatgptSignIn = .missing
-        s.agentAccounts = accounts([])
+        s.localScan = .init()
         s.speechModel = ""
         s.captureMode = .screen
         s.privateApp = ""

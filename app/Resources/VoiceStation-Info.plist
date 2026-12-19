@@ -35,9 +35,9 @@
 	<key>NSScreenCaptureUsageDescription</key>
 	<string>Voice Station looks at your screen so it can see what you ask about and check its own work.</string>
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Voice Station listens while you hold the talk key so you can ask for things with your voice.</string>
+	<string>Voice Station listens while you hold the talk key or turn on Live or hands-free voice. Mute or stop to close the microphone.</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
-	<string>When your speech setting cannot transcribe a push to talk, Voice Station uses Apple's speech recognition on this Mac. Nothing is sent for it.</string>
+	<string>Voice Station uses on-device recognition for Local Live and as a backup for push to talk. Apple speech processing stays on this Mac.</string>
 	<key>NSAppleEventsUsageDescription</key>
 	<string>Voice Station uses Apple Events to control apps on your Mac when you ask it to.</string>
 	<key>NSAccessibilityUsageDescription</key>

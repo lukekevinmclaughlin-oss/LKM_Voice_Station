@@ -1,0 +1,260 @@
+import CoreAudio
+import Foundation
+import VoiceStationCore
+
+/// Both routes use the already selected screen planner. Only the second
+/// sends audio to the app's local Python process.
+public enum LocalLive: String {
+    case device = "local-live:device"
+    case planner = "local-live:planner"
+}
+
+/// Endpoint detection for Apple's on-device recognizer. MicStreamer supplies
+/// 24 kHz mono PCM16, normally 40 ms per callback. Keep a little sound before
+/// the first syllable. Discard overlong speech until the next pause instead
+/// of splitting a spoken instruction into two independent commands.
+struct LocalUtterance {
+    private var buffer = Data()
+    private var noise = -62.0
+    // Estimate a sustained voice peak and the level before it. Some Mac
+    // inputs sit ABOVE -45 dBFS at idle, so the usual start threshold alone
+    // would leave a recognized phrase waiting forever for a pause.
+    private var previousEnergy = -100.0
+    private var voicePeak = -100.0
+    private var onsetLevels: [Double] = []
+    private var roomLevel = -100.0
+    private var voiced = 0
+    private var quiet = 0
+    private(set) var recording = false
+    var leadIn: Data { buffer }
+    var exceededLimit: Bool { overflow }
+    private var overflow = false
+    private let pause: Int
+    private static let ms = 48
+
+    init(fast: Bool) { pause = (fast ? 320 : 520) * Self.ms }
+
+    enum Result: Equatable { case waiting, speech(Data), tooLong }
+
+    mutating func append(_ chunk: Data) -> Result {
+        guard !chunk.isEmpty, chunk.count.isMultiple(of: 2) else { return .waiting }
+        let energy = chunk.withUnsafeBytes { bytes in
+            var sum = 0.0
+            for i in stride(from: 0, to: bytes.count, by: 2) {
+                let v = Double(Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i, as: Int16.self))) / 32768
+                sum += v * v
+            }
+            return 10 * log10(max(1e-10, sum / Double(bytes.count / 2)))
+        }
+        let threshold = max(-45, noise + 11)
+        if !recording && voiced == 0 {
+            roomLevel = -100
+            onsetLevels.removeAll(keepingCapacity: true)
+            voicePeak = -100
+            previousEnergy = -100
+        }
+        // A noisy room can trigger the detector before speech starts. Use
+        // the lower half of the first few buffers to avoid learning either
+        // a single click or the muted first buffer as the room level.
+        if onsetLevels.count < 7 {
+            onsetLevels.append(energy)
+            if onsetLevels.count == 7 {
+                let baseline = onsetLevels.sorted()[2]
+                if baseline < -30 { roomLevel = baseline }
+            }
+        }
+        // Require two adjacent buffers for a peak and an 8 dB drop to
+        // consider a pause. A quiet room keeps the normal threshold.
+        voicePeak = max(voicePeak, min(previousEnergy, energy))
+        previousEnergy = energy
+        let idle = min(-30, voicePeak - 8, roomLevel + 8)
+        let loud = energy > (recording ? max(threshold, idle) : threshold)
+        if !overflow { buffer.append(chunk) }
+        if !recording {
+            if !loud { noise += 0.08 * (max(-70, energy) - noise) }
+            voiced = loud ? voiced + chunk.count : 0
+            if buffer.count > 300 * Self.ms { buffer.removeFirst(buffer.count - 300 * Self.ms) }
+            recording = voiced >= 90 * Self.ms
+            return .waiting
+        }
+        if buffer.count > 30_000 * Self.ms { overflow = true; buffer.removeAll() }
+        quiet = loud ? 0 : quiet + chunk.count
+        guard quiet >= pause else { return .waiting }
+        defer {
+            // After a loud-room endpoint, learn the background so it
+            // cannot immediately open another recording on its own.
+            if idle > threshold { noise = min(-43, energy) }
+            buffer = Data()
+            recording = false
+            overflow = false
+            quiet = 0
+            voiced = 0
+        }
+        return overflow ? .tooLong : .speech(buffer)
+    }
+}
+
+/// Accessed on the main queue. Every end, mute, typed correction or takeover
+/// invalidates pending results, including callbacks already inside Speech.
+final class LocalDictation {
+    private let recognizer: OnDeviceRecognizer
+    private let locale: Locale
+    private let fast: Bool
+    private var detector: LocalUtterance
+    private var work: Task<Void, Never>?
+    private var revision = 0
+    private var ready = false
+    private var stream: LocalSpeechStream?
+    private var endBuffer: Data?
+    private var lastPartial = ""
+    var prepared: () -> Void = {}
+    var abandonPreview: () -> Void = {}
+    var preview: (String) -> Void = { _ in }
+    var transcript: (String) -> Void = { _ in }
+    var problem: (String) -> Void = { _ in }
+
+    init(_ recognizer: OnDeviceRecognizer, locale: Locale, fast: Bool) {
+        self.recognizer = recognizer
+        self.locale = locale
+        self.fast = fast
+        detector = LocalUtterance(fast: fast)
+    }
+
+    func reset() {
+        discardRecognition()
+        detector = LocalUtterance(fast: fast)
+    }
+
+    private func discardRecognition(submitting: Bool = false) {
+        revision &+= 1
+        work?.cancel()
+        work = nil
+        let pending = stream
+        stream = nil
+        endBuffer = nil
+        pending?.cancel()
+        if !lastPartial.isEmpty {
+            lastPartial = ""
+            if !submitting { abandonPreview() }
+            preview("")
+        }
+    }
+
+    func prepare() {
+        guard !ready, work == nil else { return }
+        let token = revision
+        work = Task { @MainActor [weak self, recognizer, locale] in
+            let supported = recognizer.supportsOnDevice(locale)
+            let granted = supported ? await recognizer.authorize() : false
+            guard let self, self.revision == token else { return }
+            self.work = nil
+            self.ready = granted
+            if granted { self.prepared() }
+            else {
+                self.problem(supported
+                    ? "Allow Speech Recognition in System Settings or select a speech model in Settings → Voice."
+                    : "On-device speech is unavailable for this language. Choose a speech model in Settings → Voice.")
+            }
+        }
+    }
+
+    func feed(_ chunk: Data) {
+        guard ready else { prepare(); return }
+        let wasRecording = detector.recording
+        let result = detector.append(chunk)
+        if detector.recording && !wasRecording {
+            discardRecognition()
+            let token = revision
+            stream = (recognizer as? StreamingOnDeviceRecognizer)?.stream(locale: locale) { [weak self] result in
+                guard let self, self.revision == token, self.stream != nil else { return }
+                self.receive(result)
+            }
+            stream?.append(detector.leadIn)
+        } else if detector.exceededLimit || result == .tooLong {
+            if stream != nil { discardRecognition() }
+        } else if wasRecording {
+            stream?.append(chunk)
+        }
+        switch result {
+        case .waiting: return
+        case .tooLong:
+            reset()
+            problem("Please pause between requests. Local Live heard over 30 seconds without a pause.")
+        case .speech(let pcm):
+            guard let stream else { recognizeBuffer(pcm); return }
+            endBuffer = pcm
+            let token = revision
+            // A stalled Speech callback must not leave the bar stuck on a
+            // tentative caption. Retry the complete recording on device.
+            work = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                guard !Task.isCancelled, let self, self.revision == token, let pcm = self.endBuffer else { return }
+                self.recognizeBuffer(pcm)
+            }
+            stream.finish()
+        }
+    }
+
+    private func receive(_ result: LocalSpeechResult) {
+        switch result {
+        case .partial(let text):
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !words.isEmpty, words != lastPartial else { return }
+            lastPartial = words
+            preview(words)
+        case .final(let text) where endBuffer != nil:
+            let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            discardRecognition(submitting: !words.isEmpty)
+            if !words.isEmpty { transcript(words) }
+        case .final, .failed:
+            // Speech can finish early (for instance during an internal
+            // pause). Never execute a fragment. Wait for the full recording.
+            if let pcm = endBuffer { recognizeBuffer(pcm) }
+            else { discardRecognition() }
+        }
+    }
+
+    private func recognizeBuffer(_ pcm: Data) {
+        discardRecognition()
+        let token = revision
+        work = Task { @MainActor [weak self, recognizer, locale] in
+            do {
+                try Task.checkCancellation()
+                let result = try await recognizer.transcribe(pcm, locale: locale)
+                guard let self, self.revision == token else { return }
+                self.work = nil
+                let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !text.isEmpty { self.transcript(text) }
+            } catch {
+                guard let self, self.revision == token else { return }
+                self.work = nil
+                if error as? OnDeviceSpeechError == .nothingHeard || (error as NSError).code == 1110 { return }
+                self.problem("On-device recognition failed. Check your language or pick a speech model in Settings → Voice.")
+            }
+        }
+    }
+}
+
+/// A wired headset can share a device ID with the built-in speakers.
+/// Include the selected data source when the output device reports one.
+public struct LocalOutput: Equatable {
+    let device: AudioDeviceID
+    let source: UInt32?
+
+    public static func current() -> LocalOutput? {
+        var address = AudioObjectPropertyAddress(mSelector: kAudioHardwarePropertyDefaultOutputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
+        var device = AudioDeviceID(0)
+        var size = UInt32(MemoryLayout.size(ofValue: device))
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &address, 0, nil,
+                                         &size, &device) == noErr, device != kAudioObjectUnknown else { return nil }
+        address.mSelector = kAudioDevicePropertyDataSource
+        address.mScope = kAudioDevicePropertyScopeOutput
+        var source: UInt32 = 0
+        if AudioObjectHasProperty(device, &address) {
+            guard AudioObjectGetPropertyData(device, &address, 0, nil, &size, &source) == noErr else { return nil }
+            return LocalOutput(device: device, source: source)
+        }
+        return LocalOutput(device: device, source: nil)
+    }
+}

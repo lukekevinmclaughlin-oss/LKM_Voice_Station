@@ -25,15 +25,16 @@ from typing import Any
 
 from PIL import Image, ImageChops
 
-from .. import draw
+from .. import draw, instant
 from ..audio.utterance import is_stop
-from ..commands import POINTER, VERB_ALIASES, Command, Rejected, parse_line
+from ..commands import GUIDE_VERBS, POINTER, VERB_ALIASES, Command, Rejected, parse_line
 from ..decide.base import Question
 from ..types import Frame, ToolSpec
 from .base import PER_MINUTE, LiveBackend, LiveEvent, Usage
 from .resolve import Found, Resolver
 
 LIVE_PROMPT = f"""You are Voice Station, a voice and screen assistant on the user's {"Windows PC" if sys.platform == "win32" else "Mac"}. You hear the user live and see their screen as a video (about one frame per second; the newest frame is the current screen).
+For how-to and where-to questions, explain and point or draw. Wait for an explicit request to operate the computer.
 
 Act with tools as soon as the request is clear, even mid-sentence; harmless steps need no permission. Keep spoken replies to a few words and never read out coordinates.
 
@@ -251,6 +252,8 @@ def act_failed(status: str) -> bool:
 
 
 class LiveAgent:
+    guidance_only: bool = False
+
     def __init__(
         self,
         session,
@@ -316,7 +319,10 @@ class LiveAgent:
 
     # ---------------------------------------------------------------- lifecycle
     async def start(self) -> None:
-        await self.backend.connect(LIVE_PROMPT, TOOLS)
+        prompt = LIVE_PROMPT
+        if getattr(self.s, "instructions", ""):
+            prompt += "\n" + self.s.preference_hint()
+        await self.backend.connect(prompt, TOOLS)
         self.metrics.started_t = self.s.clock.now()
         self.loops = [
             asyncio.create_task(self._events()),
@@ -344,6 +350,35 @@ class LiveAgent:
         for t in cancelled:
             t.cancel()
         return cancelled
+
+    async def steer(self, text: str) -> None:
+        """Interrupt the previous turn without losing the live model's screen and conversation."""
+        if is_stop(text):
+            await self._spoken_stop()
+            return
+        self.heard_stop = True
+        if self.s.turn_busy() or self.tasks:
+            await self.s.stop()
+        if self.closed or self.s.live is not self or self.s.guard_tripped():
+            return
+        self.guidance_only = instant.asks_for_guidance(text)
+        self.agent_text = ""
+        self.playing_until = NOT_PLAYING
+        self.last_voice_t = self.s.clock.now()
+        await self.s.emit("live.activity", who="agent", active=False, interrupted=True)
+        self.heard_stop = False
+        # The provider must not block processing a physical Stop or a takeover.
+        task = asyncio.create_task(self._send_instruction(text))
+        self.tasks.add(task)
+        task.add_done_callback(self.tasks.discard)
+
+    async def _send_instruction(self, text: str) -> None:
+        try:
+            async with asyncio.timeout(5):
+                await self.backend.send_text(text)
+        except Exception:
+            self.heard_stop = True
+            await self.s.emit("error", code="live_input", message="Couldn't deliver the instruction. Try again.")
 
     def feed_audio(self, pcm: bytes) -> None:
         """Client mic PCM16 24 kHz. Never blocks the receive loop."""
@@ -487,9 +522,11 @@ class LiveAgent:
                     task.cancel()
         elif ev.kind == "transcript_in":
             self.user_text = (self.user_text + ev.text) if not ev.final else ev.text
+            if self.user_text.strip():
+                self.guidance_only = instant.asks_for_guidance(self.user_text)
             self.trace.append({"t": round(s.clock.now(), 3), "user": self.user_text[-200:]})
             await s.emit("live.transcript", role="user", text=self.user_text[-400:], final=ev.final)
-            if ev.final and self.duplex and is_stop(ev.text):
+            if ev.final and is_stop(ev.text):
                 await self._spoken_stop()
         elif ev.kind == "transcript_out":
             if self.heard_stop:
@@ -506,8 +543,8 @@ class LiveAgent:
             self.trace.append({"t": round(s.clock.now(), 3), "vad": "start" if ev.active else "end"})
             if ev.active:
                 self.user_text = ""
+                self.heard_stop = False
                 if self.duplex:
-                    self.heard_stop = False
                     await self._barge_in()
             await s.emit("live.activity", who="user", active=ev.active)
         elif ev.kind == "interrupted":
@@ -523,6 +560,15 @@ class LiveAgent:
             self.agent_text = ""
         elif ev.kind == "usage" and ev.usage:
             self.metrics.usage.add(ev.usage)
+            if getattr(s, "live", None) is self:
+                await s.emit(
+                    "live.state",
+                    on=True,
+                    provider=self.backend.name,
+                    fps=self.backend.max_fps,
+                    tokens=self.metrics.usage.total(),
+                    frames=self.metrics.frames_sent,
+                )
         elif ev.kind == "error":
             self.metrics.errors.append(ev.text[:200])
 
@@ -698,6 +744,10 @@ class LiveAgent:
                     resolved, err = await self._resolve_line(line.strip())
                     if err:
                         return {"ok": False, "done": done, "error": err}
+                    if self.guidance_only:
+                        command = parse_line(resolved)
+                        if not isinstance(command, Command) or command.verb not in GUIDE_VERBS:
+                            return {"ok": False, "done": done, "error": "Guidance requested. Point or explain only."}
                     out = await self.s.live_act([resolved])
                     status = out[-1] if out else "no result"
                     done.append(status)
@@ -764,6 +814,8 @@ class LiveAgent:
 
     async def tool_task(self, op: str = "status", text: str = "") -> dict:
         s = self.s
+        if self.guidance_only and op in {"delegate", "add"}:
+            return {"ok": False, "error": "Guidance requested. Explain without starting a task."}
         if op == "delegate":
             if not text.strip():
                 return {"ok": False, "error": "delegate needs text"}
@@ -796,7 +848,9 @@ class LiveAgent:
             await asyncio.gather(job, return_exceptions=True)
         d = self.s.describe(self.s.tasks.get(task_id))
         note = (d.get("notes") or [""])[-1]
-        await self.backend.send_text(f"[Voice Station note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500])
+        await self.backend.send_text(
+            f"[Voice Station note] Delegated task #{task_id} ended ({d['state']}): {note}"[:500]
+        )
 
     # ----------------------------------------------------------------- report
     def summary(self) -> dict[str, Any]:

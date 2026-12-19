@@ -92,7 +92,8 @@ enum Connect {
             if m.kind == "point", let o = overlay {
                 DispatchQueue.main.asyncAfter(deadline: .now() + 1.6) {
                     let tip = o.model.pose.tip
-                    let labels = o.model.ink.filter { $0.shape == "label" }.compactMap(\.text)
+                    let labels = o.drawing.store.items.filter { $0.spec.shape == .label }.compactMap(\.spec.text)
+                        + o.model.ink.filter { $0.shape == "label" }.compactMap(\.text)
                     log("overlay landed at \(f(tip.x)),\(f(tip.y)) labels \(labels)")
                 }
             }

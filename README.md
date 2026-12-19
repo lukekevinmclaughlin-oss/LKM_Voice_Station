@@ -2,8 +2,8 @@
 
 Voice Station is a hands-free voice and screen agent for desktop apps. Say the wake phrase
 ("Hey Voice Station" by default) and a request, and it plans and carries out the steps on
-your screen, in any app, with the model you choose: OpenAI, Anthropic, Google Gemini,
-OpenRouter, DeepSeek, or a local model (Ollama, LM Studio, vLLM, any OpenAI-compatible server).
+your screen with the model you choose. On macOS, use a local GGUF or MLX model, a saved
+API connection, a compatible server or a built-in provider.
 
 It is built to be embedded. A host app (AI-Station-Alpha, OmniHub, Origin, Training-Station)
 starts a private brain on an ephemeral port, drives the native macOS client over a
@@ -31,6 +31,130 @@ make test           # Python and Swift tests
 ```
 
 Brain only: `make brain-only`, then `.venv/bin/voice-station --help`.
+
+## Choose your model on Mac
+
+Setup skips desktop account discovery. The ChatGPT plan remains available by explicit
+selection in **Settings → Cloud & accounts**. Voice Station does not sign you out elsewhere.
+
+**Local files.** Choose **Local model → Open models folder** during setup. In Finder you
+can also press Shift–Command–G and paste `~/Library/Application Support/Voice Station/models/llm/`.
+Copy a GGUF or a complete MLX folder into that directory. Use one subfolder per model and
+keep every shard of a split model together. For a vision GGUF, include the matching
+`mmproj*.gguf` beside the weights or in the matching repository folder above a quantization
+subfolder. MLX needs the configuration, tokenizer and safetensors weights. A text-only
+model cannot read the screen.
+
+Use **Rescan**, select the model, then choose **Load & use**. **Add folder…** scans an existing
+library in place. Voice Station also checks AI Station Alpha's default library. After setup
+these controls live in **Settings → Models & folders**. A local file uses llama.cpp
+(`llama-server`) or an Apple silicon MLX runtime (`mlx-vlm` for vision). These runtimes and model
+weights are separate from the disk image. Ollama is optional. Loading starts a server on
+this Mac. After quitting or unloading, choose **Load & use** to load the saved selection
+again. The app keeps the selection and will not silently move a task to a cloud model.
+
+**Local Live on Mac.** With a local vision model loaded, select **Start Local Live** on
+the running model card. You can also choose **Settings → Voice → Live conversation**
+and click the microphone or press **Command–D** in the bar. **Local Live** shows the
+planner and speech recognizer in use. No hosted realtime key or Ollama app is needed
+for a directly loaded model.
+
+- Apple on-device speech is the default when no separate speech model or Whisper server
+  is selected. Allow Microphone and Speech Recognition when prompted. If the language
+  is unavailable on device, select a downloaded speech model in **Settings → Voice**.
+  Wait for “Preparing speech…” to clear. The bar previews words as you speak.
+  A correction can pause an active Drive task.
+  Only a completed transcript goes to the planner. Muting discards unfinished speech.
+- Pause after each request. The local planner checks the latest permitted screen and uses
+  the same action and confirmation rules as typed tasks. Try **Guide** and ask “Where is
+  the search field?” Then type or say a correction. **Fast** shortens the pause needed
+  to finish an utterance. The planner starts after recognition completes.
+- Ask “Where is Bluebird?” on the practice page. Apple Vision can briefly highlight
+  a single matching label on the next shared frame, even before you finish speaking.
+  The highlight is temporary and cannot move the mouse or activate a control.
+- In **Guide**, type “Watch for Bluebird” or use Apple on-device speech to say
+  “Tell me when Bluebird appears.” Voice Station looks for one unambiguous label
+  on the shared screen for up to 45 seconds. It highlights a match and responds
+  locally. The watch itself never clicks, types or sends a model request. Cancel
+  from the bar menu or say “Stop watching.” A new request also ends the watch.
+- After changing the page, ask “What just changed on the screen?” or “Compare this
+  screen with the previous one.” Local Live can use one different frame from the
+  existing buffer, up to five seconds old when typing or ten seconds when speaking.
+  Screen activity can replace it sooner. A display switch, capture hold or new
+  session rules out earlier frames. Your planner must accept two images.
+- For a longer sequence, ask “Walk me through the last few screen changes.”
+  Local Live can use up to three recent views in time order. Repeated idle frames
+  are skipped. Older views can fall out of the buffer on busy screens. This needs
+  a planner that accepts multiple images.
+- For a numeric comparison, ask “How much did the total increase from the previous
+  screen?” The planner uses the two images without earlier conversation answers.
+  On macOS, if each screen shows a single standalone number, Apple Vision can also
+  supply a second reading of the digits. Check the original values before relying
+  on an answer. Busy screens, OCR errors and model errors can affect results.
+- In **Guide**, the bar can show the first words of the local model’s answer as
+  it writes. A trailing ellipsis marks a draft. Only complete lines can be spoken.
+  The bar menu shows times from task activation to the first words, when available,
+  and the first complete answer. Both exclude speech recognition and speaker startup.
+- **Command–D** mutes or resumes. You can still type while muted. **Stop** ends Live
+  and cancels work. The idle unload timer resumes after Live ends. Leaving the bar
+  minimised can keep the mic active.
+- **Speak replies** uses the system voice. By default the mic ignores playback. Press
+  Escape to interrupt it. With headphones, enable **Talk over replies** in the bar menu
+  or **Settings → Voice** during Local Live. Voice Station trusts your choice of headphones.
+  A detected output change or the end of Live resets the option.
+- Use the app's built-in local service. A saved loopback model server can also use
+  Local Live. A server you configure determines whether it forwards content elsewhere.
+  The service rejects a remote planner, speech recognizer or safety checker for Local Live.
+  The hosted Live picker remains separate.
+
+For a disposable screen, open the [practice page](app/Fixtures/VoiceStation-Practice.html)
+in a browser. In Guide, ask “Where do I search for a project?” Mute and type “Which
+project is about packaging?” The page runs offline and resets on reload.
+
+**Custom APIs.** Choose **Custom API → Add custom server…** in setup or **Settings →
+Cloud & accounts → Add a connection → Custom server** later. Choose the API format,
+supply a base URL including its version path, and enter a key if required. For example,
+use `https://models.example.org/v1` for a Chat Completions server. Remote connections
+require HTTPS. Loopback servers may use HTTP. Keys are saved in the login Keychain.
+
+Choose **Save & fetch models**, select a listed model or type its exact ID, then choose
+**Use model**. An endpoint can work without model discovery. The server must support
+streaming Chat Completions, OpenAI Responses, Anthropic Messages or Gemini Native.
+Choose a model that supports images for screen tasks. A loopback endpoint can power Local Live. Hosted Live
+requires a supported realtime provider. Review the disclosure before sharing any content.
+
+## Floating controls
+
+On Mac, launch `app/build/VoiceStation.app` and finish the setup screens. Choose **Demo**
+for a scripted, offline dry run. Choose **Guide** for explanations and drawings, **Background**
+to work in the chosen app, or **Drive** for foreground control after granting permission.
+Use a provider with screen support for real work. Screen recording, microphone and input
+permissions are separate. A typed request can run without microphone access.
+
+- Click the menu-bar icon to show or minimise the bar. Fresh installs use **Control–Space**
+  to open it and **Control–Shift–Space** to hold to talk when available. Existing bindings
+  stay in place. Check **Settings → Shortcuts** if macOS already uses a combination.
+- Drag the top rim to snap left, centre or right. Type a request and press Return. Use
+  **Command–D** in the bar or the microphone button to speak. Hover to expand the compact bar.
+- Choose **Settings → Voice** to select Live, one request, a wake phrase or an open microphone.
+  Local Live uses the selected local planner. Hosted Live needs a supported real-time service
+  and API key. Muting Live closes the microphone while screen updates can continue.
+- Ask “Where do I click?” or “Show me how to change the font.” Recognised English
+  questions use guidance for that request and leave your selected mode in place.
+  Choose **Guide** for a whole conversation without desktop input. Say or type
+  “Clear the pointer” or “Clear your drawings” to dismiss the overlay.
+- Type a correction during work. After taking over, press **Continue** to ask the planner
+  to inspect the screen again. Inspect the result of consequential actions before continuing.
+- The **×** minimises the bar. **Stop** ends the task and microphone capture. Press Escape
+  twice within a second for an emergency stop, or use the menu-bar stop item. The screen
+  connection can remain open on Mac. Quit from the menu bar to end the app and its local service.
+- Right-click for task details, history, clearing annotations, control scope and settings.
+  Under **General**, set custom instructions, action speed and Live responsiveness. Optional
+  local time limits apply to Live on this Mac, including muted time. They are separate from
+  provider billing. Halfway review ends Live, preserves the draft and requires a fresh start.
+
+See [Desktop feature coverage](SKYDIVE_PARITY.md) for verification details and platform limits.
+[Windows and Linux setup](clients/README.md#desktop-controls) includes a simulated session.
 
 ## Embedding in a host app
 

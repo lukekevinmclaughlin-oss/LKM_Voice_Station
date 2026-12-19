@@ -1,0 +1,495 @@
+import Foundation
+import Testing
+@testable import VoiceStationClient
+@testable import VoiceStationCore
+
+@MainActor @Suite struct LocalLiveTests {
+    private let voiced = PCMChunker.littleEndian(Array(repeating: Int16(6000), count: 960))
+    private let silence = Data(count: 1920)
+
+    @Test func chunksIncludeLeadInAndWaitForAPause() {
+        var vad = LocalUtterance(fast: false)
+        for _ in 0..<4 { #expect(vad.append(silence) == .waiting) }
+        for _ in 0..<6 { #expect(vad.append(voiced) == .waiting) }
+        for _ in 0..<12 { #expect(vad.append(silence) == .waiting) }
+        let res = vad.append(silence)
+        guard case .speech(let pcm) = res else { Issue.record("Missing speech"); return }
+        #expect(pcm.count == 23 * 1920)
+        #expect(pcm.starts(with: silence))
+        for _ in 0..<16 { #expect(vad.append(silence) == .waiting) }
+        var fast = LocalUtterance(fast: true)
+        for _ in 0..<3 { _ = fast.append(voiced) }
+        for _ in 0..<7 { #expect(fast.append(silence) == .waiting) }
+        guard case .speech = fast.append(silence) else { Issue.record("Fast endpoint missed"); return }
+    }
+
+    @Test func backgroundAboveTheStartThresholdStillAllowsAPause() {
+        let room = PCMChunker.littleEndian(Array(repeating: Int16(460), count: 960)) // −37 dBFS
+        for fast in [true, false] {
+            var vad = LocalUtterance(fast: fast)
+            for _ in 0..<12 { #expect(vad.append(room) == .waiting) }
+            for _ in 0..<8 { #expect(vad.append(voiced) == .waiting) }
+            for _ in 0..<(fast ? 7 : 12) { #expect(vad.append(room) == .waiting) }
+            guard case .speech = vad.append(room) else { Issue.record("Room noise masked the pause"); return }
+            for _ in 0..<30 { #expect(vad.append(room) == .waiting) }
+            #expect(!vad.recording)
+        }
+    }
+
+    @Test func moderateSpeechInSteadyBackgroundHasAnEndpoint() {
+        var vad = LocalUtterance(fast: false)
+        let background = PCMChunker.littleEndian(Array(repeating: Int16(300), count: 960)) // −41 dBFS
+        let voice = PCMChunker.littleEndian(Array(repeating: Int16(1200), count: 960)) // −29 dBFS
+        for _ in 0..<12 { _ = vad.append(background) }
+        for _ in 0..<6 { _ = vad.append(voice) }
+        for _ in 0..<12 { #expect(vad.append(background) == .waiting) }
+        guard case .speech = vad.append(background) else { Issue.record("Missed end of speech"); return }
+        for _ in 0..<10 { _ = vad.append(background) }
+        #expect(!vad.recording)
+        for _ in 0..<6 { _ = vad.append(voice) }
+        #expect(vad.recording)
+    }
+
+    @Test func isolatedPeakDoesNotCutOffQuietSpeech() {
+        var vad = LocalUtterance(fast: true)
+        let soft = PCMChunker.littleEndian(Array(repeating: Int16(310), count: 960))
+        for _ in 0..<6 { _ = vad.append(soft) }
+        _ = vad.append(voiced)
+        for _ in 0..<12 { #expect(vad.append(soft) == .waiting) }
+        #expect(vad.recording)
+    }
+
+    @Test func rejectsNoiseAndDoesNotSplitLongInstructions() {
+        var vad = LocalUtterance(fast: false)
+        for _ in 0..<2 { _ = vad.append(voiced) }
+        for _ in 0..<20 { #expect(vad.append(silence) == .waiting) }
+        for _ in 0..<751 { #expect(vad.append(voiced) == .waiting) }
+        for _ in 0..<12 { #expect(vad.append(silence) == .waiting) }
+        #expect(vad.append(silence) == .tooLong)
+    }
+
+    func make(_ r: OnDeviceRecognizer, owner: Bool = true) -> ClientSession {
+        var cfg = SessionConfig()
+        cfg.mode = .dryRun
+        cfg.captureEnabled = false
+        cfg.inputTap = false
+        cfg.onDeviceSpeech = r
+        cfg.ownerToken = owner ? "fixture" : nil
+        let s = ClientSession(config: cfg)
+        s.brainVerified = owner
+        return s
+    }
+
+    func phrase(_ s: ClientSession) {
+        for _ in 0..<6 { s.localLiveAudio(voiced, seq: 1) }
+        for _ in 0..<15 { s.localLiveAudio(silence, seq: 2) }
+    }
+
+    func acknowledge(_ s: ClientSession) {
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": "local-live:device"]))
+    }
+
+    @Test func deviceTranscriptsMuteResumeEndAndTypedTurns() async throws {
+        let recognizer = FakeRecognizer()
+        let s = make(recognizer)
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        s.startLive(provider: LocalLive.device.rawValue)
+        phrase(s)
+        #expect(recognizer.heard.isEmpty)
+        acknowledge(s)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        phrase(s)
+        for _ in 0..<100 where sent.count < 2 { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(recognizer.heard.count == 1)
+        #expect(sent.last?.data["spoken"]?.bool == true)
+        #expect(sent.last?.data["text"]?.string == "open safari")
+        s.muteLocalLive(true)
+        #expect(sent.last?.data["live_muted"]?.bool == true)
+        phrase(s)
+        s.sendText("the next one")
+        #expect(sent.last?.data["text"]?.string == "the next one")
+        s.muteLocalLive(false)
+        #expect(sent.last?.data["live_muted"]?.bool == false)
+        phrase(s)
+        s.stopLive()
+        phrase(s)
+        try await Task.sleep(nanoseconds: 40_000_000)
+        #expect(sent.last?.type == EventType.liveStop)
+        #expect(sent.filter { $0.data["spoken"]?.bool == true }.count == 1)
+        s.close()
+    }
+
+    @Test func refusesExternalServiceAndUnsupportedAppleSpeech() async throws {
+        var errors: [String] = []
+        for owner in [false, true] {
+            let r = FakeRecognizer(onDevice: false)
+            let s = make(r, owner: owner)
+            s.events.liveState = { if let e = $0.error { errors.append(e) } }
+            s.startLive(provider: LocalLive.device.rawValue)
+            if owner { acknowledge(s) }
+            try await Task.sleep(nanoseconds: 30_000_000)
+            #expect(r.heard.isEmpty)
+            s.close()
+        }
+        #expect(errors.count == 2)
+        #expect(errors.first?.contains("built-in") == true)
+        #expect(errors.last?.contains("language") == true)
+    }
+}
+
+private final class StreamProbe: LocalSpeechStream {
+    var bytes = Data()
+    var ended = false
+    var cancelled = false
+    let report: (LocalSpeechResult) -> Void
+    init(_ report: @escaping (LocalSpeechResult) -> Void) { self.report = report }
+    func append(_ pcm: Data) { bytes.append(pcm) }
+    func finish() { ended = true }
+    func cancel() { cancelled = true }
+}
+
+private final class StreamingProbe: StreamingOnDeviceRecognizer {
+    var streams: [StreamProbe] = []
+    var buffered: [Data] = []
+    func authorize() async -> Bool { true }
+    func supportsOnDevice(_ locale: Locale) -> Bool { true }
+    func stream(locale: Locale, report: @escaping (LocalSpeechResult) -> Void) -> LocalSpeechStream? {
+        let stream = StreamProbe(report)
+        streams.append(stream)
+        return stream
+    }
+    func transcribe(_ pcm: Data, locale: Locale) async throws -> String {
+        buffered.append(pcm)
+        return "complete recording"
+    }
+}
+
+private final class ReplyProbe: LocalReplySpeaker {
+    let name = "test voice"
+    var isSpeaking = false
+    func speak(_ text: String) { isSpeaking = true }
+    func stop() { isSpeaking = false }
+}
+
+extension LocalLiveTests {
+    private func ready(_ recognizer: StreamingProbe) async throws -> ClientSession {
+        let s = make(recognizer)
+        s.startLive(provider: LocalLive.device.rawValue)
+        acknowledge(s)
+        try await Task.sleep(nanoseconds: 30_000_000)
+        return s
+    }
+
+    @Test func partialResultsPauseActiveInputButNeverBecomeTasks() async throws {
+        let request = AppleOnDeviceSpeech.streamingRequest()
+        #expect(request.requiresOnDeviceRecognition && request.shouldReportPartialResults)
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        defer { s.close() }
+        var sent: [Envelope] = []
+        var previews: [String] = []
+        s.events.localPreview = { previews.append($0) }
+        s.connection.sentTap = { sent.append($0) }
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+        for _ in 0..<4 { s.localLiveAudio(silence, seq: 1) }
+        for _ in 0..<6 { s.localLiveAudio(voiced, seq: 2) }
+        let stream = try #require(r.streams.first)
+        #expect(stream.bytes.count == 10 * voiced.count)
+        #expect(!stream.ended)
+        stream.report(.partial("Actually"))
+        stream.report(.partial("Actually"))
+        stream.report(.partial("Actually the other one"))
+        #expect(previews == ["Actually", "Actually the other one"])
+        #expect(sent.map(\.type) == [EventType.inputNack])
+        #expect(sent.first?.data["scope"]?.string == "user-input")
+        s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Paused"]))
+        for _ in 0..<14 { s.localLiveAudio(silence, seq: 3) }
+        #expect(stream.ended && stream.bytes.count == 23 * voiced.count)
+        #expect(sent.count == 1)
+        stream.report(.final("Actually the other one"))
+        stream.report(.final("duplicate"))
+        #expect(previews.last == "")
+        #expect(sent.count == 2 && sent.last?.data["text"]?.string == "Actually the other one")
+        #expect(sent.last?.data["spoken"]?.bool == true)
+        #expect(r.buffered.isEmpty)
+    }
+
+    @Test func staleFinalAfterMuteTakeoverStopOrTypedCorrectionIsIgnored() async throws {
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        for action in 0..<4 {
+            phrase(s)
+            let stream = try #require(r.streams.last)
+            #expect(stream.ended)
+            switch action {
+            case 0: s.muteLocalLive(true); s.muteLocalLive(false)
+            case 1: s.sendText("I meant the other button")
+            case 2:
+                s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Working"]))
+                s.userInput(.interrupt)
+                s.handle(Envelope(type: EventType.labelUpdated, ts: 0, data: ["label": "Paused"]))
+            default: s.userStop()
+            }
+            #expect(stream.cancelled)
+            stream.report(.final("never send this"))
+        }
+        #expect(sent.filter { $0.type == EventType.inputTextAppend }.count == 1)
+        #expect(!sent.contains { $0.data["spoken"]?.bool == true })
+        s.close()
+    }
+
+    @Test func earlySpeechEndpointRetriesTheEntireRecordingLocally() async throws {
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        defer { s.close() }
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        for _ in 0..<4 { s.localLiveAudio(voiced, seq: 1) }
+        let stream = try #require(r.streams.first)
+        stream.report(.final("send"))
+        #expect(sent.isEmpty)
+        phrase(s)
+        for _ in 0..<100 where sent.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(sent.count == 1 && sent.first?.data["text"]?.string == "complete recording")
+        #expect(r.buffered.first?.count == 23 * voiced.count)
+    }
+
+    @Test func changingSourceOnSameDeviceFlushesPlannerAudioEvenBetweenReplies() {
+        let s = make(StreamingProbe())
+        defer { s.close() }
+        s.startLive(provider: LocalLive.planner.rawValue)
+        s.handle(Envelope(type: EventType.liveState, ts: 0, data: ["on": true, "provider": "local-live:planner"]))
+        s.headphoneOutput = LocalOutput(device: 7, source: 11)
+        s.currentOutput = { LocalOutput(device: 7, source: 21) }
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        s.localLiveAudio(voiced, seq: 1)
+        #expect(s.headphoneOutput == nil)
+        #expect(sent.compactMap { $0.data["live_muted"]?.bool } == [true, false])
+    }
+
+    @Test func playbackRequiresExplicitHeadphonesAndChecksForUnplug() async throws {
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        defer { s.close() }
+        let speaker = ReplyProbe()
+        s.speaker = speaker
+        s.speakLive = true
+        s.currentOutput = { LocalOutput(device: 123, source: nil) }
+        s.say("Here it is")
+        phrase(s)
+        #expect(r.streams.isEmpty && speaker.isSpeaking)
+        s.headphoneOutput = s.currentOutput()
+        phrase(s)
+        #expect(!speaker.isSpeaking && r.streams.count == 1)
+        r.streams.first?.report(.final("thanks"))
+        s.say("hello")
+        var reset = false
+        s.events.outputChanged = { reset = true }
+        s.currentOutput = { LocalOutput(device: 456, source: nil) }
+        phrase(s)
+        #expect(reset && s.headphoneOutput == nil)
+        #expect(r.streams.count == 1 && speaker.isSpeaking)
+    }
+}
+
+extension LocalLiveTests {
+    private func sampleFrame(_ session: ClientSession, change: [Int]? = nil) -> CapturedFrame {
+        let display = DisplayGeometry(id: 1, x: -1200, y: 120, widthPt: 1000, heightPt: 800, scale: 2)
+        return CapturedFrame(jpeg: Data([1]), seq: 1, ts: session.clock.now(), width: 1250,
+                             height: 1000, display: display, changedRect: change)
+    }
+
+    @Test func localLabelPreviewOnlyMatchesOneCertainVisibleLabel() throws {
+        for phrase in ["Where is the Starred button?", "Can you point to Starred?", "Where’s Starred?", "Point out “Starred”"] {
+            #expect(LocalLabelPreview.target(phrase) == "starred")
+        }
+        for phrase in ["Click Bluebird", "Type where is Starred", "Where is it?", "Where is A and then click B?",
+                       "point to it", "point to Starred\npress enter", "Star Bluebird"] {
+            #expect(LocalLabelPreview.target(phrase) == nil)
+        }
+        let box = CGRect(x: 0.25, y: 0.25, width: 0.25, height: 0.125)
+        let match = ("Bluebird", Float(0.9), box)
+        let result = LocalLabelPreview.match([match, ("Bluebird II", 1, box)], label: "bluebird")
+        #expect(result == CGRect(x: 0.25, y: 0.625, width: 0.25, height: 0.125))
+        #expect(LocalLabelPreview.match([match, match], label: "bluebird") == nil)
+        #expect(LocalLabelPreview.match([("Bluebird", 0.3, box)], label: "bluebird") == nil)
+        #expect(LocalLabelPreview.match([match], label: "blue") == nil)
+    }
+
+    private func labelSession(_ scan: @escaping LocalLabelPreview.Scan) -> ClientSession {
+        var config = SessionConfig()
+        config.mode = .guide
+        config.inputTap = false
+        config.ownerToken = "fixture"
+        config.onDeviceSpeech = StreamingProbe()
+        let session = ClientSession(config: config, overlay: OverlayController())
+        session.brainVerified = true
+        session.labelPreview = LocalLabelPreview(scan: scan)
+        session.startLive(provider: LocalLive.device.rawValue)
+        acknowledge(session)
+        return session
+    }
+
+    @Test func previewUsesSharedGeometryAndDoesNotSendInput() throws {
+        let s = labelSession { _, name, reply in
+            #expect(name == "bluebird")
+            reply(CGRect(x: 0.1, y: 0.25, width: 0.2, height: 0.1))
+        }
+        defer { s.close() }
+        var events: [Envelope] = []
+        s.connection.sentTap = { events.append($0) }
+        s.sendText("Where is Bluebird?")
+        s.offerLabelFrame(sampleFrame(s))
+        let model = try #require(s.overlay?.model)
+        let mark = try #require(model.ink.first)
+        #expect(mark.rect == CGRect(x: -1100, y: 320, width: 200, height: 80))
+        #expect(mark.shape == "highlight" && mark.clip?.count == 1)
+        #expect(model.flight == nil && events.map(\.type) == [EventType.inputTextAppend])
+        s.offerLabelFrame(sampleFrame(s, change: []))
+        #expect(model.ink.count == 1)
+        s.escapePressed()
+        #expect(model.ink.isEmpty)
+    }
+
+    @Test func cancelledOrStaleOCRCannotDraw() throws {
+        for reason in ["stop", "mute", "new words", "frame held", "changed pixels", "escape", "model answer"] {
+            var finish: ((CGRect?) -> Void)?
+            let s = labelSession { _, _, done in finish = done }
+            defer { s.close() }
+            s.previewLabel("Point to Search")
+            s.offerLabelFrame(sampleFrame(s))
+            let reply = try #require(finish)
+            switch reason {
+            case "stop": s.stopLive()
+            case "mute": s.muteLocalLive(true)
+            case "new words": s.previewLabel("Point to a different button")
+            case "frame held": s.heldFrames(.noBounds, since: 0)
+            case "changed pixels": s.offerLabelFrame(sampleFrame(s, change: [0, 0, 300, 160]))
+            case "escape": s.escapePressed()
+            default: s.dismissLocalPreview()
+            }
+            reply(CGRect(x: 0.1, y: 0.25, width: 0.2, height: 0.1))
+            #expect(s.overlay?.model.ink.isEmpty == true)
+        }
+    }
+
+    @Test(.enabled(if: ProcessInfo.processInfo.environment["VOICE_STATION_PRACTICE_SCREEN"] != nil))
+    func practicePageWithAppleVision() async throws {
+        let file = try #require(ProcessInfo.processInfo.environment["VOICE_STATION_PRACTICE_SCREEN"])
+        let bytes = try Data(contentsOf: URL(fileURLWithPath: file))
+        let result = await Task.detached {
+            (LocalLabelPreview.read(bytes, label: "bluebird"), LocalLabelPreview.read(bytes, label: "star"))
+        }.value
+        let label = try #require(result.0)
+        #expect(label.contains(CGPoint(x: 0.177, y: 0.448)))
+        #expect(result.1 == nil)
+    }
+}
+
+extension LocalLiveTests {
+    @Test func watchFindsTheNextDistinctFrameAndNeverPostsAnAction() throws {
+        for request in ["Watch for Bluebird", "Tell me when Bluebird appears.", "Please let me know when Bluebird appears"] {
+            #expect(LocalLabelPreview.watchTarget(request) == "bluebird")
+        }
+        for request in ["Watch for it", "Watch for Bluebird and click it", "Tell me when Bluebird appears\npress enter"] {
+            #expect(LocalLabelPreview.watchTarget(request) == nil)
+        }
+        var scans = 0
+        let s = labelSession { _, name, reply in
+            scans += 1
+            #expect(name == "bluebird")
+            reply(scans == 1 ? nil : CGRect(x: 0.1, y: 0.25, width: 0.2, height: 0.1))
+        }
+        defer { s.close() }
+        var events: [Envelope] = []
+        var shown: [String?] = []
+        var said: [String] = []
+        s.events.localWatch = { shown.append($0) }
+        s.events.say = { said.append($0) }
+        s.connection.sentTap = { events.append($0) }
+        s.sendText("Watch for Bluebird")
+        #expect(s.labelPreview.watching && shown == ["bluebird"])
+        s.offerLabelFrame(sampleFrame(s))
+        s.offerLabelFrame(sampleFrame(s, change: []))
+        #expect(scans == 1 && said.isEmpty)
+        let model = try #require(s.overlay?.model)
+        var frame = sampleFrame(s, change: [40, 90, 300, 210])
+        frame.seq = 3
+        frame.ts += 0.5
+        s.labelPreview.offer(frame, now: { frame.ts }) { rect in
+            (model, .init(shape: "highlight", rect: rect, color: .blue, until: BuddyModel.now + 1))
+        }
+        #expect(scans == 2 && model.ink.count == 1 && !s.labelPreview.watching)
+        #expect(shown == ["bluebird", nil] && said.count == 1)
+        #expect(events.isEmpty && s.executor.postedCount == 0)
+    }
+
+    @Test func lateWatchResultsCannotCrossAChangeOrCancellation() {
+        for reason in ["stop", "scope", "hold", "expire", "mute", "replace", "escape", "pixels"] {
+            var pending: ((CGRect?) -> Void)?
+            let s = labelSession { _, _, reply in pending = reply }
+            defer { s.close() }
+            s.sendText("Watch for Bluebird")
+            var frame = sampleFrame(s)
+            s.offerLabelFrame(frame)
+            #expect(pending != nil)
+            switch reason {
+            case "stop": s.sendText("Cancel watch")
+            case "scope":
+                frame.display.id = 7
+                s.offerLabelFrame(frame)
+            case "hold": s.heldFrames(.noBounds, since: 0)
+            case "expire": s.labelPreview.offer(frame, now: { frame.ts + 47 }) { _ in nil }
+            case "mute": s.muteLocalLive(true)
+            case "replace": s.sendText("Which item is selected?")
+            case "escape": s.escapePressed()
+            default: s.offerLabelFrame(sampleFrame(s, change: [0, 0, 300, 160]))
+            }
+            pending?(CGRect(x: 0.1, y: 0.25, width: 0.2, height: 0.1))
+            #expect(s.overlay?.model.ink.isEmpty == true)
+            #expect(s.labelPreview.watching == (reason == "pixels"))
+        }
+    }
+
+    @Test func draftNeverSpeaksOrSurvivesItsTask() {
+        let s = labelSession { _, _, _ in }
+        defer { s.close() }
+        var drafts: [String] = []
+        var answers: [String] = []
+        s.events.localReplyDraft = { drafts.append($0) }
+        s.events.say = { answers.append($0) }
+        func task(_ state: String) {
+            s.handle(Envelope(type: EventType.taskUpdated, ts: 0, data: ["task_id": "t1", "state": .string(state), "title": "test"]))
+        }
+        func partial() {
+            s.handle(Envelope(type: EventType.liveTranscript, ts: 0, data: ["role": "agent", "text": "Blue", "final": false]))
+        }
+        partial()
+        task("active")
+        partial()
+        #expect(drafts == ["Blue"] && answers.isEmpty)
+        s.handle(Envelope(type: EventType.say, ts: 0, data: ["text": "Bluebird"]))
+        task("done")
+        partial()
+        #expect(drafts == ["Blue", ""] && answers == ["Bluebird"])
+        task("active")
+        partial()
+        s.sendText("Correction")
+        partial()
+        #expect(drafts == ["Blue", "", "Blue", ""])
+    }
+}
+
+@Test func appleSpeechUsesTheSelectedLanguageForDesktopVocabulary() {
+    let en = Locale(identifier: "en-GB")
+    let stream = AppleOnDeviceSpeech.streamingRequest(locale: en)
+    #expect(stream.requiresOnDeviceRecognition && stream.shouldReportPartialResults)
+    #expect(stream.contextualStrings.contains("menu bar"))
+    #expect(AppleOnDeviceSpeech.request(locale: en).contextualStrings == stream.contextualStrings)
+    let other = AppleOnDeviceSpeech.streamingRequest(locale: Locale(identifier: "de-DE"))
+    #expect(other.contextualStrings.isEmpty && other.requiresOnDeviceRecognition)
+}

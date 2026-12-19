@@ -33,7 +33,6 @@ private func watchState(_ mic: FakeMic) -> AppState {
     let s = AppState(store: store, mic: mic)
     s.keyIsSaved = { _ in false }
     s.chatgptSignIn = .chatgpt
-    s.agentAccounts = [.codex: .signedIn, .claude: .missing, .antigravity: .missing]
     s.speechModel = ""
     s.provider = "OpenAI"
     s.model = "gpt-6-luna"
@@ -346,4 +345,94 @@ private func runOverlayErrorReset(_ state: AppState) {
     mic.emit(Data(repeating: 0, count: 1920))  // nor does the recovery
     #expect(state.overlay.model.state == .waiting && state.overlay.model.confirm != nil)
     state.endLive(notify: false)
+}
+
+@MainActor @Test func barMuteKeepsTheConversationButClosesTheDevice() {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.wire(state.session!)
+    state.toggleVoice()
+    #expect(state.live && state.micOpen)
+    state.toggleVoice()
+    #expect(state.live && state.liveMuted && !state.micOpen)
+    #expect(mic.stops == 1)
+    state.checkMicrophoneAudio()
+    state.toggleVoice()
+    #expect(state.live && state.micOpen && mic.starts == 2)
+    state.session?.userStop()
+    #expect(!state.live && !state.micOpen && mic.stops == 2)
+    #expect(state.liveStarted == nil && state.label == .paused)
+}
+
+@MainActor @Test func barStopDiscardsAnUnfinishedHoldAndCancelsPendingRequests() {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.wire(state.session!)
+    state.preferredInput = .pushToTalk
+    state.toggleVoice()
+    #expect(state.listening && state.micOpen)
+    state.stop()
+    #expect(!state.listening && mic.stops == 1)
+    #expect(state.session?.stopped == true)
+    #expect(state.connectHandsFree == nil)
+}
+
+@MainActor @Test func actionSpeedAppliesToOpenSessionsAndSettingsPersist() {
+    let state = watchState(FakeMic())
+    state.wire(state.session!)
+    state.speed = 0
+    #expect(state.session?.actionInterval == 0.55)
+    state.speed = 1
+    #expect(state.session?.actionInterval == 0)
+    state.instructions = "Use Safari"
+    state.preferredInput = .wakePhrase
+    state.wakePhrase = "Hey Station"
+    state.keepFocus = true
+    let restored = AppState(store: state.defaults)
+    #expect(restored.instructions == "Use Safari")
+    #expect(restored.keepFocus && restored.preferredInput == .wakePhrase && restored.wakePhrase == "Hey Station")
+}
+
+@MainActor @Test func localLiveDoesNotUseTheHostedPickerOrFallBackToAHold() throws {
+    let mic = FakeMic()
+    let s = watchState(mic)
+    s.autoStartBrain = true
+    s.preferredInput = .live
+    s.voiceEngine = .openai
+    s.liveProvider = "openai-realtime:hosted"
+    var api = ProviderConnection.from(preset: try #require(ProviderPreset.named("custom")))
+    api.baseUrl = "http://127.0.0.1:8081/v1"
+    api.keyless = true
+    s.connections = [api]
+    s.activePlanner = .connection(connectionID: api.id, modelID: "my-local-vision")
+    s.consent = Disclosure.Consent(accepted: Set(s.recipients(includeLive: true)))
+    #expect(s.selectedLiveProvider == "local-live:device")
+    #expect(s.keyAccountsForBrain.isEmpty && s.recipients(includeLive: true).isEmpty)
+    #expect(s.replyEngine == .system)
+    #expect(s.brainArguments.suffix(4) == ["--decider", "local", "--stt", "off"])
+    s.toggleVoice()
+    #expect(s.live && !s.listening && mic.starts == 1)
+    s.toggleVoice()
+    #expect(s.live && s.liveMuted && !s.micOpen)
+    s.toggleVoice()
+    #expect(s.live && !s.liveMuted && mic.starts == 2)
+    s.activePlanner = .builtin
+    #expect(!s.live && !s.micOpen && mic.stops == 2)
+    #expect(s.selectedLiveProvider == "openai-realtime:hosted")
+}
+
+@MainActor @Test func localLiveWithAnUnloadedModelOrRemoteBrainNeverOpensTheMic() {
+    let mic = FakeMic()
+    let s = watchState(mic)
+    s.autoStartBrain = true
+    s.activePlanner = .localModel(modelID: "gguf:/offline", displayName: "Local example")
+    #expect(s.selectedLiveProvider == "local-live:device")
+    s.setLive(true)
+    #expect(!s.live && mic.starts == 0 && s.answer?.contains("Load & use") == true)
+    s.speechModel = "whisper:small"
+    #expect(s.selectedLiveProvider == "local-live:planner")
+    #expect(s.localSpeechLabel == "Whisper Small")
+    s.brainURL = "wss://remote.example/v1/session"
+    s.setLive(true)
+    #expect(!s.live && mic.starts == 0 && s.answer?.contains("built-in") == true)
 }

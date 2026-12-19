@@ -100,8 +100,10 @@ public struct BuddyView: View {
                     .opacity(0.55 * (1 - b / 0.6))
                     .position(x: 16, y: 16)
             }
-            // Flat semantic fill with crossfade between accent and status tones.
-            DropShape().fill(Theme.Gradient.color(for: .idle)).opacity(state.usesAccent ? 1 : 0)
+            DropShape().fill(LinearGradient(colors: [Theme.Palette.canopyHi, Theme.Palette.canopy,
+                Theme.Palette.canopyDeep], startPoint: .topLeading, endPoint: .bottomTrailing))
+                .shadow(color: .black.opacity(0.23), radius: 3, y: 1.5)
+                .opacity(state.usesAccent ? 1 : 0)
             DropShape().fill(Theme.Gradient.color(for: state)).opacity(state.usesAccent ? 0 : 1)
             if state == .thinking {
                 ShimmerBand(time: time).frame(width: 28, height: 28).clipped().mask(DropShape())

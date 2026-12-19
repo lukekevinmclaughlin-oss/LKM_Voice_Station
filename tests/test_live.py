@@ -1407,3 +1407,128 @@ def test_live_start_error_hides_proxy_passwords_with_slash_or_at(monkeypatch, ca
     for text in (shown, log):
         assert "InvalidProxy" in text and "127.0.0.1:9" in text
         assert "Pr0xy" not in text and "S3cret" not in text, text
+
+
+def test_typed_live_turn_stays_in_session_and_stop_cancels_pending_delivery():
+    async def run():
+        s, _ = local_session()
+        await s.receive(json.dumps({"type": "memory.set", "data": {"text": "past task", "instructions": "Use Mail"}}))
+        await s.receive(json.dumps({"type": "live.start", "data": {"responsive": True}}))
+        agent = s.live
+        assert "Use Mail" in agent.backend.system and "past task" not in agent.backend.system
+        assert agent.frame_gap() == 1 / agent.backend.max_fps
+        sent = asyncio.Event()
+        cancelled = asyncio.Event()
+
+        async def send(text):
+            assert text == "Put the legend on the right"
+            sent.set()
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+
+        agent.backend.send_text = send
+        try:
+            await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "Put the legend on the right"}}))
+            await asyncio.wait_for(sent.wait(), 1)
+            assert s.live is agent and s.current is None
+            await s.receive(json.dumps({"type": "input.text.append", "data": {"text": "stop"}}))
+            await asyncio.wait_for(cancelled.wait(), 1)
+            assert agent.heard_stop
+            await agent._on_event(LiveEvent("activity", active=True))
+            assert not agent.heard_stop
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_custom_preferences_validate_before_changing_memory():
+    async def run():
+        s, _ = local_session()
+        await s.receive(json.dumps({"type": "memory.set", "data": {"text": "remember", "instructions": "Use Mail"}}))
+        for bad in [7, "x" * 2001, None]:
+            with pytest.raises(ValueError, match="custom instructions"):
+                await s.receive(json.dumps({"type": "memory.set", "data": {"text": "", "instructions": bad}}))
+        assert s.memory == "remember" and "Use Mail" in s.preference_hint()
+        await s.receive(json.dumps({"type": "memory.set", "data": {"text": "", "instructions": ""}}))
+        assert not s.preference_hint() and not s.memory
+
+    asyncio.run(run())
+
+
+def test_takeover_keeps_only_the_user_goal_for_one_explicit_correction():
+    async def run():
+        s, _ = local_session()
+        task = s.tasks.add("Prepare a bar chart", activate=True)
+        s.current = task.id
+        assert s.active_goal() is None
+        s.user_tasks.add(task.id)
+        await s.receive(json.dumps({"type": "computer.input.nack", "data": {"scope": "user-input"}}))
+        assert not s.current
+        s.start = AsyncMock()
+        correction = {"type": "input.text.append", "data": {"text": "Use blue", "steer": True}}
+        await s.receive(json.dumps(correction))
+        s.start.assert_awaited_once_with("Use blue", user=True, interrupted="Prepare a bar chart", spoken=False)
+        assert s.interrupted_goal is None
+        for flag in ("spoken", "replay"):
+            with pytest.raises(ValueError):
+                await s.receive(json.dumps({"type": "input.text.append", "data": {**correction["data"], flag: True}}))
+        assert s.start.await_count == 1
+
+    asyncio.run(run())
+
+
+def test_live_usage_updates_are_session_totals_and_contain_no_screen_or_prompt():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        s.emit = AsyncMock()
+        try:
+            for n in (10, 12):
+                await s.live._on_event(LiveEvent("usage", usage=Usage(in_audio=n, out_text=3)))
+            arguments = s.emit.await_args.kwargs
+            assert arguments["tokens"] == 28 and arguments["on"]
+            assert set(arguments) == {"tokens", "on", "provider", "fps", "frames"}
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_push_to_talk_correction_uses_interrupted_user_goal_once():
+    async def run():
+        s, _ = local_session()
+        s.start = AsyncMock()
+        s.interrupted_goal = (s.clock.now(), "Prepare a chart")
+        await s.heard("Make that blue")
+        s.start.assert_awaited_once_with("Make that blue", user=True, interrupted="Prepare a chart", spoken=False)
+        s.start.reset_mock()
+        await s.heard("Find the invoice")
+        s.start.assert_awaited_once_with("Find the invoice", user=True)
+
+    asyncio.run(run())
+
+
+def test_live_guidance_restricts_act_and_delegation_until_new_request():
+    async def run():
+        s, _ = local_session()
+        await s.live_start()
+        a = s.live
+        try:
+            await a.steer("How do I rename this?")
+            assert not (await a.tool_act(["press cmd+x"]))["ok"]
+            assert not (await a.tool_task("delegate", "Rename it"))["ok"]
+            assert (await a.tool_draw(['circle @"Search button" 30']))["ok"]
+            assert not s.acted
+            await a._on_event(LiveEvent("transcript_in", text="Rename it please", final=True))
+            assert not a.guidance_only
+            await a._on_event(LiveEvent("activity", active=True))
+            await a._on_event(LiveEvent("transcript_in", text="Where do "))
+            await a._on_event(LiveEvent("transcript_in", text="I click?"))
+            assert not (await a.tool_task("add", "Click the button"))["ok"]
+        finally:
+            await s.live_stop()
+
+    asyncio.run(run())
