@@ -583,8 +583,10 @@ class SessionBrain(Brain):
             view = self._prepared_image(current)
             self._overview = view is not current
             response = (
-                "Use one say line. Name visible changes in 15 words. Describe filters, never infer deletions or clicks."
+                "For a filtered list, name the remaining item and active filter. Describe visible changes briefly. Never infer deletion or clicks."
                 if self._overview
+                else "Answer briefly. Give the requested difference or the old and new values in order."
+                if self._verbal_only
                 else "Answer the comparison briefly. Point or draw only on image 2."
             )
             self.feedback.append(
@@ -647,7 +649,7 @@ class SessionBrain(Brain):
         if (not frame or not s.owner or frame.seq <= s.local_start_seq or not frame.meta.get("meta_received")
                 or frame.meta.get("display") is None or s.frame_hold(frame) or s.guard_tripped()):
             return
-        readings = await read_sequence(frame.jpeg)
+        readings = await read_sequence(frame.jpeg, standby=s.digit_standby)
         if not readings:
             return
         # The frame or privacy scope can change while Vision runs.
@@ -655,6 +657,17 @@ class SessionBrain(Brain):
                 or s.guard_tripped() or self.guide_epoch != s._guide_epoch or s.stopping or self._stopping()):
             return
         self._single_reading = frame, readings[0]
+        # An estimate can arrive seconds before the final spoken answer.
+        # It is display-only, just like the existing multi-image quick read.
+        if (
+            s.planning is self
+            and self.cfg.live_guide
+            and s.owner
+            and s.mode == "guide"
+            and not s.local_muted
+            and not self._draft_len
+        ):
+            await s.emit("live.transcript", role="agent", text=readings[0], final=False, reading=True)
 
     _single_reading = None
 
@@ -676,11 +689,11 @@ class SessionBrain(Brain):
         if self.screen_sequence:
             first = self._previous_screen([f for f in frames if f.seq <= before.seq])
             if first is not None:
-                numbers = await read_sequence(first.jpeg, before.jpeg, after.jpeg)
+                numbers = await read_sequence(first.jpeg, before.jpeg, after.jpeg, standby=s.digit_standby)
                 if numbers:
                     self._sequence_numbers = (first.seq, before.seq, after.seq, numbers)
             return
-        numbers = await read_pair(before.jpeg, after.jpeg)
+        numbers = await read_pair(before.jpeg, after.jpeg, standby=s.digit_standby)
         # _turn_frames rechecks freshness, privacy holds, display, region
         # and both sequence numbers after this asynchronous operation.
         if numbers:

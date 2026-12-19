@@ -42,3 +42,21 @@ def test_offline_voice_assets_are_verified_even_when_cached(tmp_path):
     with pytest.raises(ValueError, match="hash mismatch"):
         fetch(tmp_path, url, expected)
     assert not asset.exists()
+
+
+def test_long_speech_replay_matches_swift_and_rejects_bad_audio(tmp_path):
+    fixtures = runpy.run_path(str(SCRIPTS / "live_speech_fixtures.py"))
+    swift = (SCRIPTS.parent / "app/Sources/VoiceStationApp/LocalLiveBenchmark.swift").read_text(encoding="utf-8")
+    questions = swift.split("private let questions = [", 1)[1].split("]", 1)[0]
+    assert [line.strip().strip('"') for line in questions.split(",")] == list(fixtures["QUESTIONS"])
+    assert len(set(fixtures["SPEAKERS"])) == 4
+    with pytest.raises(FileExistsError):
+        fixtures["generate"](tmp_path, tmp_path)
+    tts = Mock()
+    tts.generate.return_value = SimpleNamespace(sample_rate=24000, samples=[0.35, -0.5] * 500)
+    clip = synthesize(tts, dict(text="test", speed=1, speaker=2))
+    frame = len(clip).to_bytes(4, "big") + clip
+    assert fixtures["decode"](frame * 24, 24) == [clip] * 24
+    for invalid in [b"", frame[:-1], frame + b"x", b"\x00" * 4]:
+        with pytest.raises(ValueError):
+            fixtures["decode"](invalid, 1)

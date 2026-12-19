@@ -74,6 +74,14 @@ for a directly loaded model.
   If an idle Local Live mic stops delivering audio buffers, the app tries to restart
   the selected input once after three seconds. A continuing outage stops Live
   after twelve seconds. Silence while the mic delivers audio is fine.
+  Local Live reduces steady hum on the microphone path unless macOS voice
+  processing is active. In Guide on macOS 26 or later, an installed Apple
+  SpeechTranscriber language model can recheck a whole utterance after a
+  noisy or incomplete recognition. No speech pack is downloaded by the app.
+  When the on-device recognizer receives mostly loud
+  audio for six seconds without recognizing words, the bar suggests moving
+  closer. To check the levels, stop Live and open **Settings → Voice →
+  Input level → Check microphone**. The app leaves system volume alone.
 - Pause after each request. The local planner checks the latest permitted screen and uses
   the same action and confirmation rules as typed tasks. Try **Guide** and ask “Where is
   the search field?” Then type or say a correction. **Fast** shortens the pause needed
@@ -94,8 +102,10 @@ for a directly loaded model.
   To finish early, choose **Stop following screen changes** or say “Stop following.”
   A new request normally ends it. To pause descriptions while you ask a question
   and resume after the answer, choose **Keep following after questions for 2 minutes**.
-  The original timer continues. Mute, a capture hold or changing the shared area
-  ends either mode.
+  The original timer continues, including when you say “Say that again.”
+  If you ask for a previous value before there’s an earlier answer, Guide
+  tells you it has no history. Mute, a capture hold or changing the shared
+  area ends either following mode.
 - After changing the page, ask “What just changed on the screen?” or “Compare this
   screen with the previous one.” Local Live can use one different frame from the
   existing buffer, up to five seconds old when typing or ten seconds when speaking.
@@ -114,8 +124,11 @@ for a directly loaded model.
 - For a numeric comparison, ask “How much did the total increase from the previous
   screen?” The planner uses the two images without earlier conversation answers.
   On macOS, if each screen shows a single standalone number, Apple Vision can also
-  show **Quick read** for two or three views before Qwen answers. This estimate
-  is separate from the model reply. Check the original values before relying
+  show **Quick read** for one to three views before Qwen answers. In Fast mode,
+  ask “What number do you see?” for a single view. With neural speech enabled,
+  the app can prepare the audio for a single numeric estimate in parallel.
+  It only plays that audio if the same task returns exactly those digits.
+  Check the original values before relying
   on an answer. Busy screens, OCR errors and model errors can affect results.
 - In **Guide**, the bar can show the first words of the local model’s answer as
   it writes. A trailing ellipsis marks a draft. Only complete lines can be spoken.

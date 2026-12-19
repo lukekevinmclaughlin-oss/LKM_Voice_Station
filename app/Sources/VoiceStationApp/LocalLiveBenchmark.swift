@@ -14,10 +14,12 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private let brain = BrainProcess()
     private let mic = MicStreamer()
     private var cue = Process()
+    private var cuePlayer: AVAudioPlayer?
     private let conversation = CommandLine.arguments.contains("--conversation")
     private let sustained = CommandLine.arguments.contains("--sustained")
     private let replay = CommandLine.arguments.contains("--replay-fixtures")
     private let extended = CommandLine.arguments.contains("--extended")
+    private let longReplay = CommandLine.arguments.contains("--long-replay")
     private var cueEnded: Double?
     private var onsetSamples = [Double]()
     private var expectingCue = false
@@ -71,7 +73,12 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private var cards: [[Int]] {
         if sustained {
             let first = [[284], [284], [438,762], [762], [762], [375]]
-            return extended ? first + [[516], [516], [937,246], [246], [246], [831]] : first
+            guard extended || longReplay else { return first }
+            let short = first + [[516], [516], [937,246], [246], [246], [831]]
+            guard longReplay else { return short }
+            // Cross the twelve-exchange window twice without resetting Live.
+            return short + [[913], [913], [302,685], [685], [685], [491],
+                            [638], [638], [842,359], [359], [359], [721]]
         }
         return [[284], [438,762], [591,762], [762,438], [225,375], [410,762,230]]
     }
@@ -81,7 +88,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         app.setActivationPolicy(.accessory)
         let test = LocalLiveBenchmark()
         let args = CommandLine.arguments
-        if test.extended && (!test.sustained || !test.replay) {
+        if (test.extended || test.longReplay) && (!test.sustained || !test.replay) {
             test.log("Extended runs require --sustained --replay-fixtures.")
             exit(2)
         }
@@ -119,6 +126,8 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         stopMic()
         panel?.orderOut(nil)
         if cue.isRunning { cue.terminate() }
+        cuePlayer?.stop()
+        if let reads = session?.guideReadCount { log("Guide full-utterance passes=\(reads)") }
         session?.stopLive()
         session?.close()
         brain.stop()
@@ -138,7 +147,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
 
     private func load(_ name: String) {
         brain.logURL = FileManager.default.temporaryDirectory.appendingPathComponent("vs-\(UUID().uuidString).log")
-        DispatchQueue.main.asyncAfter(deadline: .now()+300) { self.log("timeout"); self.finish(10) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + (longReplay ? 600 : 300)) { self.log("timeout"); self.finish(10) }
         guard SFSpeechRecognizer.authorizationStatus() == .authorized,
               AppleOnDeviceSpeech().supportsOnDevice(Locale(identifier: "en-US")),
               replay || !useMic || MicStreamer.permission == .authorized else {
@@ -312,6 +321,15 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             self.reply += " " + line
             if self.spokenStep { self.pendingLines += 1 }
             self.log(String(format: "reply +%.3fs ", self.now-start) + String(line.prefix(350)))
+        }
+        client.events.localAnswerCompleted = {
+            // The test asks for screen observations. An honest "no history"
+            // is still a missed answer, and has no planner completion event.
+            guard self.submitted != nil, self.sustained else { return }
+            self.submitted = nil
+            self.log("conversation_check=false (missing history)")
+            self.errors += 1
+            DispatchQueue.main.asyncAfter(deadline: .now()+0.8) { self.next() }
         }
         client.events.task = { task in
             if self.step == -1 { self.log("unexpected planner task while watching"); self.finish(11); return }
@@ -504,7 +522,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: image)
         NSColor.white.setFill()
         NSRect(x: 0, y: 0, width: w, height: h).fill()
-        ((value == 762 || value == 246) ? NSColor.systemOrange : NSColor.systemBlue).setFill()
+        ([762, 246, 685, 359].contains(value) ? NSColor.systemOrange : NSColor.systemBlue).setFill()
         NSBezierPath(roundedRect: NSRect(x: 46,y: 30,width: 420,height: 228), xRadius: 16,yRadius: 16).fill()
         let number = NSAttributedString(string: String(value), attributes: [
             .font: NSFont.monospacedDigitSystemFont(ofSize: 102, weight: .bold), .foregroundColor: NSColor.white])
@@ -533,6 +551,8 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func listen() {
+        cuePlayer?.stop()
+        cuePlayer = nil
         cue = Process()
         let currentStep = step
         accepted = false
@@ -567,25 +587,47 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 let folder = URL(fileURLWithPath: args[i+1], isDirectory: true)
                 let prompt = folder.appendingPathComponent("prompt" + String(currentStep) + ".wav")
                 guard FileManager.default.isReadableFile(atPath: prompt.path) else { self.finish(9); return }
-                self.cue.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
-                self.cue.arguments = args.contains("--boost-cues") ? ["-v", "2", prompt.path] : [prompt.path]
+                if args.contains("--boost-cues") {
+                    self.cue.executableURL = URL(fileURLWithPath: "/usr/bin/afplay")
+                    self.cue.arguments = ["-v", "2", prompt.path]
+                } else {
+                    guard let player = try? AVAudioPlayer(contentsOf: prompt),
+                          player.duration > 0, player.duration <= 5, player.prepareToPlay()
+                    else { self.finish(9); return }
+                    self.cuePlayer = player
+                }
             } else {
                 self.cue.executableURL = URL(fileURLWithPath: "/usr/bin/say")
                 self.cue.arguments = ["-v","Samantha","-r","175", self.question]
             }
-            self.cue.terminationHandler = { _ in DispatchQueue.main.async {
-                guard self.step == currentStep else { return }
-                self.cueEnded = self.now
+            let ended = {
+                guard self.step == currentStep, !self.finished else { return }
+                if self.cueEnded == nil { self.cueEnded = self.now }
                 self.log("cue ended")
                 if self.sustained, self.levels.count > self.cueStartIndex {
                     let db = self.levels[self.cueStartIndex...].sorted()
                     self.log("cue dBFS p10/p50/p90/max \(db[db.count/10]) \(db[db.count/2]) \(db[9*db.count/10]) \(db.last!)")
                 }
-            } }
+            }
             self.cueStartIndex = self.levels.count
             self.expectingCue = true
+            if self.levels.count >= 8 {
+                let ambient = self.levels.suffix(8).sorted()
+                self.log("pre-cue median dBFS \(ambient[4])")
+            }
             self.log("cue started")
-            do { try self.cue.run() } catch { self.fallback() }
+            if let player = self.cuePlayer {
+                // Use scheduled audio time. afplay process teardown used to
+                // shift the start of the latency measurement well past speech.
+                let anchor = self.now
+                let target = player.deviceCurrentTime + 0.1
+                guard player.play(atTime: target) else { self.finish(9); return }
+                self.cueEnded = anchor + 0.1 + player.duration
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.1+player.duration, execute: ended)
+            } else {
+                self.cue.terminationHandler = { _ in DispatchQueue.main.async(execute: ended) }
+                do { try self.cue.run() } catch { self.fallback() }
+            }
         }
         DispatchQueue.main.asyncAfter(deadline: .now()+8.0) {
             if self.mic.running && self.step == currentStep && !self.accepted { self.fallback() }
@@ -597,17 +639,33 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private func replayAudio(_ index: Int) async {
         let args = CommandLine.arguments
         guard let i = args.firstIndex(of: "--spoken-fixtures"), i + 1 < args.count else { finish(2); return }
-        let url = URL(fileURLWithPath: args[i+1], isDirectory: true).appendingPathComponent("prompt\(index % questions.count).wav")
+        let fileIndex = longReplay ? index : index % questions.count
+        let url = URL(fileURLWithPath: args[i+1], isDirectory: true).appendingPathComponent("prompt\(fileIndex).wav")
         guard let file = try? AVAudioFile(forReading: url, commonFormat: .pcmFormatInt16, interleaved: true),
               file.processingFormat.sampleRate == 24000, file.processingFormat.channelCount == 1,
               (1...120000).contains(file.length),
               let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
               (try? file.read(into: audio)) != nil, let samples = audio.int16ChannelData?[0] else { finish(9); return }
         var filter = SpeechHighPass()
-        var signal = Array(UnsafeBufferPointer(start: samples, count: Int(audio.frameLength)))
-        filter.process(&signal)
+        let signal = Array(UnsafeBufferPointer(start: samples, count: Int(audio.frameLength)))
+        var input = [Int16](repeating: 0, count: 12000) + signal + [Int16](repeating: 0, count: 72000)
+        if args.contains("--room-noise") {
+            // Fixed hardware-independent challenge. The expected transcript
+            // is never used for synthesis or passed to speech recognition.
+            var seed = UInt64(index + 11)
+            for i in input.indices {
+                seed = seed &* 6364136223846793005 &+ 1
+                let t = Double(i) / 24000
+                let hum = 620 * sin(2 * Double.pi * 293 * t) + 390 * sin(2 * Double.pi * 586 * t)
+                let noise = Double(Int(seed >> 48) - 32768) / 135
+                input[i] = Int16(clamping: Int((Double(input[i]) * 0.21 + hum + noise).rounded()))
+            }
+            log("Added deterministic room noise")
+        }
+        filter.process(&input)
+        if !args.contains("--unfiltered-replay") { SpeechNoiseReducer()?.process(&input) }
         var chunker = PCMChunker()
-        let chunks = chunker.push([Int16](repeating: 0, count: 12000) + signal + [Int16](repeating: 0, count: 72000))
+        let chunks = chunker.push(input)
         expectingCue = true
         for (i, chunk) in chunks.enumerated() {
             guard step == index, !finished, !accepted else { return }
@@ -619,7 +677,13 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             session?.localLiveAudio(chunk, seq: seq)
             try? await Task.sleep(nanoseconds: 40_000_000)
         }
-        if step == index && !accepted { log("fixture speech miss"); finish(8) }
+        if step == index && !accepted && !finished {
+            // Discard any delayed recognizer callbacks before the next cue.
+            // Count every miss even when the first question was not heard.
+            session?.muteLocalLive(true)
+            session?.muteLocalLive(false)
+            fallback()
+        }
     }
 
     // Repeat the current image at the same idle cadence as ScreenCaptureKit.
@@ -643,7 +707,11 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         peak = max(peak,db)
         if db > -45 { lastSound = now }
         seq &+= 1
+        let wasRecording = session?.detectingSpeech
         session?.localLiveAudio(data, seq: seq, capturedAt: capturedAt)
+        if let active = session?.detectingSpeech, active != wasRecording {
+            log(active ? "speech onset" : "speech endpoint")
+        }
     }
 
     private func stopMic() {
@@ -695,7 +763,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         if sustained {
             log("speech miss, no keyboard retry")
             errors += 1
-            guard mic.running else { finish(8); return }
+            guard mic.running || replay else { finish(8); return }
             DispatchQueue.main.asyncAfter(deadline: .now()+0.6) { self.next() }
             return
         }

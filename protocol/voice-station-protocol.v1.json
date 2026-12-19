@@ -2390,6 +2390,10 @@
       "properties": {
         "text": {
           "type": "string"
+        },
+        "local_answer": {
+          "type": "boolean",
+          "description": "Complete Local Live response without a planner task, such as a repeat request."
         }
       },
       "examples": [

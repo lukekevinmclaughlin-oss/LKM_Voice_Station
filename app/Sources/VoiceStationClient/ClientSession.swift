@@ -133,9 +133,13 @@ public struct SessionEvents {
     public var localReading: (String) -> Void = { _ in }
     public var localReplyDraft: (String) -> Void = { _ in }
     public var localPlaybackStarted: (String) -> Void = { _ in }
+#if DEBUG
+    package var localAnswerCompleted: () -> Void = {}
+#endif
     public var localWatch: (String?) -> Void = { _ in }
     public var followingScreen: (Bool) -> Void = { _ in }
     public var localSpeechReady: () -> Void = {}
+    public var localInputUnclear: (Bool) -> Void = { _ in }
     public var outputChanged: () -> Void = {}
     public var liveActivity: (LiveActivity) -> Void = { _ in }
     public var axQuery: (AXQuery, Int, Double) -> Void = { _, _, _ in }  // (query, elements, ms)
@@ -168,7 +172,14 @@ public final class ClientSession {
     public var onTakeover: (() -> Void)?
     /// Live voice playback, copied from `config` so turning spoken replies off
     /// in Settings silences the session that is already open.
-    public var speakLive: Bool { didSet { if oldValue, !speakLive { voice.flush() } } }
+    public var speakLive: Bool {
+        didSet {
+            if oldValue, !speakLive {
+                voice.flush()
+                if localRoute != nil { stopSpeaking() }
+            }
+        }
+    }
     public var events = SessionEvents()
     public let clock = SessionClock()
     public let executor: Executor
@@ -247,7 +258,8 @@ public final class ClientSession {
     }
 
     private var draftTaskID: String?
-    private func endReplyDraft() {
+    private func endReplyDraft(delivering: Bool = false) {
+        if !delivering { (speaker as? NeuralSpeech)?.discardReading() }
         guard draftTaskID != nil else { return }
         draftTaskID = nil
         showReading("")
@@ -433,8 +445,13 @@ public final class ClientSession {
         }
     }
     private var dictation: LocalDictation?
+#if DEBUG
+    package var detectingSpeech: Bool { dictation?.detectingSpeech == true }
+    package var guideReadCount: Int? { dictation?.guideTranscriber == nil ? nil : dictation?.fullGuideReads }
+#endif
     private var localMuted = false
     private var echoUntil: TimeInterval = 0
+    private var suppressingMic = false
     private var lastLocalPCM: TimeInterval?
     private var replyDetector = LocalUtterance(fast: true)
     public var headphoneOutput: LocalOutput?
@@ -1166,10 +1183,15 @@ public final class ClientSession {
             localRoute = route
             if route == .device, let recognizer = config.onDeviceSpeech {
                 let input = LocalDictation(recognizer, locale: config.speechLocale, fast: responsive)
+                input.useGuideTranscriber = config.mode == .guide
                 input.prepared = { [weak self, weak input] in
                     guard let self, self.dictation === input, self.live?.provider == route.rawValue,
                           !self.localMuted, !self.closed, !self.stopped else { return }
                     self.events.localSpeechReady()
+                }
+                input.unclearInput = { [weak self, weak input] unclear in
+                    guard let self, self.dictation === input, !self.closed else { return }
+                    self.events.localInputUnclear(unclear)
                 }
                 input.abandonPreview = { [weak self, weak input] in
                     guard let self, self.dictation === input else { return }
@@ -1247,7 +1269,15 @@ public final class ClientSession {
         if now < echoUntil {
             // Speaker playback is suppressed unless the user has identified
             // the current output as headphones for this session.
-            guard headphoneOutput != nil else { return }
+            guard headphoneOutput != nil else {
+                // A phrase begun before playback must not be completed by
+                // unrelated words after a gap of several seconds.
+                if !suppressingMic {
+                    suppressingMic = true
+                    dictation?.reset()
+                }
+                return
+            }
             if overlay?.model.confirm != nil { return }
             _ = replyDetector.append(chunk)
             if replyDetector.recording {
@@ -1256,6 +1286,7 @@ public final class ClientSession {
                 replyDetector = LocalUtterance(fast: true)
             }
         }
+        suppressingMic = false
         switch route {
         case .device: dictation?.feed(chunk)
         case .planner: sendAudio(chunk, seq: seq)
@@ -1265,8 +1296,10 @@ public final class ClientSession {
     public func muteLocalLive(_ muted: Bool) {
         guard localRoute != nil else { return }
         localMuted = muted
+        suppressingMic = false
         lastLocalPCM = nil
         if muted {
+            endReplyDraft()
             dismissLocalPreview()
             dictation?.reset()
             replyDetector = LocalUtterance(fast: true)
@@ -1285,6 +1318,7 @@ public final class ClientSession {
         replyDetector = LocalUtterance(fast: true)
         headphoneOutput = nil
         localMuted = false
+        suppressingMic = false
         localRoute = nil
         lastLocalPCM = nil
         echoUntil = 0
@@ -1621,7 +1655,20 @@ public final class ClientSession {
         case EventType.inkDraw:
             if let i = try? env.payload(InkDraw.self) { ink(i) }
         case EventType.say:
-            if let s = try? env.payload(SayEvent.self) { say(s.text) }
+            if let s = try? env.payload(SayEvent.self) {
+                say(s.text)
+                // Repeat and empty-history answers have no task.updated.
+                // Only resume an existing, unexpired through-questions grant.
+                if s.local_answer == true, localRoute != nil {
+                    if followPaused, followQuestion == nil, !planning {
+                        resumeAfterAnswer = true
+                        afterQuestion()
+                    }
+#if DEBUG
+                    events.localAnswerCompleted()
+#endif
+                }
+            }
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if localRoute != nil {
@@ -1638,8 +1685,10 @@ public final class ClientSession {
                             afterQuestion()
                         } else { setScreenFollowing(false) }
                     }
-                    if t.state == "active", !stopped, !takeoverPending, !closed { draftTaskID = t.task_id }
-                    else if draftTaskID == t.task_id { endReplyDraft() }
+                    if t.state == "active", !stopped, !takeoverPending, !closed {
+                        if draftTaskID != t.task_id { endReplyDraft() }
+                        draftTaskID = t.task_id
+                    } else if draftTaskID == t.task_id { endReplyDraft() }
                 }
                 if t.state == "done", overlay?.model.state != .error { overlay?.model.set(state: .done) }
                 events.task(t)
@@ -1691,7 +1740,12 @@ public final class ClientSession {
                           t.text.count <= 48, t.text.allSatisfy({ $0.isNumber || "-. →".contains($0) }) else { return }
                     if let id = t.follow_id {
                         guard id == followID, !localMuted, config.mode == .guide else { return }
-                    } else if draftTaskID == nil { return }
+                    } else {
+                        guard let task = draftTaskID, !localMuted else { return }
+                        if config.mode == .guide, speakLive {
+                            (speaker as? NeuralSpeech)?.prepareReading(t.text, task: task)
+                        }
+                    }
                     showReading(t.text)
                     return
                 }
@@ -1804,7 +1858,8 @@ public final class ClientSession {
     /// A `say` line: the bubble, and the voice unless Live is talking itself.
     func say(_ text: String) {
         let replyID = draftTaskID
-        endReplyDraft()
+        endReplyDraft(delivering: true)
+        defer { (speaker as? NeuralSpeech)?.discardReading() }
         overlay?.model.say(text)
         if live == nil, !stopped {
             speaker?.speak(text)
@@ -1813,7 +1868,7 @@ public final class ClientSession {
             replyDetector = LocalUtterance(fast: true)
             echoUntil = ProcessInfo.processInfo.systemUptime + 0.35
             if let neural = system as? NeuralSpeech, let replyID {
-                neural.speak(text) { [weak self] in self?.events.localPlaybackStarted(replyID) }
+                neural.speak(text, task: replyID) { [weak self] in self?.events.localPlaybackStarted(replyID) }
             } else {
                 system.speak(text)
             }

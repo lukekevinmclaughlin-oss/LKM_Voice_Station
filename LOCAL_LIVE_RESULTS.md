@@ -2,7 +2,44 @@
 
 19 December 2026 · macOS · M1 Max with 64 GB unified memory
 
-## Source checkpoint after the packaged build
+## Local Live update
+
+The **Qwen4-35B-A3B-abliterated-UD-Q5_K_XL** model, its vision projector, Apple on-device speech and the offline Heart voice ran on the development Mac. The signed debug app used synthetic cards, an offline practice page and six generated Bella questions. The benchmark accepts only exact matches to these known questions. It counts every miss, allows no keyboard retry during a sustained run and saves no mic recordings or room transcripts.
+
+### Microphone and conversation
+
+| Test condition | Questions recognized | Answers passing the content check | Median time to playback |
+| --- | ---: | ---: | ---: |
+| Speaker to built-in mic at 46% before filtering | 0/6 | 0/6 | No replies |
+| Same prerecorded challenge with added tones and noise, high-pass alone | 2/6 | 1/6 | One timed reply |
+| Same added noise with spectral filtering | 6/6 | 6/6 | 2.245 s |
+| Speaker to built-in mic at 46% with filtering | 2/6 | 2/6 | 8.627 s across two replies |
+| Speaker to built-in mic at 53% with filtering | 1/6 | 1/6 | 4.473 s for one reply |
+| Direct replay during compilation | 12/12 | 12/12 | 5.819 s |
+| Direct replay after compilation | 12/12 | 12/12 | 3.162 s |
+| Filtered noise replay after compilation | 6/6 | 6/6 | 4.271 s |
+| Fast, speaker to built-in mic at 46% after compilation | 0/6 | 0/6 | No replies |
+| Adaptive, speaker to built-in mic at 46% after compilation | 0/6 | 0/6 | No replies |
+
+In the second 12-turn run the median time from submitting a recognized question to the model’s first complete reply was **2.056 seconds**. The first playback callback ranged from **1.931 to 5.657 seconds** after clip end. The longest wait was for a visual comparison. Four single-number previews took 0.504 to 0.531 seconds from submission. The two comparisons previewed in 0.759 and 0.786 seconds. The number labels heard during compilation were absent on this run. Other jobs remained active, so the two runs cannot establish a controlled speedup.
+
+The microphone remained open across all six questions in each physical run. The first two filtered physical runs each blocked an extra recognition outside the prompt window. This restriction belongs to the test harness. Real speech does not have a list of expected phrases. Speaker volume returned to 12% after each run. Input volume stayed at 50%. The 53% run measured a median of −37 dBFS across all mic frames. Several questions were close to the observed background level. More volume did not solve that problem. In the later Fast run the first two questions produced only their opening two words. All six missed the exact-match check. Adaptive also missed all six. Its longer pause did not solve the problem. The longest gap between mic callbacks was 114 ms in both final tests. Neither final physical run sent a question to Qwen. These tests use audio played through the same laptop’s speakers. Human microphone performance is still unverified.
+
+The replay clocks run from clip end to the first playback callback. The microphone clocks use the prompt player’s completion callback. A prompt recognized before its end marker can leave the interval unmeasured. Missing values in the CSV are not zeroes. The 12-turn replay changed the card values and direction of change mid-session. Two recalled values had an extra “Say” before the correct number. A subsequent change removes that label from standalone numeric prose. The results are small samples on a busy machine. They do not measure conversational quality with a human speaker.
+
+### Screen checks
+
+- The six ScreenCaptureKit card checks passed, including a decrease, arithmetic and a three-view sequence. Multi-image Quick read appeared in 0.255 to 0.856 seconds. Complete model replies took 2.225 to 3.585 seconds after submission. A preview is an OCR estimate. Qwen still checks the images.
+- A practice run missed the remaining project’s name. Another timed out on the second caption. The subsequent run passed both automatic descriptions, answered “Orchard” and resumed descriptions within the same two-minute grant. Qwen identified the Starred filter and Bluebird. The two typed answers took 6.121 and 11.659 seconds. A separate automated test checked that only the current view reaches the model when the reference is older than ten seconds.
+- With a fixture planner, Guide found the search field without changing the form. Background control entered a query and read its result. Both sampled frames had 0.00% lit pixels outside the fixture. These checks cover app behaviour with scripted actions. They do not measure Qwen’s ability to choose actions.
+
+### Release checks
+
+The production bundle passed deep signature verification and the offline self-test. A source comparison matched all 110 Python service files and the neural speech worker. The disk image passed its five-step dry run but Gatekeeper rejected its ad hoc signature. Use the separate development-signed app on the build Mac.
+
+The Swift suites passed with five skips. The broad Python run passed 5,135 checks with 49 skipped. It started before the last two regression tests were added. The 243 focused Python checks on the final source included worker cancellation, single-use OCR, empty history and a long pause between views. All four Rust protocol checks passed. Swift lint and Ruff lint passed. Ruff’s full formatting check still reports the same 32 files as before this batch. The noise challenge uses fixed synthetic tones plus broadband noise and is separate from the room tests. The shipped app has no benchmark entry point.
+
+## Previous source checkpoint
 
 The signed debug benchmark passed **12 of 12** recorded prompts and answer checks in one continuous Qwen session. The second set used different numbers and a decrease. Median time from the end of recorded input to the start of playback was 2.877 seconds. Two earlier prompt experiments failed four and one of six answer checks respectively.
 

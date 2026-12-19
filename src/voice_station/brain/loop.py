@@ -105,6 +105,12 @@ RETARGET_POLL_S = 0.05
 TEXT_ROLES = {"AXTextField", "AXTextArea", "AXSearchField", "AXComboBox", "field", "combobox"}
 
 
+def _spoken_number(text: str) -> str:
+    """Drop a model's spoken label only for a stand-alone numeric reply."""
+    match = re.fullmatch(r'(?i:say|answer): *("?)([+-]?[0-9]{1,12}(?:\.[0-9]{1,6})?)\1[.!]?', text)
+    return match[2] if match else text
+
+
 def moves_focus(cmd: Command) -> bool:
     """A line after which keyboard focus may be somewhere else: the client's
     last focus report no longer counts until a newer one arrives."""
@@ -2031,6 +2037,8 @@ class Brain:
                         answer = parser.prose[0]
                         if (answer == guard.text.strip() and answer.isprintable() and len(answer) <= 320
                                 and not answer.startswith(("<", "#", "`", "{", "["))):
+                            if self._verbal_only:
+                                answer = _spoken_number(answer)
                             literal = parse_line("say " + quote(answer))
                             if isinstance(literal, Command) and literal.verb == "say":
                                 handle([literal], self.clock.now(), line_start)

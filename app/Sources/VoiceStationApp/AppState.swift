@@ -558,6 +558,7 @@ final class AppState: ObservableObject {
     private var localRecoveryStarted: TimeInterval?
     private var zeroSamples = 0
     @Published private(set) var silentLocalInput = false
+    @Published private(set) var unclearLocalInput = false
     static let noAudioWarning = "No microphone audio"
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
@@ -1302,6 +1303,10 @@ final class AppState: ObservableObject {
             guard let self, self.session === s, self.live, self.usesLocalLive else { return }
             self.localSpeechReady = true
         }
+        s.events.localInputUnclear = { [weak self, weak s] unclear in
+            guard let self, self.session === s else { return }
+            self.unclearLocalInput = unclear && self.live && !self.liveMuted
+        }
         s.events.localPreview = { [weak self, weak s] words in
             guard let self, self.session === s, self.live else { return }
             self.localPreview = words
@@ -1687,6 +1692,7 @@ final class AppState: ObservableObject {
         zeroSamples = 0
         audioWatchLock.unlock()
         silentLocalInput = false
+        unclearLocalInput = false
     }
 
     private func noteAudio(_ gen: Int, at t: TimeInterval, localPCM: Data?) {

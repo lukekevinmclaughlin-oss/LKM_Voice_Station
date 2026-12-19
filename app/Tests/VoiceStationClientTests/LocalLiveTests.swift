@@ -8,6 +8,27 @@ import Testing
     private let voiced = PCMChunker.littleEndian(Array(repeating: Int16(6000), count: 960))
     private let silence = Data(count: 1920)
 
+    @Test func quietWordAfterLoudOpeningUsesTheActualRoomLevel() {
+        func packet(_ amplitude: Int16) -> Data {
+            PCMChunker.littleEndian(Array(repeating: amplitude, count: 960))
+        }
+        for steady in [false, true] {
+            var vad = LocalUtterance(fast: true, allowSoftSpeech: true)
+            for _ in 0..<12 { _ = vad.append(packet(85)) }
+            for level: Int16 in [850, 1500, 1300, 450, 480, 600, 580] { _ = vad.append(packet(level)) }
+            #expect(vad.recording)
+            // A soft word fluctuates. A steady new fan should still time out.
+            for i in 0..<12 {
+                #expect(vad.append(packet(steady || i.isMultiple(of: 2) ? 250 : 400)) == .waiting)
+            }
+            var ends = 0
+            for _ in 0..<16 {
+                if case .speech = vad.append(packet(steady ? 250 : 85)) { ends += 1 }
+            }
+            #expect(ends == 1 && !vad.recording)
+        }
+    }
+
     @Test func chunksIncludeLeadInAndWaitForAPause() {
         var vad = LocalUtterance(fast: false)
         for _ in 0..<4 { #expect(vad.append(silence) == .waiting) }
@@ -238,6 +259,33 @@ extension LocalLiveTests {
         return s
     }
 
+    @Test func loudUnrecognizedInputWarnsOnceAndRecoversWithoutACommand() async throws {
+        let recognizer = StreamingProbe()
+        let session = try await ready(recognizer)
+        defer { session.close() }
+        var changes = [Bool]()
+        var sent = [Envelope]()
+        session.events.localInputUnclear = { changes.append($0) }
+        session.connection.sentTap = { sent.append($0) }
+        for _ in 0..<149 { session.localLiveAudio(voiced, seq: 1) }
+        #expect(changes.isEmpty)
+        for _ in 0..<180 { session.localLiveAudio(voiced, seq: 2) }
+        #expect(changes == [true])
+        let stream = try #require(recognizer.streams.last)
+        stream.report(.partial("Actually"))
+        for _ in 0..<160 { session.localLiveAudio(voiced, seq: 3) }
+        #expect(changes == [true, false])
+        session.muteLocalLive(true)
+        session.muteLocalLive(false)
+        for _ in 0..<160 { session.localLiveAudio(voiced, seq: 4) }
+        for _ in 0..<26 { session.localLiveAudio(silence, seq: 5) }
+        #expect(changes == [true, false, true, false])
+        for _ in 0..<160 { session.localLiveAudio(voiced, seq: 6) }
+        session.muteLocalLive(true)
+        #expect(changes == [true, false, true, false, true, false])
+        #expect(!sent.contains { $0.type == EventType.inputTextAppend })
+    }
+
     @Test func partialResultsPauseActiveInputButNeverBecomeTasks() async throws {
         let request = AppleOnDeviceSpeech.streamingRequest()
         #expect(request.requiresOnDeviceRecognition && request.shouldReportPartialResults)
@@ -326,6 +374,24 @@ extension LocalLiveTests {
         s.localLiveAudio(voiced, seq: 1)
         #expect(s.headphoneOutput == nil)
         #expect(sent.compactMap { $0.data["live_muted"]?.bool } == [true, false])
+    }
+
+    @Test func aMicGapDuringSpeakerPlaybackClearsPreReplySpeech() async throws {
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        defer { s.close() }
+        var sent = [Envelope]()
+        s.connection.sentTap = { sent.append($0) }
+        s.speaker = ReplyProbe()
+        s.speakLive = true
+        for _ in 0..<6 { s.localLiveAudio(voiced, seq: 1) }
+        let first = try #require(r.streams.first)
+        first.report(.partial("Before"))
+        s.say("Here is a reply")
+        s.localLiveAudio(voiced, seq: 2)
+        #expect(first.cancelled)
+        first.report(.final("before and after"))
+        #expect(!sent.contains { $0.type == EventType.inputTextAppend })
     }
 
     @Test func playbackRequiresExplicitHeadphonesAndChecksForUnplug() async throws {
@@ -849,6 +915,27 @@ extension LocalLiveTests {
         #expect(changes == [true, false] && session.followID == nil && session.executor.postedCount == 0)
     }
 
+    @Test func localAnswerWithoutATaskRestartsOnlyAnExistingFollowGrant() throws {
+        let session = labelSession { _, _, _ in }
+        defer { session.close() }
+        func answer(_ local: Bool) {
+            session.handle(Envelope(type: EventType.say, ts: 0,
+                                    data: ["text": "No earlier answer", "local_answer": .bool(local)]))
+        }
+        session.setScreenFollowing(true, throughQuestions: true)
+        let first = try #require(session.followID)
+        session.sendText("Say that again")
+        answer(false)
+        #expect(session.followID == nil)
+        answer(true)
+        let next = try #require(session.followID)
+        #expect(first != next)
+        session.sendText("What was the first value?")
+        session.muteLocalLive(true)
+        answer(true)
+        #expect(session.followID == nil && session.executor.postedCount == 0)
+    }
+
     @Test func privacyAndStopCancelFollowDuringAQuestion() throws {
         for reason in 0..<5 {
             let session = labelSession { _, _, _ in }
@@ -907,5 +994,121 @@ extension LocalLiveTests {
             }
         }
         #expect(complete == 1200 && largest <= 20 * speech.count && !detector.recording)
+    }
+}
+
+extension LocalLiveTests {
+    @Test func provisionalReadingRequiresUnchangedFinalAndTask() throws {
+        for value in ["43", "07", "-5", "28.12", "-0.001"] {
+            let item = try #require(SpokenReading(value, task: "turn"))
+            #expect(item.matches(value, task: "turn"))
+            #expect(!item.matches(value, task: "other"))
+            #expect(!item.matches(value, task: nil))
+            #expect(!item.matches(value + "0", task: "turn"))
+            #expect(!item.matches(value + ".", task: "turn"))
+        }
+        for text in ["", "12 → 39", "12-45", ".4", "+2", "6\n", "42 ", "１２", "3,000",
+                     "1234567890123", "0.1234567", "Follow my screen"] {
+            #expect(SpokenReading(text, task: "turn") == nil)
+        }
+        #expect(SpokenReading("12", task: "") == nil)
+    }
+
+    @Test func guideProtectsQuietEndingsOnlyInLoudRooms() {
+        for enabled in [true, false] {
+            var detector = LocalUtterance(fast: true, allowSoftSpeech: true)
+            detector.protectNoisySpeech = enabled
+            let floor = PCMChunker.littleEndian(Array(repeating: Int16(460), count: 960))
+            for _ in 0..<18 { _ = detector.append(floor) }
+            for _ in 0..<9 { _ = detector.append(voiced) }
+            #expect(detector.recording)
+            for _ in 0..<10 { _ = detector.append(floor) }
+            #expect(detector.recording == enabled)
+            for _ in 0..<10 { _ = detector.append(floor) }
+            #expect(!detector.recording)
+        }
+    }
+
+    @Test func moderateNoiseDoesNotCancelAPendingLoudRoomRead() {
+        var vad = LocalUtterance(fast: true, allowSoftSpeech: true)
+        vad.protectNoisySpeech = true
+        func packet(_ value: Int16) -> Data {
+            PCMChunker.littleEndian(Array(repeating: value, count: 960))
+        }
+        for _ in 0..<18 { _ = vad.append(packet(510)) }
+        for _ in 0..<10 { _ = vad.append(voiced) }
+        for _ in 0..<16 { _ = vad.append(packet(510)) }
+        #expect(!vad.recording)
+        vad.awaitingGuideFinal = true
+        for amplitude: Int16 in [840, 890, 840, 940, 850] { _ = vad.append(packet(amplitude)) }
+        #expect(!vad.recording)
+        for _ in 0..<5 { _ = vad.append(voiced) }
+        #expect(vad.recording && vad.leadIn.count >= 10 * voiced.count)
+    }
+
+    @Test func emptyFinalsWithoutSpeechDoNotCreateGuideTurns() async throws {
+        let recognizer = StreamingProbe()
+        let input = LocalDictation(recognizer, locale: Locale(identifier: "en-US"), fast: true)
+        input.guideTranscriber = GuideTranscriber { _ in
+            Issue.record("Silent bursts should not trigger another speech model")
+            return "unrequested turn"
+        }
+        var heard = [String]()
+        input.transcript = { heard.append($0) }
+        input.prepare()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        for _ in 0..<20 {
+            for _ in 0..<12 { input.feed(silence) }
+            for _ in 0..<5 { input.feed(voiced) }
+            for _ in 0..<10 { input.feed(silence) }
+            let stream = try #require(recognizer.streams.last)
+            #expect(stream.ended)
+            stream.report(.final(""))
+            await Task.yield()
+        }
+        #expect(recognizer.streams.count == 20 && recognizer.buffered.isEmpty && heard.isEmpty)
+        for _ in 0..<5 { input.feed(voiced) }
+        for _ in 0..<10 { input.feed(silence) }
+        recognizer.streams.last?.report(.final("stop"))
+        #expect(heard == ["stop"])
+    }
+
+    @Test func fullGuideRecognitionIsSingleUseAndCanBeCancelled() async throws {
+        let recognizer = StreamingProbe()
+        let input = LocalDictation(recognizer, locale: Locale(identifier: "en-US"), fast: true)
+        var heard = [String]()
+        input.transcript = { heard.append($0) }
+        input.prepare()
+        try await Task.sleep(nanoseconds: 50_000_000)
+        func utterance() throws -> StreamProbe {
+            for _ in 0..<6 { input.feed(voiced) }
+            for _ in 0..<10 { input.feed(silence) }
+            return try #require(recognizer.streams.last)
+        }
+        input.guideTranscriber = GuideTranscriber { _ in
+            try? await Task.sleep(nanoseconds: 50_000_000)
+            return "stale"
+        }
+        let first = try utterance()
+        first.report(.partial("unfinished"))
+        first.report(.final(""))
+        try await Task.sleep(nanoseconds: 10_000_000)
+        input.reset()
+        try await Task.sleep(nanoseconds: 70_000_000)
+        #expect(heard.isEmpty && first.cancelled)
+        input.guideTranscriber = GuideTranscriber { _ in "whole question" }
+        let next = try utterance()
+        next.report(.partial("unfinished preview"))
+        next.report(.failed)
+        for _ in 0..<100 where heard.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        next.report(.final("too late"))
+        #expect(heard == ["whole question"] && recognizer.buffered.isEmpty)
+        input.guideTranscriber = GuideTranscriber { _ in throw OnDeviceSpeechError.notOnDevice }
+        let unavailable = try utterance()
+        unavailable.report(.partial("next question"))
+        unavailable.report(.failed)
+        for _ in 0..<100 where heard.count == 1 { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(heard == ["whole question", "complete recording"])
+        #expect(recognizer.buffered.count == 1)
     }
 }

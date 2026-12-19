@@ -10,7 +10,7 @@ Exact visual matching, live model quality and speed equivalence remain unverifie
 
 ## Getting started
 
-Open **Live-Conversation-final/VoiceStation.app** from the delivered files on the development Mac.
+Open **Live-Conversation-v4/VoiceStation.app** from the delivered files on the development Mac.
 If you have the earlier version open, quit that copy before opening this one.
 The local build uses the Mac's existing development identity. The Apple silicon disk
 image is separately signed ad hoc and lacks notarization. Gatekeeper can block it.
@@ -58,7 +58,8 @@ Screen comparisons skip that context. Stopping Local Live, a privacy hold or a
 change in the shared area clears the buffer. Choose **Start fresh conversation**
 in the bar menu to clear the context while keeping the model loaded. Saved history
 and preferences stay in place. “Say that again” repeats the last Guide answer
-without rerunning an action or calling the model.
+without rerunning an action or calling the model. With an empty conversation,
+Guide reports that it has no earlier answer to a direct recall question.
 
 Try “Where is the search field?” in Guide. Apple on-device speech can preview the
 words in the bar as you talk. Wait for “Preparing speech…” to clear, then pause
@@ -104,7 +105,8 @@ type “Follow my screen.” Apple on-device speech also understands that reques
 Try filtering the practice page, wait for the description, then clear the filter.
 The local vision model describes changes in short captions. **Speak replies**
 reads them aloud. Choose **Stop following screen changes** or say “Stop following.”
-A new question ends standard following. **Keep following after questions for 2 minutes**
+When the previous view is over ten seconds old, the model gets only the current
+view and a request to describe its contents. A new question ends standard following. **Keep following after questions for 2 minutes**
 pauses descriptions during a question and resumes after a successful answer, within
 the same two minutes. A capture hold, switching the shared area, mute or Stop ends either mode.
 
@@ -141,6 +143,12 @@ one restart attempt on the chosen input after three seconds. The original
 twelve-second stop deadline remains in effect. Quiet rooms still produce buffers.
 If speech resumes while the recognizer finishes the previous phrase, the app joins
 the recording, up to 30 seconds. Mute or Stop discards unfinished input.
+With speakers, the start of playback also discards unfinished Apple dictation
+so that words from before and after the reply cannot form a new request.
+On macOS 26 or newer, if the selected language already has an Apple
+SpeechTranscriber model installed, Guide uses a longer pause in noisy rooms
+and can check the entire utterance on device. An empty recognition issues
+no request. Changing to an acting mode keeps the existing speech path.
 
 **Reading a response.** While a Local Live Guide answer is arriving, the bar
 can display the first words with a trailing ellipsis. They may change. The app
@@ -150,6 +158,11 @@ activation and exclude speech recognition and speaker startup. Neural playback
 has a separate timing from task activation. After three answers, the menu shows
 a rolling median over at most 20 completed answer lines. These numbers stay in
 memory until you end or reset the conversation.
+
+For one clear number, the local neural voice can prepare audio while the
+model checks the image. Only an exact final value from the same task can
+release it. A changed answer is synthesized afresh. Stop, mute and privacy
+holds clear any prepared number.
 
 **Quiet and noisy rooms.** Local Live filters low-frequency rumble and adjusts
 its speech threshold to the input. Audio gaps of 800 ms or more discard any
@@ -346,7 +359,10 @@ For a separate six-turn test, keep the same model and use only
 keyboard. By default macOS speaks the six questions. To supply recorded prompts,
 add `--spoken-fixtures` followed by a directory containing `prompt0.wav` through
 `prompt5.wav` in the order of `questions` in `LocalLiveBenchmark.swift`. The two
-final runs used locally generated Bella prompts. The basic debug build uses
+latest runs used locally generated Bella prompts. In a sustained speaker
+test the fixture player schedules the WAV on the audio device. The playback
+interval starts at the end of the scheduled clip. It excludes sound travel
+and hardware output latency. The basic debug build uses
 installed speech. For a neural playback benchmark, include the packaged
 `Contents/Resources/brain` from the disk image build in the debug bundle
 before signing. Check for “neural voice selected” and any fallback in the log.
@@ -356,6 +372,17 @@ To isolate recognition and inference from the speakers and microphone, use
 Use the same six mono 24 kHz WAV files, each up to five seconds long. Replay
 feeds 16-bit samples to the recognizer. Check `sustained exact` and each
 `conversation_check`. The `mic_match` flag is always false in replay mode.
+Add `--extended` for twelve turns with different values in the second half.
+Use `--long-replay` for 24 turns across the twelve-exchange memory window.
+It requires `prompt0.wav` through `prompt23.wav` with the same six questions
+in each group. To generate these files locally with Bella, Fenrir, Sky and
+Heart, run `python3 scripts/live_speech_fixtures.py /path/to/VoiceStation.app /tmp/live-prompts`
+using a trusted package with the bundled voice and a new output directory.
+Use that directory with `--spoken-fixtures`. The generator does not open the mic.
+Use `--room-noise` for a repeatable challenge with two tones and broadband noise.
+Run again with both `--room-noise` and `--unfiltered-replay` to bypass the spectral
+filter while keeping the high-pass filter. Both paths count every missed prompt.
+Replay measures the software path. It cannot measure the Mac’s acoustic input.
 For a separate room test, choose **Settings → Voice → Input level → Check
 microphone** while Local Live is selected and the mic is idle. Stay quiet for
 one second, then speak for four seconds. Only the sound levels are measured.

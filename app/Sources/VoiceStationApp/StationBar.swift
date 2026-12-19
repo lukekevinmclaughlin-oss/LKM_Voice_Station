@@ -267,6 +267,7 @@ struct StationBar: View {
         if !state.localReplyDraft.isEmpty { return state.localReplyDraft + "…" }
         if let task = state.current { return task.steps.first(where: { $0.status == .waiting })?.text ?? task.title }
         if state.liveMuted { return "Microphone off" }
+        if state.unclearLocalInput && state.live { return "Loud input · Move closer to the mic" }
         if state.handsFree == .wakePhrase { return state.wakePhrase }
         if state.micOpen {
             if state.live && state.liveStarted == nil { return "Connecting…" }

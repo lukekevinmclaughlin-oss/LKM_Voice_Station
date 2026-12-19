@@ -263,12 +263,29 @@ LISTEN_MODES = frozenset({"wake_phrase", "open_mic", "push_to_talk", "live"})
 WAKE_WINDOW_S = 10.0
 
 
+def _missing_predecessor(history, first):
+    """A lone number followed by unrelated replies does not establish a change."""
+    answers = [answer for _, answer in history]
+    if first and (not history or first != history[0]):
+        answers.insert(0, first[1])
+    if not answers or any(ch.isdecimal() for ch in answers[-1]):
+        return False
+    # Leave ambiguous natural language and multi-value answers to the model.
+    # This guard is only for a single isolated numeric observation.
+    observations = [line for line in answers if any(ch.isdecimal() for ch in line)]
+    return len(observations) == 1 and observations[0].isascii() and observations[0].isdecimal()
+
+
 def _reported_transition(answer: str):
     """Label one reported numerical transition without doing arithmetic or parsing arbitrary OCR."""
     import re
 
     value = r"-?[0-9]{1,12}(?:\.[0-9]{1,6})?"
     match = re.search(rf"\bfrom ({value}) to ({value})(?=[.!?]?(?:\s|$))", answer, re.IGNORECASE)
+    if not match:
+        # Compact answers may omit "from". Only accept an entire ordered
+        # pair, never a range embedded in prose or an arithmetic expression.
+        match = re.fullmatch(rf"({value})(?:\s+to\s+|\s*→\s*)({value})[.!?]?", answer.strip(), re.IGNORECASE)
     if not match or re.findall(value, answer) != list(match.groups()):
         return None
     return match.groups()
@@ -352,6 +369,7 @@ class Session:
         self.local_muted = False
         self._local_audio_generation = 0
         self._local_fast = False
+        self.digit_standby = None
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
         self.live_starts = 0
@@ -888,7 +906,38 @@ class Session:
                 }
             ):
                 if not self.turn_busy() and not self.frame_hold() and not self._pending_confirm_id:
-                    await self.emit("say", text=self._repeat_answer or "I don’t have an earlier answer to repeat.")
+                    await self.emit(
+                        "say",
+                        text=self._repeat_answer or "I don’t have an earlier answer to repeat.",
+                        local_answer=True,
+                    )
+                return
+            # A current screenshot cannot establish what the user asked or
+            # saw before this conversation. Don't infer a past observation
+            # from the current pixels after a reset or missed first question.
+            if (
+                self.owner
+                and self.mode == "guide"
+                and instant.asks_for_recall(text)
+                and not self.turn_busy()
+                and (
+                    not self.guide_history
+                    or (
+                        instant.asks_for_previous_value(text)
+                        and _missing_predecessor(self.guide_history, self._first_exchange)
+                    )
+                )
+            ):
+                if not self.frame_hold() and not self._pending_confirm_id:
+                    await self.emit(
+                        "say",
+                        text=(
+                            "I can’t verify the value before the change."
+                            if self.guide_history
+                            else "I don’t have an earlier answer in this conversation."
+                        ),
+                        local_answer=True,
+                    )
                 return
             await self.steer(text, spoken=spoken)
 
@@ -2085,6 +2134,11 @@ class Session:
             self.local_live = spec
             self.local_muted = False
             self._local_fast = responsive
+            if responsive and self.owner and self.mode == "guide" and sys.platform == "darwin" and sys.executable:
+                from .screen_numbers import StandbyReader
+
+                self.digit_standby = StandbyReader()
+                self.digit_standby.prime()
             await self.emit("live.state", on=True, provider=spec, audio_rate=24000)
             if not self.turn_busy():
                 await self.label("Listening")
@@ -2171,6 +2225,7 @@ class Session:
         if self.local_live:
             starts = self.live_starts
             spec, self.local_live = self.local_live, None
+            standby, self.digit_standby = self.digit_standby, None
             self._forget_local_audio()
             self.local_muted = False
             self.interrupted_goal = None
@@ -2179,6 +2234,8 @@ class Session:
             self._reset_guide()
             if self.turn_busy() and not self.stopping:
                 await self.stop()
+            if standby:
+                await standby.close()
             if notify and not self.live and not self.local_live and self.live_starts == starts:
                 await self.emit("live.state", on=False, provider=spec)
             return

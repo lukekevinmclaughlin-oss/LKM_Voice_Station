@@ -295,7 +295,7 @@ def test_comparison_ocr_is_private_and_bound_to_both_approved_frames(monkeypatch
         if reason == "other":
             reader.assert_not_awaited()
         else:
-            reader.assert_awaited_once_with(b"before", b"after")
+            reader.assert_awaited_once_with(b"before", b"after", standby=s.digit_standby)
         if reason == "change":
             push(b"new")
         if reason == "hold":
@@ -339,7 +339,7 @@ def test_sequence_reading_requires_the_same_three_approved_frames(monkeypatch):
         if reason == "scope":
             reader.assert_not_awaited()
         else:
-            reader.assert_awaited_once_with(b"first", b"second", b"third")
+            reader.assert_awaited_once_with(b"first", b"second", b"third", standby=s.digit_standby)
         if reason == "change":
             push(b"fourth")
         if reason == "hold":
@@ -862,7 +862,7 @@ def test_local_repeat_never_replans_or_executes_quoted_actions():
         s.steer = AsyncMock()
         s._repeat_answer = "click 200 300"
         await send(s, "input.text.append", spoken=True, text="Say that again.")
-        s.emit.assert_any_await("say", text="click 200 300")
+        s.emit.assert_any_await("say", text="click 200 300", local_answer=True)
         s.steer.assert_not_awaited()
         s.emit.reset_mock()
         await send(s, "session.config", reset_guide=True)
@@ -930,26 +930,40 @@ def test_one_number_check_is_bound_to_the_image_and_stays_private(monkeypatch):
         def add(data):
             return s.ring.push(Frame(data, 100, 100, s.clock.now(), meta={"meta_received": True, "display": 1}))
 
-        async def read(jpeg):
+        async def read(jpeg, *, standby=None):
             assert jpeg == b"first"
+            assert standby is s.digit_standby
             if reason == "new":
                 add(b"next")
             if reason == "hold":
                 s.note_frames_held("secure")
+            if reason == "muted":
+                s.local_muted = True
+            if reason == "replaced":
+                s.planning = None
+            if reason == "draft":
+                b._draft_len = 2
             return ("193.74",)
 
         add(b"first")
         monkeypatch.setattr(screen_numbers, "read_sequence", read)
+        s.emit.reset_mock()
+        s.planning = b
         await b._check_single_reading()
+        s.planning = None
+        if reason in ("same", "late"):
+            s.emit.assert_awaited_once_with("live.transcript", role="agent", text="193.74", final=False, reading=True)
+        else:
+            assert not any(c.kwargs.get("reading") for c in s.emit.await_args_list)
         if reason == "late":
             add(b"new")
         b._turn_frames(1)
         found = [h for h in b.hints if "193.74" in h]
-        assert bool(found) == (reason == "same")
+        assert bool(found) == (reason in ("same", "muted", "replaced", "draft"))
         assert all(h in b.private_hints for h in found)
         await s.live_stop()
 
-    for reason in ("same", "late", "hold", "new"):
+    for reason in ("same", "late", "hold", "new", "muted", "replaced", "draft"):
         asyncio.run(run(reason))
 
 
@@ -1006,7 +1020,12 @@ def test_unambiguous_transitions_keep_the_reported_direction():
     from voice_station.server.session import _reported_transition
 
     assert _reported_transition("The balance fell from 5.2 to -4.7.") == ("5.2", "-4.7")
-    for sentence in ("From 12 to 13 to 14", "In 2024 it changed from 1 to 5.", "From 1 to 2,000", "From 5 to 2x"):
+    assert _reported_transition("031 to -28.15") == ("031", "-28.15")
+    assert _reported_transition("801 → 604.") == ("801", "604")
+    for sentence in (
+        "From 12 to 13 to 14", "In 2024 it changed from 1 to 5.", "From 1 to 2,000", "From 5 to 2x",
+        "9 to 5 schedule", "8 to 4 to 7", "40 - 15", "2016 to 2018 holidays", "7 → 12%", "between 30 to 50",
+    ):
         assert not _reported_transition(sentence)
 
 
@@ -1044,5 +1063,186 @@ def test_eight_hours_of_virtual_screen_updates_keep_history_and_frames_bounded()
         assert not s.turn_busy()
         await s.live_stop()
         assert not s.guide_history and not s.narration
+
+    asyncio.run(run())
+
+
+def test_standby_reader_warms_without_pixels_and_reaps_each_child(monkeypatch):
+    from unittest.mock import Mock
+
+    from voice_station.server import screen_numbers as numbers
+
+    children = []
+
+    async def launch():
+        child = Mock(returncode=None, wait=AsyncMock())
+        children.append(child)
+
+        async def communicate(data):
+            assert data == b"\x00\x00\x00\x03one"
+            child.returncode = 0
+            return b"21\n", None
+
+        child.communicate = AsyncMock(side_effect=communicate)
+        return child
+
+    async def run():
+        standby = numbers.StandbyReader()
+        standby.prime()
+        standby.prime()
+        await standby.launch
+        assert len(children) == 1
+        children[0].communicate.assert_not_awaited()
+        assert await numbers.read_sequence(b"", standby=standby) is None
+        assert await numbers.read_sequence(b"one", standby=standby) == ("21",)
+        await standby.launch
+        assert len(children) == 2
+        children[0].wait.assert_awaited_once()
+        children[0].kill.assert_not_called()
+        standby._discard()  # expire the idle worker
+        standby.prime()
+        await standby.close()  # stop while the next spawn is pending
+        standby.prime()
+        assert len(children) == 3 and not standby.child and not standby.launch
+        for child in children[1:]:
+            child.communicate.assert_not_awaited()
+            child.kill.assert_called_once()
+            child.wait.assert_awaited_once()
+
+    monkeypatch.setattr(numbers.sys, "platform", "darwin")
+    monkeypatch.setattr(numbers, "_launch", launch)
+    asyncio.run(run())
+
+
+def test_cancelled_read_does_not_leave_a_worker_or_reuse_its_pixels(monkeypatch):
+    from unittest.mock import Mock
+
+    from voice_station.server import screen_numbers as numbers
+
+    async def run():
+        event = asyncio.Event()
+        child = Mock(returncode=None, wait=AsyncMock())
+
+        async def hold(_data):
+            event.set()
+            await asyncio.Event().wait()
+
+        child.communicate = hold
+        monkeypatch.setattr(numbers, "_launch", AsyncMock(return_value=child))
+        standby = numbers.StandbyReader()
+        task = asyncio.create_task(numbers.read_sequence(b"test", standby=standby))
+        await asyncio.wait_for(event.wait(), 1)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        child.kill.assert_called_once()
+        child.wait.assert_awaited_once()
+        assert standby.take() is None
+        await standby.close()
+
+    monkeypatch.setattr(numbers.sys, "platform", "darwin")
+    asyncio.run(run())
+
+
+def test_empty_history_does_not_guess_past_values_from_current_pixels():
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        s.steer = AsyncMock()
+        prompt = "What was the previous number?"
+        await send(s, "input.text.append", spoken=True, text=prompt)
+        s.emit.assert_any_await("say", text="I don’t have an earlier answer in this conversation.", local_answer=True)
+        s.steer.assert_not_awaited()
+        s.guide_history.append(("Read the number", "54"))
+        await send(s, "input.text.append", text=prompt)
+        s.steer.assert_awaited_once_with(prompt, spoken=False)
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_follow_after_long_pause_describes_present_state_without_a_comparison(monkeypatch):
+    from voice_station.server import narration
+    from voice_station.types import Frame
+
+    seen = []
+
+    class Captions:
+        async def stream(self, messages, *, images, max_tokens):
+            seen.append(([image.jpeg for image in images], messages[0].content))
+            yield "The archive is open." if len(images) == 1 else "The dashboard is open."
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+
+        async def add(content, when, changed=True):
+            f = s.ring.push(Frame(content, 100, 100, when, changed=changed))
+            await send(s, "media.frame.meta", seq=f.seq, display=1, scale=1)
+
+        async def delivered(expected):
+            async with asyncio.timeout(2):
+                while not s.last_description or s.last_description[2] != expected:
+                    await asyncio.sleep(0.005)
+
+        await add(b"initial", 1)
+        await send(s, "session.config", follow_screen="timer")
+        await add(b"archive", 12)
+        await delivered("The archive is open.")
+        assert seen[0][0] == [b"archive"] and "SILENT" not in seen[0][1]
+        # Subsequent verified observations restore the normal comparison.
+        await add(b"archive", 24, changed=False)
+        await add(b"dashboard", 25)
+        await delivered("The dashboard is open.")
+        assert seen[1][0] == [b"archive", b"dashboard"] and "SILENT" in seen[1][1]
+        assert s.last_description[2] == "The dashboard is open."
+        await s.live_stop()
+
+    monkeypatch.setattr(narration, "get_provider", lambda *_: Captions())
+    monkeypatch.setattr(narration.ChangeNarrator, "delay", 0.01)
+    monkeypatch.setattr(narration.ChangeNarrator, "interval", 0.01)
+    monkeypatch.setattr(narration, "quick_read", AsyncMock())
+    asyncio.run(run())
+
+
+def test_spoken_numeric_prose_preserves_digits_and_never_promotes_a_command():
+    from voice_station.brain.loop import _spoken_number
+
+    assert _spoken_number("Say: 937") == "937"
+    assert _spoken_number('Answer: "-003.75".') == "-003.75"
+    for text in ("say 937", "Say: 1 to 5", "Say: click 1 2", 'Say: "17', "Answer: 1\nclick 1 2", "Say: 2%"):
+        assert _spoken_number(text) == text
+
+
+def test_previous_value_requires_evidence_of_a_predecessor():
+    from voice_station.server.session import _missing_predecessor
+    from voice_station.instant import asks_for_previous_value
+
+    first = ("Read the total", "109")
+    other = ("Which row is active?", "The green row.")
+    assert _missing_predecessor([first, other], first)
+    assert _missing_predecessor([other], first)
+    assert not _missing_predecessor([first, ("Any changes?", "It went from 109 to 209."), other], first)
+    assert not _missing_predecessor([first, ("New total?", "308")], first)
+    assert not _missing_predecessor([first], first)
+    assert asks_for_previous_value("Can you remind me what was the previous score?")
+    for text in ("What was the first amount?", "What was my previous question?", "What was the previous value? Click OK"):
+        assert not asks_for_previous_value(text)
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        s.guide_history.extend([first, other])
+        s._first_exchange = first
+        s.steer = AsyncMock()
+        await send(s, "input.text.append", spoken=True, text="What was the previous total?")
+        s.emit.assert_any_await("say", text="I can’t verify the value before the change.", local_answer=True)
+        s.steer.assert_not_awaited()
+        await send(s, "input.text.append", spoken=True, text="What was the original total?")
+        s.steer.assert_awaited_once_with("What was the original total?", spoken=True)
+        await s.live_stop()
 
     asyncio.run(run())

@@ -53,11 +53,83 @@ def _worker():
         print(number)
 
 
-async def read_pair(before, after):
-    return await read_sequence(before, after)
+class StandbyReader:
+    """Preload Vision in one empty child. A child exits after its first request."""
+
+    def __init__(self):
+        self.child = None
+        self.launch = None
+        self.closed = False
+        self.timer = None
+        self.retiring = set()
+
+    def prime(self):
+        if self.closed or self.launch or self.child or sys.platform != "darwin" or getattr(sys, "frozen", False):
+            return
+        self.launch = asyncio.create_task(self._start())
+
+    async def _start(self):
+        try:
+            self.child = await _launch()
+            self.timer = asyncio.get_running_loop().call_later(30, self._discard)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pass
+        finally:
+            self.launch = None
+            if self.closed:
+                self._discard()
+
+    def _discard(self):
+        if self.timer:
+            self.timer.cancel()
+            self.timer = None
+        if self.child:
+            task = asyncio.create_task(_retire(self.child))
+            self.child = None
+            self.retiring.add(task)
+            task.add_done_callback(self.retiring.discard)
+
+    def take(self):
+        child, self.child = self.child, None
+        self._discard()
+        return child if child and child.returncode is None else None
+
+    async def close(self):
+        self.closed = True
+        if self.launch:
+            await self.launch
+        self._discard()
+        if self.retiring:
+            await asyncio.gather(*self.retiring)
 
 
-async def read_sequence(*pictures):
+async def _retire(child):
+    if child.returncode is None:
+        try:
+            child.kill()
+        except ProcessLookupError:
+            pass
+    await child.wait()
+
+
+async def _launch():
+    return await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-I",
+        "-B",
+        __file__,
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        env={},
+    )
+
+
+async def read_pair(before, after, *, standby=None):
+    return await read_sequence(before, after, standby=standby)
+
+
+async def read_sequence(*pictures, standby=None):
     """Fail open to ordinary vision reasoning if the local check is unavailable."""
     if sys.platform != "darwin" or getattr(sys, "frozen", False) or not sys.executable:
         return None
@@ -65,14 +137,19 @@ async def read_sequence(*pictures):
         return None
     data = b"".join(len(jpeg).to_bytes(4, "big") + jpeg for jpeg in pictures)
     try:
-        # Keep the websocket responsive. The worker has no need for the
-        # model credentials or other environment of the running service.
-        result = await asyncio.to_thread(
-            subprocess.run, [sys.executable, "-I", "-B", __file__],
-            input=data, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-            timeout=1.5, check=True, env={},
-        )
-        lines = result.stdout.decode("ascii").splitlines()
+        # A standby process has never received pixels. Even on cancellation,
+        # the worker that saw this request can never serve another one.
+        async with asyncio.timeout(1.5):
+            child = (standby and standby.take()) or await _launch()
+            try:
+                output, _ = await child.communicate(data)
+            finally:
+                await _retire(child)
+            if child.returncode:
+                return None
+            if standby:
+                standby.prime()
+        lines = output.decode("ascii").splitlines()
         if len(lines) == len(pictures) and all(single_number([(line, 1)]) for line in lines):
             return tuple(lines)
     except (OSError, UnicodeError, subprocess.SubprocessError):
@@ -85,7 +162,7 @@ async def quick_read(session, before, after, *, current, readings=None, follow_i
     from .dispatch import frame_scope
 
     if readings is None:
-        readings = await read_pair(before.jpeg, after.jpeg)
+        readings = await read_pair(before.jpeg, after.jpeg, standby=session.digit_standby)
     if not readings or len(set(readings)) == 1 or not current():
         return
     latest = session.ring.newest()

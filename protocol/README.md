@@ -85,3 +85,11 @@ confirmation and client acknowledgment. An unresolved step passes the
 original request and progress to the configured planner. A denial, a stop
 or an uncertain acknowledgment ends the run. Guide never acts. Clients
 without this capability keep the ordinary task flow.
+
+### Local Live responses without a planner task
+
+The brain can set the optional boolean `local_answer` on a `say` event when a
+Guide request finishes without starting a planner task. This covers repeating
+the last reply and acknowledging an empty conversation. The macOS client can
+then resume an existing, paused screen-following session before its original
+deadline. The event cannot start a new session or grant screen access.

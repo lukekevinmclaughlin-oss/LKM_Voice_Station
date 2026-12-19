@@ -20,11 +20,11 @@ def synthesize(tts, request):
     if not math.isfinite(rate) or not 0.6 <= rate <= 1.6:
         raise ValueError("Invalid rate")
     audio = tts.generate(text, sid=voice, speed=rate)
-    if audio.sample_rate != 24000 or not 0 < len(audio.samples) <= 24000 * 90:
+    raw = audio.samples
+    if audio.sample_rate != 24000 or not 0 < len(raw) <= 24000 * 90:
         raise ValueError("Invalid speech")
     # Keep a consistent listening level without flattening inflection.
     # Limit gain to 6 dB and leave headroom for peaks.
-    raw = audio.samples
     peak = max(abs(x) for x in raw)
     rms = math.sqrt(sum(x * x for x in raw) / len(raw))
     if not math.isfinite(rms) or rms < 0.0001:

@@ -122,6 +122,13 @@ def asks_for_recall(text: str) -> bool:
     return _literal_question(_RECALL, text)
 
 
+def asks_for_previous_value(text: str) -> bool:
+    """An explicit numeric predecessor, excluding requests for the first or last reading."""
+    return asks_for_recall(text) and bool(
+        re.search(r"\bprevious\s+(?:number|price|score|value|total)[.?!]*$", text.strip(), re.IGNORECASE)
+    )
+
+
 def asks_for_brief_reading(text: str) -> bool:
     return _literal_question(_BRIEF_READING, text)
 

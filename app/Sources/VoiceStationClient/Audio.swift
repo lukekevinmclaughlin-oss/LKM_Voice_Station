@@ -182,6 +182,7 @@ public final class MicStreamer: MicrophoneStreaming {
     public var processVoice = false
     public var filterRumble = false
     private var highPass = SpeechHighPass()
+    private var noiseReducer: SpeechNoiseReducer?
 
     public init() {}
 
@@ -219,6 +220,7 @@ public final class MicStreamer: MicrophoneStreaming {
                           userInfo: [NSLocalizedDescriptionKey: "The microphone format cannot be converted to speech audio."])
         }
         converter = fresh
+        noiseReducer = filterRumble && !processing ? SpeechNoiseReducer() : nil
         highPass = SpeechHighPass()
         chunker = PCMChunker()
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
@@ -251,6 +253,7 @@ public final class MicStreamer: MicrophoneStreaming {
             try? engine.inputNode.setVoiceProcessingEnabled(false)
         }
         running = false
+        noiseReducer = nil
         if let tail = chunker.flush() { onChunk?(tail) }
     }
 
@@ -262,11 +265,15 @@ public final class MicStreamer: MicrophoneStreaming {
             // A device can renegotiate its rate without stopping the tap.
             // Never feed a stale converter or splice its tail into a new route.
             converter = PCMConverter(from: buf.format)
+            if noiseReducer != nil { noiseReducer = SpeechNoiseReducer() }
             highPass = SpeechHighPass()
             chunker = PCMChunker()
         }
         guard var samples = converter?.convert(buf), !samples.isEmpty else { return }
-        if filterRumble { highPass.process(&samples) }
+        if filterRumble {
+            highPass.process(&samples)
+            noiseReducer?.process(&samples)
+        }
         onLevel?(AudioLevel.level(samples))
         for c in chunker.push(samples) { onChunk?(c) }
     }

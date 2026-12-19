@@ -111,6 +111,24 @@ private final class VoiceWorker {
     }
 }
 
+/// A quick screen reading is provisional. Even identical digits from
+/// another turn require a new render. A comparison is not a single value.
+struct SpokenReading: Equatable {
+    let task: String
+    let value: String
+
+    init?(_ value: String, task: String) {
+        guard !task.isEmpty, value.utf8.count <= 20,
+              value.range(of: #"\A-?[0-9]{1,12}(\.[0-9]{1,6})?\z"#, options: .regularExpression) != nil else { return nil }
+        self.task = task
+        self.value = value
+    }
+
+    func matches(_ text: String, task: String?) -> Bool {
+        self.task == task && value == text
+    }
+}
+
 /// All queue state and playback live on main. A stopped generation cannot
 /// begin playback even if the worker has already sent the whole reply.
 public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDelegate {
@@ -132,10 +150,11 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     private var failedRender = false
     private var generation = 0
     private var pending: UUID?
+    private var reading: SpokenReading?
     private var fallbackActive = false
     private let queue = DispatchQueue(label: "VoiceStation.neural", qos: .userInitiated)
     var isSpeaking: Bool { player != nil || fallback.isSpeaking }
-    var isPreparing: Bool { pending != nil || buffered != nil || !work.isEmpty }
+    var isPreparing: Bool { !work.isEmpty }
 #if DEBUG
     public var playback: ((Bool) -> Void)?
     public var fallbackUsed: (() -> Void)?
@@ -152,7 +171,34 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
 
     public func speak(_ text: String) { speak(text, didStart: nil) }
 
-    func speak(_ text: String, didStart: (() -> Void)?) {
+    // Render one possible reply on the existing local worker while Qwen
+    // verifies the screen. No Phrase exists until say supplies a final.
+    func prepareReading(_ text: String, task: String) {
+        guard !isSpeaking, !isPreparing, !failedRender, !fallbackActive,
+              reading == nil, let candidate = SpokenReading(text, task: task) else { return }
+        reading = candidate
+        render(text)
+    }
+
+    func discardReading() {
+        guard reading != nil else { return }
+        reading = nil
+        buffered = nil
+        if pending != nil {
+            pending = nil
+            worker?.close()
+            worker = nil
+        }
+    }
+
+    func speak(_ text: String, task: String? = nil, didStart: (() -> Void)?) {
+        if reading?.matches(text, task: task) == true {
+            reading = nil
+            work.append(Phrase(text: text, last: true, didStart: didStart))
+            playReady() // An in-flight render will call playReady on completion.
+            return
+        }
+        discardReading()
         let phrases = NaturalVoices.phrases(text)
         guard !phrases.isEmpty else { return }
         if fallbackActive { fallback.speak(text); return }
@@ -164,6 +210,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     }
 
     public func stop() {
+        reading = nil
         generation &+= 1
         work.removeAll()
         buffered = nil
@@ -178,6 +225,10 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
 
     private func renderNext() {
         guard pending == nil, buffered == nil, !failedRender, let text = work.first?.text else { return }
+        render(text)
+    }
+
+    private func render(_ text: String) {
         if worker == nil { worker = try? VoiceWorker(root: root) }
         guard let worker, var request = try? JSONSerialization.data(withJSONObject: [
             "text": text, "speaker": speaker, "speed": speed
@@ -192,7 +243,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
                 self.pending = nil
                 guard let data else { self.fail(); return }
                 self.buffered = data
-                self.playReady()
+                if self.reading == nil { self.playReady() }
             }
         }
         DispatchQueue.main.asyncAfter(deadline: .now()+30) { [weak self] in
@@ -226,6 +277,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         pending = nil
         worker?.close()
         worker = nil
+        if reading != nil { discardReading(); return }
         failedRender = true
         guard player == nil else { return }
         fallbackActive = true
