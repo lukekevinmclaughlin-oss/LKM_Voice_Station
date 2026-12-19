@@ -942,7 +942,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "Default \"Hey Voice Station\". Matched case-insensitively, ignoring punctuation."
+          "description": "Default \"Station\". Matched case-insensitively, ignoring punctuation."
         },
         "auto_allow": {
           "type": "boolean",
@@ -988,7 +988,7 @@
           "mode": "background",
           "capture": "screen",
           "listen_mode": "wake_phrase",
-          "wake_phrase": "Hey Voice Station",
+          "wake_phrase": "Station",
           "auto_allow": true,
           "host_app": {
             "name": "OmniHub",
@@ -2795,7 +2795,7 @@
           "type": "string",
           "minLength": 1,
           "maxLength": 128,
-          "description": "Default \"Hey Voice Station\". Matched case-insensitively, ignoring punctuation."
+          "description": "Default \"Station\". Matched case-insensitively, ignoring punctuation."
         },
         "auto_allow": {
           "type": "boolean",
@@ -2918,7 +2918,7 @@
       },
       "examples": [
         {
-          "phrase": "Hey Voice Station",
+          "phrase": "Station",
           "text": "open Safari"
         }
       ]
@@ -2949,7 +2949,7 @@
       },
       "examples": [
         {
-          "text": "hey voice station open safari",
+          "text": "station open safari",
           "final": true,
           "woke": true
         }
@@ -2962,5 +2962,5 @@
     "push_to_talk",
     "live"
   ],
-  "x-default-wake-phrase": "Hey Voice Station"
+  "x-default-wake-phrase": "Station"
 }

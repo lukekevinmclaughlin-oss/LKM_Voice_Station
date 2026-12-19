@@ -10,7 +10,7 @@ Exact visual matching, live model quality and speed equivalence remain unverifie
 
 ## Getting started
 
-Open **Live-Halo-Controls/VoiceStation.app** from the delivered files on the development Mac.
+Open **Live-Station/VoiceStation.app** from the delivered files on the development Mac.
 If you have the earlier version open, quit that copy before opening this one.
 The local build uses the Mac's existing development identity. The Apple silicon disk
 image is separately signed ad hoc and lacks notarization. Gatekeeper can block it.
@@ -39,6 +39,10 @@ microphone or right-click the menu-bar icon and choose **Follow my cursor**.
 Setup, Task details and General settings share that switch. A saved choice
 survives a restart. To hide Halo, turn off **Settings → General → Show the
 companion overlay**.
+
+**Wake phrase.** Choose **Settings → Voice → Wake phrase** to use “Station”.
+Try “Station, open Safari” or say “Station” and give the request within ten seconds.
+Voice Station keeps your custom phrase and current microphone mode.
 
 **Hear a reply.** In **Settings → Voice**, enable **Speak replies** and use
 **On this Mac**. On English systems, **Auto · Heart · Neural** uses the bundled
@@ -185,12 +189,13 @@ one of the four supported streaming protocols.
 
 ## Verification
 
-The table includes results from earlier builds. The latest batch covered macOS, Local Live, packaged speech and the affected Python features.
+The table includes results from earlier builds. The latest batch checked the wake phrase across macOS, the desktop controls, the packaged service and the protocol.
 
 | Check | Result |
 |---|---|
-| Swift | 781 passed in the default run with the practice fixture. Six tests were skipped. Four of those passed in a separate run against native macOS windows. Two opt-in Keychain tests remain skipped. |
-| Python | 1,129 passed and two skipped across the current focused runs. Ruff passed. The previous broader runs recorded 5,107 passes and 45 skips. |
+| Swift | 782 passed with the practice fixture. Six opt-in tests were skipped. Four native window checks passed on the preceding build. |
+| Python | 146 passed and one skipped in the wake phrase batch. Ruff passed. Earlier focused runs recorded 1,129 passes and two skips. |
+| Wake phrase | Simulated transcripts tested a direct request, wake alone, the ten-second window and word boundaries. Saved custom phrases persisted. The signed client and packaged service both default to Station. |
 | Local GGUF | The app scanner paired a two-part Qwen model with its vision file. The local server returned the search term and four button labels from a sample image. Cancellation and authenticated listing also passed. |
 | Local Live | All 12 questions in the last two six-turn runs matched exactly. All 12 answers passed the number or colour checks and played aloud. Earlier tests had microphone misses, including a failed session at high input levels. |
 | Earlier image comparisons | 48 of 54 numeric checks and 18 of 18 automatic captions passed across nine runs. The last six runs passed all 36 numeric checks, including three views in order and an increase of 150. Four questions needed keyboard retries. |

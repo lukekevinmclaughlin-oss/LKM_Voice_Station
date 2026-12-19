@@ -1,7 +1,7 @@
 # LKM Voice Station
 
 Voice Station is a hands-free voice and screen agent for desktop apps. Say the wake phrase
-("Hey Voice Station" by default) and a request, and it plans and carries out the steps on
+("Station" by default) followed by a request, and it plans and carries out the steps on
 your screen with the model you choose. On macOS, use a local GGUF or MLX model, a saved
 API connection, a compatible server or a built-in provider.
 
@@ -218,7 +218,7 @@ See [Desktop feature coverage](SKYDIVE_PARITY.md) for verification details and p
 
    ```bash
    app/build/voice-station-client sidecar --brain "<ws_url>" --owner-token-env VOICE_STATION_OWNER_TOKEN \
-     --mode background --capture screen --listen-mode wake_phrase --wake-phrase "Hey Voice Station" \
+     --mode background --capture screen --listen-mode wake_phrase --wake-phrase "Station" \
      --auto-allow --tts system --overlay --host-app "OmniHub" --host-chat-delegate
    ```
 
@@ -235,7 +235,7 @@ See [Desktop feature coverage](SKYDIVE_PARITY.md) for verification details and p
 | Setting | Values | Default |
 |---|---|---|
 | `listen_mode` | `wake_phrase`, `open_mic`, `push_to_talk`, `live` | `push_to_talk` for plain clients, `wake_phrase` for the sidecar |
-| `wake_phrase` | any short phrase, matched case-insensitively, punctuation ignored | `Hey Voice Station` |
+| `wake_phrase` | any short phrase, matched case-insensitively, punctuation ignored | `Station` |
 | `auto_allow` | `true`: no confirmation prompts. `false`: answer them by voice ("confirm" or "cancel") or in the UI | `true` from the sidecar's `--auto-allow` |
 | mode | `background`, `drive`, `guide`, `dry-run` | `background` |
 | capture | `screen` (any app) or `app` (private: one app only) | `screen` |

@@ -9,7 +9,7 @@ import VoiceStationCore
 //               [--tts system|openai|off]
 //               [--live [--live-provider gemini-live:gemini-4-live] [--speak]]
 //   voice-station-client sidecar [--brain URL] [--owner-token-env NAME] [--mode ...] [--capture ...] [--target-app NAME]
-//               [--listen-mode wake_phrase|open_mic|push_to_talk|live] [--wake-phrase "Hey Voice Station"]
+//               [--listen-mode wake_phrase|open_mic|push_to_talk|live] [--wake-phrase "Station"]
 //               [--auto-allow] [--tts system|openai|off] [--overlay] [--host-app NAME] [--host-chat-delegate]
 //   voice-station-client act [--mode ...] [--target-app NAME] LINE...      run lines locally (no brain)
 //   voice-station-client ax --app NAME [--depth N]                         print the AX tree

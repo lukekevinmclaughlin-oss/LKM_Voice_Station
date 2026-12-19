@@ -21,7 +21,14 @@ from ..audio import local_speech
 from ..audio.local_speech import LocalSpeechError, is_local
 from ..audio.early import EarlyTranscriber, early_enabled
 from ..audio.stt import AudioTooLong, MissingSTTKey, SpeechOff, make_stt, voice_stays_local
-from ..audio.utterance import clean_transcript, heard_speech, is_stop, match_wake_phrase, spoken_confirmation
+from ..audio.utterance import (
+    DEFAULT_WAKE_PHRASE,
+    clean_transcript,
+    heard_speech,
+    is_stop,
+    match_wake_phrase,
+    spoken_confirmation,
+)
 from ..audio.vad import EnergyVAD
 from ..brain import BrainConfig
 from ..brain.prompt import BACKGROUND_HINT
@@ -253,7 +260,6 @@ LIVE_TOOL_STOP_WAIT_S = 2.0
 MAX_TALK_S = 120
 
 LISTEN_MODES = frozenset({"wake_phrase", "open_mic", "push_to_talk", "live"})
-DEFAULT_WAKE_PHRASE = "Hey Voice Station"
 WAKE_WINDOW_S = 10.0
 SESSION_CONFIG_KEYS = frozenset({"live_muted", "listen_mode", "wake_phrase", "auto_allow", "host_app"})
 HF_FRAME_BYTES = 24000 * 2 * 30 // 1000  # 30 ms PCM16 at 24 kHz = 1440 bytes

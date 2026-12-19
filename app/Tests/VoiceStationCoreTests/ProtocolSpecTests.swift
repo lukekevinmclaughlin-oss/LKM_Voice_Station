@@ -18,6 +18,11 @@ import Testing
         throw CocoaError(.fileNoSuchFile)
     }
 
+    @Test func defaultWakePhraseMatchesSpec() throws {
+        let spec = try JSONSerialization.jsonObject(with: Data(contentsOf: Self.specURL())) as? [String: Any]
+        #expect(spec?["x-default-wake-phrase"] as? String == ListenMode.defaultWakePhrase)
+    }
+
     static func defs() throws -> [String: [String: Any]] {
         let spec = try JSONSerialization.jsonObject(with: Data(contentsOf: specURL())) as? [String: Any]
         return spec?["$defs"] as? [String: [String: Any]] ?? [:]
@@ -87,7 +92,7 @@ import Testing
         }
         let create = SessionCreate(displays: [DisplayInfo(id: 1, widthPt: 10, heightPt: 10, scale: 2, originX: 0, originY: 0)],
                                    mode: .background, inputBackend: "ax+pid", targetApp: "FixtureApp",
-                                   listenMode: .wakePhrase, wakePhrase: "Hey Voice Station", autoAllow: true,
+                                   listenMode: .wakePhrase, wakePhrase: ListenMode.defaultWakePhrase, autoAllow: true,
                                    hostApp: HostAppInfo(name: "OmniHub", bundleID: "com.example.omnihub", supportsChatDelegate: true))
         #expect(try keys(create).isSubset(of: known("SessionCreate")))
         let cfgUpdate = SessionConfigUpdate(listenMode: .openMic, wakePhrase: "Hey Omni", autoAllow: false,

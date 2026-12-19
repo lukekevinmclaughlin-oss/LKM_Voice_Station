@@ -167,6 +167,7 @@ def _word_spans(text: str) -> list[tuple[str, int, int]]:
     return out
 
 
+DEFAULT_WAKE_PHRASE = "Station"
 _WAKE_SEP_CHARS = " \t\r\n,:;!?.-—–"
 
 

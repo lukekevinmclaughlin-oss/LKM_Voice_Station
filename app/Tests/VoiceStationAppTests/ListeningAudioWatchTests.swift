@@ -385,6 +385,7 @@ private func runOverlayErrorReset(_ state: AppState) {
     state.speed = 1
     #expect(state.session?.actionInterval == 0)
     state.instructions = "Use Safari"
+    #expect(state.wakePhrase == "Station")
     state.preferredInput = .wakePhrase
     state.wakePhrase = "Hey Station"
     state.keepFocus = true

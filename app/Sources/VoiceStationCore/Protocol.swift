@@ -131,7 +131,7 @@ public struct SessionCreate: Codable, Equatable, Sendable {
     public var capabilities: [String]?
     /// How the microphone reaches the brain (`ListenMode`). Absent: push to talk.
     public var listen_mode: String?
-    /// Hands-free wake phrase (default "Hey Voice Station" on the brain).
+    /// Hands-free wake phrase (defaults to ListenMode.defaultWakePhrase on the brain).
     public var wake_phrase: String?
     /// Owner sessions only: never ask for confirmation (Esc twice still stops).
     public var auto_allow: Bool?
@@ -186,7 +186,7 @@ public enum ListenMode: String, Codable, CaseIterable, Sendable {
 
     /// Continuous microphone streaming (the brain segments utterances).
     public var streamsContinuously: Bool { self == .wakePhrase || self == .openMic }
-    public static let defaultWakePhrase = "Hey Voice Station"
+    public static let defaultWakePhrase = "Station"
 }
 
 /// The desktop app that embeds Voice Station (`host_app`).

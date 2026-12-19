@@ -577,7 +577,7 @@ struct SettingsView: View {
                 }
                 if state.preferredInput == .wakePhrase {
                     StationFieldRow(label: "Wake phrase", help: "Audio is transcribed while listening, including before the phrase.") {
-                        TextField("Hey Voice Station", text: $state.wakePhrase).frame(width: 180).disabled(state.micOpen)
+                        TextField(ListenMode.defaultWakePhrase, text: $state.wakePhrase).frame(width: 180).disabled(state.micOpen)
                     }
                 }
             }

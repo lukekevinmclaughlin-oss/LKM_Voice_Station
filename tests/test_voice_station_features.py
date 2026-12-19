@@ -19,7 +19,7 @@ from PIL import Image
 
 from brain_host import as_brain_host
 
-from voice_station.audio.utterance import match_wake_phrase, spoken_confirmation
+from voice_station.audio.utterance import DEFAULT_WAKE_PHRASE, match_wake_phrase, spoken_confirmation
 from voice_station.brain.prompt import system_prompt
 from voice_station.commands import MAX_CHAT_CHARS, Command, Rejected, parse_line
 from voice_station.config import Config
@@ -215,6 +215,10 @@ def test_mcp_bridge_honours_control_socket_override_and_data_dir(monkeypatch):
 @pytest.mark.parametrize(
     "utterance,phrase,want_match,want_rem",
     [
+        ("Station, open Safari", DEFAULT_WAKE_PHRASE, True, "open Safari"),
+        ("STATION!", DEFAULT_WAKE_PHRASE, True, ""),
+        ("stationary supplies", DEFAULT_WAKE_PHRASE, False, ""),
+        ("workstation setup", DEFAULT_WAKE_PHRASE, False, ""),
         ("Hey Voice Station open Safari", "Hey Voice Station", True, "open Safari"),
         ("Hey, Voice Station! Open Safari.", "Hey Voice Station", True, "Open Safari."),
         ("hey voice-station, scroll down", "Hey Voice Station", True, "scroll down"),
@@ -331,7 +335,7 @@ def test_session_create_defaults_and_session_config():
         await s.create({"modes": ["dry-run"], "mode": "dry-run"})
         # Absent listen_mode defaults to push_to_talk for existing PTT clients.
         assert s.listen_mode == "push_to_talk"
-        assert s.wake_phrase == "Hey Voice Station"
+        assert s.wake_phrase == SPEC["x-default-wake-phrase"] == "Station"
         assert s.auto_allow is False
         assert s.host_app is None
         assert s.supports_chat_delegate is False
@@ -339,7 +343,7 @@ def test_session_create_defaults_and_session_config():
         # Partial session.config updates only present fields.
         await s.receive(json.dumps({"type": "session.config", "data": {"listen_mode": "wake_phrase"}}))
         assert s.listen_mode == "wake_phrase"
-        assert s.wake_phrase == "Hey Voice Station"
+        assert s.wake_phrase == SPEC["x-default-wake-phrase"] == "Station"
 
         await s.receive(
             json.dumps(
@@ -622,10 +626,10 @@ def test_hands_free_segmentation_pipeline_wake_window_stop_busy_and_open_mic(mon
     async def run():
         transcripts: list[str] = [
             "just background chatter",
-            "Hey, Voice Station! Open Safari",
-            "Hey Voice Station",
+            "Station, Open Safari",
+            "Station",
             "scroll down",
-            "Hey Voice Station",
+            "station!",
             "too late utterance",
             "stop",
         ]
@@ -690,14 +694,14 @@ def test_hands_free_segmentation_pipeline_wake_window_stop_busy_and_open_mic(mon
         t2 = await ws.next_of("voice.transcript")
         w2 = await ws.next_of("voice.wake")
         assert t2["data"]["woke"] is True
-        assert w2["data"] == {"phrase": "Hey Voice Station", "text": "Open Safari"}
+        assert w2["data"] == {"phrase": "Station", "text": "Open Safari"}
         assert _schema_errors(w2) == []
         assert started_tasks == [("Open Safari", True)]
 
         # 3. Bare wake phrase -> voice.wake(text="") and opens 10 s window.
         await speak_once()
         w3 = await ws.next_of("voice.wake")
-        assert w3["data"] == {"phrase": "Hey Voice Station", "text": ""}
+        assert w3["data"] == {"phrase": "Station", "text": ""}
 
         # 4. Follow-up within 10 s -> executes without repeating wake phrase!
         now_val[0] += 5.0
@@ -716,7 +720,7 @@ def test_hands_free_segmentation_pipeline_wake_window_stop_busy_and_open_mic(mon
         assert stop_calls == 1
 
         # 7. Busy session emits an error instead of crashing.
-        transcripts.append("Hey Voice Station, open Notes")
+        transcripts.append("Station, open Notes")
         s.acting = True
         await speak_once()
         s.acting = False

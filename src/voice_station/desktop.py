@@ -36,6 +36,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .audio.utterance import DEFAULT_WAKE_PHRASE
 
 LOCAL_VOICE = "Local Live"
 
@@ -561,7 +562,7 @@ class Controls(QWidget):
         speed = choice("Action speed", "speed", ["Balanced", "Deliberate", "Fast"])
         provider = choice("Voice model", "provider", ["openai-realtime:gpt-realtime-2.1", "gemini-live:gemini-live-1", LOCAL_VOICE])
         listen = choice("Microphone mode", "listen", ["Live", "One request", "Wake phrase", "Open mic"])
-        wake = QLineEdit(self.settings.value("wake", "Hey Voice Station"))
+        wake = QLineEdit(self.settings.value("wake", DEFAULT_WAKE_PHRASE))
         wake.setMaxLength(128)
         form.addRow("Wake phrase", wake)
         spoken = QCheckBox("Play hosted Live voice replies")
@@ -586,7 +587,7 @@ class Controls(QWidget):
                 self.settings.setValue(key, widget.currentText())
             self.settings.setValue("private", private.text().strip())
             self.settings.setValue("listen", listen.currentText())
-            self.settings.setValue("wake", wake.text().strip() or "Hey Voice Station")
+            self.settings.setValue("wake", wake.text().strip() or DEFAULT_WAKE_PHRASE)
             self.settings.setValue("spoken", spoken.isChecked())
             self.settings.setValue("fast", fast.isChecked())
             self.settings.setValue("focus", focus.isChecked())
@@ -846,7 +847,7 @@ class Controls(QWidget):
         if not self.live:
             mode = {"One request": "push_to_talk", "Wake phrase": "wake_phrase", "Open mic": "open_mic"}
             selected = mode[self.settings.value("listen", "One request")]
-            phrase = self.settings.value("wake", "Hey Voice Station")
+            phrase = self.settings.value("wake", DEFAULT_WAKE_PHRASE)
             self.send("listen", mode=selected, phrase=phrase)
             self.recording = True
             self.message({"wake_phrase": phrase, "open_mic": "Listening", "push_to_talk": "Tap mic to send"}[selected])

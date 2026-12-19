@@ -572,7 +572,7 @@ final class AppState: ObservableObject {
         self.localEngine = LocalEngineSupervisor(autoDetect: store === UserDefaults.standard)
         let d = store
         preferredInput = ListenMode(rawValue: d.string(forKey: "barInput") ?? "") ?? .live
-        wakePhrase = d.string(forKey: "wakePhrase") ?? "Hey Voice Station"
+        wakePhrase = d.string(forKey: "wakePhrase") ?? ListenMode.defaultWakePhrase
         instructions = d.string(forKey: "customInstructions") ?? ""
         responsiveLive = d.bool(forKey: "responsiveLive")
         keepFocus = d.bool(forKey: "keepFocus")
