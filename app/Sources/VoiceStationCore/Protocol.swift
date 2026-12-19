@@ -205,6 +205,7 @@ public struct HostAppInfo: Codable, Equatable, Sendable {
 /// `session.config`: only the fields present change.
 public struct SessionConfigUpdate: Codable, Equatable, Sendable {
     public var live_muted: Bool? = nil
+    public var follow_screen: String? = nil
     public var listen_mode: String?
     public var wake_phrase: String?
     public var auto_allow: Bool?
@@ -215,7 +216,7 @@ public struct SessionConfigUpdate: Codable, Equatable, Sendable {
         self.auto_allow = autoAllow
         self.host_app = hostApp
     }
-    public var isEmpty: Bool { live_muted == nil && listen_mode == nil && wake_phrase == nil && auto_allow == nil && host_app == nil }
+    public var isEmpty: Bool { follow_screen == nil && live_muted == nil && listen_mode == nil && wake_phrase == nil && auto_allow == nil && host_app == nil }
 }
 
 /// `host.chat.result`: the host chat LLM's reply (`ok`) or why it could not ask.
@@ -371,6 +372,8 @@ public struct LiveState: Codable, Equatable, Sendable {
 }
 
 public struct LiveTranscript: Codable, Equatable, Sendable {
+    public var follow_id: String? = nil
+    public var reading: Bool? = nil
     public var role: String  // user | agent
     public var text: String
     public var final: Bool?

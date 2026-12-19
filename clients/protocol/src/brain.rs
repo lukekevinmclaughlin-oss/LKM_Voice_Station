@@ -607,6 +607,10 @@ pub enum Speaker {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]
 #[serde(deny_unknown_fields)]
 pub struct LiveTranscript {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reading: Option<bool>,
     pub role: Speaker,
     pub text: String,
     #[serde(rename = "final", default, skip_serializing_if = "Option::is_none")]

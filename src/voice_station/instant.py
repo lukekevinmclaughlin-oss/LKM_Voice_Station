@@ -64,7 +64,7 @@ _SCREEN_CHANGE = re.compile(
     r"(?:(?:show|tell) me )?"
     r"(?:what (?:just |has |has just )?changed|what's changed|what's different|what (?:just )?appeared)"
     r"(?: (?:on (?:my |the |this )?screen|here|in (?:the |this )?(?:window|app)|since (?:then|a moment ago)))?"
-    r"|compare (?:this|the current) screen (?:with|to) (?:the )?(?:last|previous) (?:screen|one)"
+    r"|compare (?:this|the current|the|my) screen (?:with|to) (?:the )?(?:last|previous) (?:screen|one)"
     r"|(?:tell me )?how much did the (?:number|score|total|count|price|value) "
     r"(?:change|increase|decrease) (?:since|from) the (?:previous|last) screen"
     r")[.?!]*"

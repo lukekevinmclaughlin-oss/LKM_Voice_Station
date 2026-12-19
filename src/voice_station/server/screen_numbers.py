@@ -1,6 +1,6 @@
 """Optional, local digit reading for questions about a numerical screen change.
 
-The two JPEGs are already approved for this turn. A short-lived worker reads
+The two or three JPEGs are already approved for this turn. A short-lived worker reads
 them from a pipe. Never write screenshots or recognized text to a file.
 """
 import asyncio
@@ -43,7 +43,7 @@ def _worker():
     import objc
 
     objc.loadBundle("Vision", {}, bundle_path="/System/Library/Frameworks/Vision.framework", scan_classes=False)
-    for _ in range(2):
+    for _ in range(3):
         size = int.from_bytes(sys.stdin.buffer.read(4), "big")
         if not 0 < size <= 8_000_000:
             return
@@ -54,12 +54,16 @@ def _worker():
 
 
 async def read_pair(before, after):
+    return await read_sequence(before, after)
+
+
+async def read_sequence(*pictures):
     """Fail open to ordinary vision reasoning if the local check is unavailable."""
     if sys.platform != "darwin" or getattr(sys, "frozen", False) or not sys.executable:
         return None
-    if not all(0 < len(jpeg) <= 8_000_000 for jpeg in (before, after)):
+    if len(pictures) not in (2, 3) or not all(0 < len(jpeg) <= 8_000_000 for jpeg in pictures):
         return None
-    data = b"".join(len(jpeg).to_bytes(4, "big") + jpeg for jpeg in (before, after))
+    data = b"".join(len(jpeg).to_bytes(4, "big") + jpeg for jpeg in pictures)
     try:
         # Keep the websocket responsive. The worker has no need for the
         # model credentials or other environment of the running service.
@@ -69,11 +73,28 @@ async def read_pair(before, after):
             timeout=1.5, check=True, env={},
         )
         lines = result.stdout.decode("ascii").splitlines()
-        if len(lines) == 2 and all(single_number([(line, 1)]) for line in lines):
+        if len(lines) == len(pictures) and all(single_number([(line, 1)]) for line in lines):
             return tuple(lines)
     except (OSError, UnicodeError, subprocess.SubprocessError):
         pass
     return None
+
+
+async def quick_read(session, before, after, *, current, readings=None, follow_id=None):
+    """Ephemeral local OCR, independent of the model stream and its timings."""
+    from .dispatch import frame_scope
+
+    if readings is None:
+        readings = await read_pair(before.jpeg, after.jpeg)
+    if not readings or len(set(readings)) == 1 or not current():
+        return
+    latest = session.ring.newest()
+    if (not session.local_live or not session.owner or session.guard_tripped() or session.stopping
+            or session.frame_hold(before) or session.frame_hold(after) or session.frame_hold(latest)
+            or not latest or frame_scope(latest) != frame_scope(after) or latest.jpeg != after.jpeg):
+        return
+    extra = {"follow_id": follow_id} if follow_id else {}
+    await session.emit("live.transcript", role="agent", text=" → ".join(readings), final=False, reading=True, **extra)
 
 
 if __name__ == "__main__":

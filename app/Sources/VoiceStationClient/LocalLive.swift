@@ -25,6 +25,8 @@ struct LocalUtterance {
     private var roomLevel = -100.0
     private var voiced = 0
     private var quiet = 0
+    private var transientBytes = 0
+    private var quietTail = 0
     private(set) var recording = false
     var leadIn: Data { buffer }
     var exceededLimit: Bool { overflow }
@@ -78,8 +80,23 @@ struct LocalUtterance {
             return .waiting
         }
         if buffer.count > 30_000 * Self.ms { overflow = true; buffer.removeAll() }
-        quiet = loud ? 0 : quiet + chunk.count
-        guard quiet >= pause else { return .waiting }
+        // A brief, marginal noise spike in a loud room should not reset
+        // a whole pause. Require actual quiet on both sides, and never
+        // count the spike itself toward the endpoint.
+        if loud {
+            quietTail = 0
+            if idle > threshold, quiet >= 120 * Self.ms, energy <= idle + 3,
+               transientBytes + chunk.count <= 80 * Self.ms {
+                transientBytes += chunk.count
+            } else {
+                quiet = 0
+                transientBytes = 0
+            }
+        } else {
+            quiet += chunk.count
+            quietTail += chunk.count
+        }
+        guard quiet >= pause, quietTail >= 120 * Self.ms else { return .waiting }
         defer {
             // After a loud-room endpoint, learn the background so it
             // cannot immediately open another recording on its own.
@@ -88,6 +105,8 @@ struct LocalUtterance {
             recording = false
             overflow = false
             quiet = 0
+            quietTail = 0
+            transientBytes = 0
             voiced = 0
         }
         return overflow ? .tooLong : .speech(buffer)
@@ -106,6 +125,8 @@ final class LocalDictation {
     private var ready = false
     private var stream: LocalSpeechStream?
     private var endBuffer: Data?
+    private var prefix = Data()
+    private static let maxBytes = 30 * 24_000 * 2
     private var lastPartial = ""
     var prepared: () -> Void = {}
     var abandonPreview: () -> Void = {}
@@ -121,6 +142,7 @@ final class LocalDictation {
     }
 
     func reset() {
+        prefix = Data()
         discardRecognition()
         detector = LocalUtterance(fast: fast)
     }
@@ -163,12 +185,17 @@ final class LocalDictation {
         let wasRecording = detector.recording
         let result = detector.append(chunk)
         if detector.recording && !wasRecording {
+            // A second onset can beat the recognizer's final callback. Join
+            // the PCM once so neither a cough nor a continuation drops the
+            // first phrase or submits an incomplete instruction.
+            prefix = endBuffer ?? Data()
             discardRecognition()
             let token = revision
             stream = (recognizer as? StreamingOnDeviceRecognizer)?.stream(locale: locale) { [weak self] result in
                 guard let self, self.revision == token, self.stream != nil else { return }
                 self.receive(result)
             }
+            if !prefix.isEmpty { stream?.append(prefix) }
             stream?.append(detector.leadIn)
         } else if detector.exceededLimit || result == .tooLong {
             if stream != nil { discardRecognition() }
@@ -180,14 +207,21 @@ final class LocalDictation {
         case .tooLong:
             reset()
             problem("Please pause between requests. Local Live heard over 30 seconds without a pause.")
-        case .speech(let pcm):
+        case .speech(let tail):
+            guard prefix.count + tail.count <= Self.maxBytes else {
+                reset()
+                problem("Please pause between requests. The combined recording exceeded 30 seconds.")
+                return
+            }
+            let pcm = prefix.isEmpty ? tail : prefix + tail
+            prefix = Data()
             guard let stream else { recognizeBuffer(pcm); return }
             endBuffer = pcm
             let token = revision
             // A stalled Speech callback must not leave the bar stuck on a
             // tentative caption. Retry the complete recording on device.
             work = Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
                 guard !Task.isCancelled, let self, self.revision == token, let pcm = self.endBuffer else { return }
                 self.recognizeBuffer(pcm)
             }
@@ -204,6 +238,10 @@ final class LocalDictation {
             preview(words)
         case .final(let text) where endBuffer != nil:
             let words = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if words.isEmpty, let pcm = endBuffer, !lastPartial.isEmpty {
+                recognizeBuffer(pcm)
+                return
+            }
             discardRecognition(submitting: !words.isEmpty)
             if !words.isEmpty { transcript(words) }
         case .final, .failed:
@@ -216,6 +254,7 @@ final class LocalDictation {
 
     private func recognizeBuffer(_ pcm: Data) {
         discardRecognition()
+        endBuffer = pcm
         let token = revision
         work = Task { @MainActor [weak self, recognizer, locale] in
             do {
@@ -223,11 +262,13 @@ final class LocalDictation {
                 let result = try await recognizer.transcribe(pcm, locale: locale)
                 guard let self, self.revision == token else { return }
                 self.work = nil
+                self.endBuffer = nil
                 let text = result.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !text.isEmpty { self.transcript(text) }
             } catch {
                 guard let self, self.revision == token else { return }
                 self.work = nil
+                self.endBuffer = nil
                 if error as? OnDeviceSpeechError == .nothingHeard || (error as NSError).code == 1110 { return }
                 self.problem("On-device recognition failed. Check your language or pick a speech model in Settings → Voice.")
             }

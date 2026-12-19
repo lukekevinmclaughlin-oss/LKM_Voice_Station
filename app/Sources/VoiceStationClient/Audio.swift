@@ -169,6 +169,10 @@ public final class MicStreamer: MicrophoneStreaming {
                                      &id, UInt32(MemoryLayout<UInt32>.size))
         }
         let fmt = Self.tapFormat(hardware: input.inputFormat(forBus: 0), node: input.outputFormat(forBus: 0))
+        guard fmt.channelCount > 0, fmt.sampleRate.isFinite, fmt.sampleRate > 0 else {
+            throw NSError(domain: "VoiceStation.Microphone", code: 1,
+                          userInfo: [NSLocalizedDescriptionKey: "The microphone has no usable audio format."])
+        }
         converter = PCMConverter(from: fmt)
         input.installTap(onBus: 0, bufferSize: 1024, format: fmt) { [weak self] buf, _ in self?.handle(buf) }
         do {

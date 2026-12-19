@@ -65,6 +65,9 @@ for a directly loaded model.
   Wait for “Preparing speech…” to clear. The bar previews words as you speak.
   A correction can pause an active Drive task.
   Only a completed transcript goes to the planner. Muting discards unfinished speech.
+  If an idle Local Live mic stops delivering audio buffers, the app tries to restart
+  the selected input once after three seconds. A continuing outage stops Live
+  after twelve seconds. Silence while the mic delivers audio is fine.
 - Pause after each request. The local planner checks the latest permitted screen and uses
   the same action and confirmation rules as typed tasks. Try **Guide** and ask “Where is
   the search field?” Then type or say a correction. **Fast** shortens the pause needed
@@ -77,6 +80,13 @@ for a directly loaded model.
   on the shared screen for up to 45 seconds. It highlights a match and responds
   locally. The watch itself never clicks, types or sends a model request. Cancel
   from the bar menu or say “Stop watching.” A new request also ends the watch.
+- To hear changes without asking each time, start **Local Live** in **Guide**,
+  share a screen, leave the mic on and choose **Follow screen changes for 2 minutes**
+  in the bar menu. You can also type “Follow my screen” or say it with Apple
+  on-device speech. Turn on **Speak replies** to hear the captions. This uses
+  your local vision model and cannot click or type. Rapid changes can merge.
+  To finish early, choose **Stop following screen changes** or say “Stop following.”
+  A new request, mute, a capture hold or a change of shared area also ends it.
 - After changing the page, ask “What just changed on the screen?” or “Compare this
   screen with the previous one.” Local Live can use one different frame from the
   existing buffer, up to five seconds old when typing or ten seconds when speaking.
@@ -85,11 +95,13 @@ for a directly loaded model.
 - For a longer sequence, ask “Walk me through the last few screen changes.”
   Local Live can use up to three recent views in time order. Repeated idle frames
   are skipped. Older views can fall out of the buffer on busy screens. This needs
-  a planner that accepts multiple images.
+  a planner that accepts multiple images. In **Fast**, older comparison images
+  are limited to 896 pixels on the long side. The current view keeps its detail.
 - For a numeric comparison, ask “How much did the total increase from the previous
   screen?” The planner uses the two images without earlier conversation answers.
   On macOS, if each screen shows a single standalone number, Apple Vision can also
-  supply a second reading of the digits. Check the original values before relying
+  show **Quick read** for two or three views before Qwen answers. This estimate
+  is separate from the model reply. Check the original values before relying
   on an answer. Busy screens, OCR errors and model errors can affect results.
 - In **Guide**, the bar can show the first words of the local model’s answer as
   it writes. A trailing ellipsis marks a draft. Only complete lines can be spoken.

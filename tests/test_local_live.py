@@ -182,6 +182,7 @@ def test_recent_screen_comparison_is_only_requested_for_direct_questions():
     from voice_station.instant import asks_for_guidance, asks_for_screen_change
 
     for question in ("Compare this screen with the previous one.",
+                     "Compare the screen with the previous one.", "Compare my screen to the last screen.",
                      "How much did the score increase from the previous screen?",
                      "Could you compare the current screen to the last screen?",
                      "What changed?", "What's different here?", "What just appeared on my screen?",
@@ -312,6 +313,50 @@ def test_comparison_ocr_is_private_and_bound_to_both_approved_frames(monkeypatch
         asyncio.run(run(reason))
 
 
+def test_sequence_reading_requires_the_same_three_approved_frames(monkeypatch):
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.server import screen_numbers
+    from voice_station.types import Frame
+
+    async def run(reason):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        b = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        b.screen_sequence = True
+        b.task = "Walk me through the last few screen changes."
+
+        def push(content, display=1):
+            meta = {"display": display, "meta_received": True, "scale": 2}
+            return s.ring.push(Frame(content, 128, 96, s.clock.now(), meta=meta))
+
+        push(b"first", 2 if reason == "scope" else 1)
+        push(b"second")
+        push(b"third")
+        reader = AsyncMock(return_value=("410", "762", "230"))
+        monkeypatch.setattr(screen_numbers, "read_sequence", reader)
+        await b._check_numbers()
+        if reason == "scope":
+            reader.assert_not_awaited()
+        else:
+            reader.assert_awaited_once_with(b"first", b"second", b"third")
+        if reason == "change":
+            push(b"fourth")
+        if reason == "hold":
+            s.note_frames_held("private field")
+        frames = b._turn_frames(1)
+        if reason == "valid":
+            assert len(frames) == 3
+            assert "410 → 762 → 230" in b.hints[-1]
+            assert b.hints[-1] in b.private_hints
+        else:
+            assert not any("410" in h or "762" in h or "230" in h for h in b.hints)
+        await s.live_stop()
+
+    for reason in ("valid", "scope", "hold", "change"):
+        asyncio.run(run(reason))
+
+
 def test_recent_sequence_requires_explicit_request_and_matching_scope():
     from voice_station.instant import asks_for_screen_sequence, asks_for_guidance
     from voice_station.providers.fake import FakeProvider
@@ -345,6 +390,240 @@ def test_recent_sequence_requires_explicit_request_and_matching_scope():
         assert b._turn_frames(2) == [fourth]
         s.note_frames_held("private field")
         assert b._turn_frames(1) == [fourth]
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_narration_debounces_changes_and_never_acts_or_queues_duplicate_views(monkeypatch):
+    from voice_station.server import narration
+    from voice_station.types import Frame
+
+    seen = []
+    first = asyncio.Event()
+    release = asyncio.Event()
+
+    class Captions:
+        async def stream(self, messages, *, images, max_tokens):
+            seen.append([im.jpeg for im in images])
+            if len(seen) == 1:
+                first.set()
+                await release.wait()
+            yield "The menu closed." if len(seen) == 1 else "click 100 200"
+
+    monkeypatch.setattr(narration, "get_provider", lambda *_: Captions())
+    monkeypatch.setattr(narration.ChangeNarrator, "delay", 0.015)
+    monkeypatch.setattr(narration.ChangeNarrator, "interval", 0.005)
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+
+        async def add(data, display=1, changed=True):
+            f = s.ring.push(Frame(data, 100, 100, s.clock.now(), changed=changed))
+            await send(s, "media.frame.meta", seq=f.seq, display=display, scale=1)
+
+        await add(b"initial")
+        await send(s, "session.config", follow_screen="sample")
+        await add(b"initial", changed=False)
+        await asyncio.sleep(0.03)
+        assert not seen
+        await add(b"b")
+        await add(b"c")
+        await asyncio.wait_for(first.wait(), 1)
+        await add(b"d")
+        await add(b"e")
+        release.set()
+        for _ in range(100):
+            await asyncio.sleep(0.005)
+            if len(seen) >= 2:
+                break
+        assert seen == [[b"initial", b"c"], [b"c", b"e"]]
+        s.emit.assert_any_await("live.transcript", role="agent", text="The menu closed.", final=True, follow_id="sample")
+        assert not any(c.args[0].startswith(("computer.input", "task.")) for c in s.emit.await_args_list)
+        assert not s.turn_busy() and not s.history
+        await add(b"other", display=2)
+        assert s.narration is None
+        s.emit.assert_any_await("live.transcript", role="agent", text="", final=True, follow_id="sample")
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_screen_follow_expires_without_a_model_error(monkeypatch):
+    from voice_station.server import narration
+
+    monkeypatch.setattr(narration.ChangeNarrator, "duration", 0.02)
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        await send(s, "session.config", follow_screen="timer")
+        s.emit.reset_mock()
+        await asyncio.wait_for(s.narration.job, 1)
+        assert s.narration is None
+        s.emit.assert_awaited_once_with("live.transcript", role="agent", text="", final=True, follow_id="timer")
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_follow_requires_owned_guide_and_cancels_outstanding_generation(monkeypatch):
+    from voice_station.server import narration
+    from voice_station.types import Frame
+
+    monkeypatch.setattr(narration.ChangeNarrator, "delay", 0.001)
+
+    async def run(reason):
+        s = session()
+        with pytest.raises(ValueError):
+            await send(s, "session.config", follow_screen="test")
+        await s.live_start("local-live:device")
+        with pytest.raises(ValueError):
+            await send(s, "session.config", follow_screen="test")
+        s.mode = "guide"
+        s.owner = False
+        with pytest.raises(ValueError):
+            await send(s, "session.config", follow_screen="test")
+        s.owner = True
+        started = asyncio.Event()
+
+        async def delayed(*_):
+            started.set()
+            await asyncio.sleep(20)
+            return "Should not be spoken"
+
+        monkeypatch.setattr(narration.ChangeNarrator, "describe", delayed)
+        await send(s, "session.config", follow_screen="test")
+        for data in [b"one", b"two"]:
+            f = s.ring.push(Frame(data, 100, 100, s.clock.now()))
+            await send(s, "media.frame.meta", seq=f.seq, display=1)
+        await asyncio.wait_for(started.wait(), 1)
+        job = s.narration.job
+        if reason == "hold":
+            s.note_frames_held("secure_input")
+        elif reason == "cancel":
+            await send(s, "session.config", follow_screen="")
+        elif reason == "mute":
+            await send(s, "session.config", live_muted=True)
+        else:
+            await s.live_stop()
+        await asyncio.gather(job, return_exceptions=True)
+        assert s.narration is None and job.cancelled()
+        assert not any(c.kwargs.get("follow_id") for c in s.emit.await_args_list)
+        await s.live_stop()
+
+    for reason in ("hold", "cancel", "mute", "stop"):
+        asyncio.run(run(reason))
+
+
+def test_narration_preview_scales_only_large_frames_preserving_original():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from voice_station.server.narration import preview
+    from voice_station.types import Frame
+
+    data = BytesIO()
+    Image.new("RGB", (1280, 960), "red").save(data, "JPEG")
+    original = Frame(data.getvalue(), 1280, 960, 2.0, seq=4)
+    small = preview(original, 768)
+    assert (small.width, small.height, small.seq) == (768, 576, 4)
+    assert preview(small, 768) is small
+    assert (original.width, original.jpeg) == (1280, data.getvalue())
+
+
+def test_long_spoken_comparison_keeps_both_views_without_increasing_ring_capacity():
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        b = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        b.spoken_comparison = True
+
+        async def add(data, changed, display=1):
+            f = s.ring.push(Frame(data, 100, 100, s.clock.now(), changed=changed))
+            await send(s, "media.frame.meta", seq=f.seq, display=display)
+            return f
+
+        old = await add(b"first", True)
+        old.t -= 8.5
+        await add(b"last", True)
+        for _ in range(15):
+            latest = await add(b"last", False)
+        assert len(s.ring.latest(100)) <= s.cfg.ring_size
+        assert b._turn_frames(1) == [old, latest]
+        old.t -= 2
+        assert b._turn_frames(1) == [latest]
+        await add(b"private", True, display=2)
+        same = await add(b"private", False)
+        assert b._turn_frames(1) == [same]
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_fast_comparison_reduces_prior_images_only_and_rechecks_after_resize():
+    from io import BytesIO
+
+    from PIL import Image
+
+    from voice_station.providers.fake import FakeProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        b = s.brain(model=FakeProvider(), planning=True, compare_recent_screen=True)
+        b.screen_sequence = True
+        for color in ("red", "green", "blue"):
+            data = BytesIO()
+            Image.new("RGB", (1280, 960), color).save(data, "JPEG")
+            s.ring.push(Frame(data.getvalue(), 1280, 960, s.clock.now(), meta={"meta_received": True, "display": 1}))
+        await b._prepare_past_images()
+        views = b._turn_frames(1)
+        assert [f.width for f in views] == [896, 896, 1280]
+        assert views[-1] is s.ring.newest()
+        assert all(f.width == 1280 for f in s.ring.latest(3))
+        s.note_frames_held("secure_input")
+        assert b._turn_frames(1) == [views[-1]]
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_quick_read_requires_current_pair_and_never_uses_the_action_channel(monkeypatch):
+    from voice_station.server import screen_numbers
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+
+        def add(data):
+            return s.ring.push(Frame(data, 100, 100, s.clock.now(), meta={"display": 1, "meta_received": True}))
+
+        before, after = add(b"first"), add(b"last")
+        monkeypatch.setattr(screen_numbers, "read_pair", AsyncMock(return_value=("25", "51")))
+        s.emit.reset_mock()
+        await screen_numbers.quick_read(s, before, after, current=lambda: True, follow_id="a")
+        s.emit.assert_awaited_once_with("live.transcript", role="agent", text="25 → 51", final=False, reading=True, follow_id="a")
+        s.emit.reset_mock()
+        await screen_numbers.quick_read(s, before, after, current=lambda: False)
+        add(b"new")
+        await screen_numbers.quick_read(s, before, after, current=lambda: True)
+        add(b"last")
+        s.note_frames_held("secure_input")
+        await screen_numbers.quick_read(s, before, after, current=lambda: True)
+        s.emit.assert_not_awaited()
         await s.live_stop()
 
     asyncio.run(run())

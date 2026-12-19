@@ -95,9 +95,11 @@ public final class AppleOnDeviceSpeech: OnDeviceRecognizer {
                 "menu bar", "sidebar", "toolbar", "text field", "checkbox",
                 "tab", "window", "Dock", "Finder", "screen", "screenshot",
                 "trackpad", "keyboard shortcut", "Command key", "scroll bar",
-                "dialog", "button", "Voice Station"
+                "dialog", "button", "Voice Station", "current screen",
+                "previous screen", "screen changes", "previous window"
             ]
         }
+        r.taskHint = .dictation
         r.requiresOnDeviceRecognition = true
         r.shouldReportPartialResults = false
         return r

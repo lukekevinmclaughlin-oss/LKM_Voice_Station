@@ -13,8 +13,13 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private let engine = LocalEngineSupervisor(autoDetect: false)
     private let brain = BrainProcess()
     private let mic = MicStreamer()
-    private let cue = Process()
-    private let question = "What changed on the screen?"
+    private var cue = Process()
+    private let conversation = CommandLine.arguments.contains("--conversation")
+    private var spokenStep: Bool { useMic && (step == 1 || (conversation && step == 3)) }
+    private var question: String {
+        if conversation && step == 3 { return "Compare this screen with the previous one." }
+        return "What changed on the screen?"
+    }
     private let started = ProcessInfo.processInfo.systemUptime
     private var now: Double { ProcessInfo.processInfo.systemUptime - started }
     private var session: ClientSession?
@@ -24,6 +29,8 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private var sawPreview = false
     private var watching = false
     private var watchStart: Double?
+    private var followStart: Double?
+    private var followCount = 0
     private var finished = false
     private var practicePages: URL?
     private var ready = false
@@ -41,6 +48,8 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private var lastSound = 0.0
     private var levels = [Int]()
     private var accepted = false
+    private var matches = 0
+    private var variants = 0
     private var errors = 0
     private var frames = 0
     private let cards = [[284], [438,762], [591,762], [762,438], [225,375], [410,762,230]]
@@ -52,7 +61,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         let args = CommandLine.arguments
         if let index = args.firstIndex(of: "--practice-pages") {
             guard index + 1 < args.count, !microphone, !test.windowCapture, !args.contains("--check-watch")
-            else { test.log("Practice pages require a directory and typed input only"); exit(2) }
+            else { test.log("Practice pages require a directory and no mic, window capture or label watch"); exit(2) }
             test.practicePages = URL(fileURLWithPath: args[index+1], isDirectory: true)
         }
         test.useMic = microphone
@@ -76,7 +85,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         brain.stop()
         engine.stopSync()
         try? FileManager.default.removeItem(at: brain.logURL)
-        log("end code=\(code) errors=\(errors) mic_match=\(accepted) frames=\(frames)")
+        log("end code=\(code) errors=\(errors) mic_match=\(matches == (conversation ? 2 : 1)) variants=\(variants) frames=\(frames)")
         exit(code)
     }
 
@@ -159,11 +168,16 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             self.ready = true
             self.log("local speech ready")
             if CommandLine.arguments.contains("--check-watch") { self.testWatch() }
-            else { self.next() }
+            else { self.afterWatch() }
         }
         client.events.localWatch = { name in self.watching = name != nil }
         client.events.localPreview = { text in
             if !self.firstPreview && !text.isEmpty { self.firstPreview = true; self.log("speech partial") }
+        }
+        client.events.localReading = { text in
+            if !text.isEmpty, let start = self.followStart ?? self.submitted {
+                self.log(String(format: "quick read +%.3fs ", self.now - start) + text)
+            }
         }
         client.events.localReplyDraft = { text in
             if !text.isEmpty, !self.sawPreview, let start = self.submitted {
@@ -181,17 +195,45 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         client.events.error = { e in self.errors += 1; self.log("error \(e.code)") }
         client.events.clock = { t in self.log("inference \(t.inf ?? -1) line \(t.line ?? -1)") }
         client.events.say = { line in
+            if let start = self.followStart {
+                let elapsed = self.now - start
+                self.followStart = nil
+                self.log(String(format: "follow caption +%.3fs ", elapsed) + String(line.prefix(320)))
+                let caption = line.lowercased()
+                let matched: Bool
+                if self.practicePages != nil {
+                    matched = self.followCount == 0 ? caption.contains("star") :
+                        ["orchard", "three", "3 projects", "all projects"].contains(where: { caption.contains($0) })
+                } else {
+                    matched = line.contains(self.followCount == 0 ? "762" : "946")
+                }
+                self.log("follow_keyword_check=\(matched)")
+                if !matched { self.errors += 1 }
+                self.followCount += 1
+                if self.followCount == 1 {
+                    Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 600_000_000)
+                        guard await self.followFrame(2) else { self.finish(9); return }
+                        self.followStart = self.now
+                    }
+                } else {
+                    self.session?.setScreenFollowing(false)
+                    self.log("follow complete without planner task")
+                    DispatchQueue.main.asyncAfter(deadline: .now()+0.5) { self.next() }
+                }
+                return
+            }
             if self.step == -1 {
                 guard let start = self.watchStart, line.contains("675"), !self.watching else { self.finish(11); return }
                 self.log(String(format: "watch matched +%.3fs with no task", self.now - start))
                 self.watchStart = nil
-                DispatchQueue.main.asyncAfter(deadline: .now()+0.3) { self.next() }
+                DispatchQueue.main.asyncAfter(deadline: .now()+0.3) { self.afterWatch() }
                 return
             }
             guard let start = self.submitted else { return }
             self.firstReply = true
             self.reply += " " + line
-            if self.useMic && self.step == 1 { self.pendingLines += 1 }
+            if self.spokenStep { self.pendingLines += 1 }
             self.log(String(format: "reply +%.3fs ", self.now-start) + String(line.prefix(350)))
         }
         client.events.task = { task in
@@ -220,6 +262,26 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         client.start()
     }
 
+    private func followFrame(_ index: Int) async -> Bool {
+        if let practicePages {
+            return practiceFrame(practicePages, name: index == 1 ? "after.png" : "before.png")
+        }
+        return await show([310, 762, 946][index])
+    }
+
+    private func afterWatch() {
+        guard CommandLine.arguments.contains("--check-follow") else { next(); return }
+        Task { @MainActor in
+            guard await followFrame(0) else { finish(9); return }
+            session?.sendText("Follow screen changes")
+            try? await Task.sleep(nanoseconds: 650_000_000)
+            guard await followFrame(1) else { finish(9); return }
+            followStart = now
+            try? await Task.sleep(nanoseconds: 65_000_000_000)
+            if followCount != 2 { log("follow timed out"); finish(12) }
+        }
+    }
+
     private func testWatch() {
         session?.sendText("Watch for 675")
         guard watching else { log("watch did not start"); finish(11); return }
@@ -238,10 +300,10 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             DispatchQueue.main.asyncAfter(deadline: .now()+0.2) { self.next() }
             return
         }
-        if step == 1 && accepted && !playbackBegan { errors += 1 }
+        if spokenStep && accepted && !playbackBegan { errors += 1 }
         step += 1
         reply = ""
-        session?.speakLive = useMic && step == 1
+        session?.speakLive = spokenStep
         firstReply = false
         sawPreview = false
         if let practicePages {
@@ -251,14 +313,25 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         }
         guard step < cards.count else { finish(errors == 0 ? 0 : 8); return }
         log("trial \(step) \(cards[step])")
-        if step >= 2 { session?.muteLocalLive(true) }
+        if step >= 2 { session?.muteLocalLive(!spokenStep) }
         Task { @MainActor in
             for (index, card) in cards[step].enumerated() {
                 if index > 0 { try? await Task.sleep(nanoseconds: 330_000_000) }
                 guard await show(card) else { finish(9); return }
             }
-            if step == 1 && useMic { listen() } else { typePrompt() }
+            if spokenStep { listen() } else { typePrompt() }
         }
+    }
+
+    private func practiceFrame(_ directory: URL, name: String) -> Bool {
+        let path = directory.appendingPathComponent(name)
+        guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              size < 4_000_000, let data = try? Data(contentsOf: path),
+              let image = NSBitmapImageRep(data: data), image.pixelsWide == 1024, image.pixelsHigh == 810,
+              let jpeg = image.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
+        else { log("Missing or invalid practice image"); return false }
+        session?.benchmarkFrame(jpeg, width: 1024, height: 810)
+        return true
     }
 
     /// Two offline renders of the practice desk, at the same viewport.
@@ -266,13 +339,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     private func practice(_ directory: URL) async {
         log("practice trial \(step)")
         for name in (step == 0 ? ["before.png"] : ["before.png", "after.png"]) {
-            let path = directory.appendingPathComponent(name)
-            guard let size = try? path.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                  size < 4_000_000, let data = try? Data(contentsOf: path),
-                  let image = NSBitmapImageRep(data: data), image.pixelsWide == 1024, image.pixelsHigh == 810,
-                  let jpeg = image.representation(using: .jpeg, properties: [.compressionFactor: 0.9])
-            else { log("Missing or invalid practice image"); finish(9); return }
-            session?.benchmarkFrame(jpeg, width: 1024, height: 810)
+            guard practiceFrame(directory, name: name) else { finish(9); return }
             if step == 1 && name == "before.png" { try? await Task.sleep(nanoseconds: 350_000_000) }
         }
         log("typed submit")
@@ -362,14 +429,25 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func listen() {
+        cue = Process()
+        let currentStep = step
+        accepted = false
+        firstPreview = false
+        playbackBegan = false
+        levels.removeAll()
+        peak = -100
+        lastSound = 0
         mic.onChunk = { [weak self] data in
-            DispatchQueue.main.async { [weak self] in self?.audio(data) }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.step == currentStep else { return }
+                self.audio(data)
+            }
         }
         do { try mic.start() } catch { log("microphone failed"); fallback(); return }
         log("microphone started fast=\(fast)")
-        heartbeat()
+        heartbeat(currentStep)
         DispatchQueue.main.asyncAfter(deadline: .now()+0.45) {
-            guard self.mic.running else { return }
+            guard self.mic.running, self.step == currentStep else { return }
             self.cue.executableURL = URL(fileURLWithPath: "/usr/bin/say")
             self.cue.arguments = ["-v","Samantha","-r","175", self.question]
             self.cue.terminationHandler = { _ in DispatchQueue.main.async { self.log("cue ended") } }
@@ -377,18 +455,18 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
             do { try self.cue.run() } catch { self.fallback() }
         }
         DispatchQueue.main.asyncAfter(deadline: .now()+8.0) {
-            if self.mic.running { self.fallback() }
+            if self.mic.running && self.step == currentStep { self.fallback() }
         }
     }
 
     // Repeat the current image at the same idle cadence as ScreenCaptureKit.
     // The earlier one is sent only once, before the spoken question starts.
-    private func heartbeat() {
+    private func heartbeat(_ currentStep: Int) {
         DispatchQueue.main.asyncAfter(deadline: .now()+1) {
-            guard self.mic.running else { return }
+            guard self.mic.running, self.step == currentStep else { return }
             guard let jpeg = self.currentJPEG else { return }
             self.session?.benchmarkFrame(jpeg, width: 512, height: 288)
-            self.heartbeat()
+            self.heartbeat(currentStep)
         }
     }
 
@@ -415,15 +493,31 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
     }
 
     private func accept(_ text: String) -> Bool {
-        let words = text.lowercased().split(whereSeparator: { !$0.isLetter })
-        let expected = question.lowercased().split(whereSeparator: { !$0.isLetter })
+        guard mic.running, spokenStep, !accepted else { return false }
+        let trim = CharacterSet(charactersIn: " .?!")
+        let sentence = text.lowercased().trimmingCharacters(in: trim)
+        let words = sentence.split(separator: " ")
+        let expected = question.lowercased().trimmingCharacters(in: trim).split(separator: " ")
         let matching = zip(words, expected).filter { $0 == $1 }.count
         log("recognition finalized words=\(words.count) matching_positions=\(matching)")
-        guard mic.running, step == 1, !accepted, words == expected else { return false }
+        if words != expected {
+            // Report positions in the fixed cue only. Never log the room transcript.
+            let misses = expected.indices.filter { !words.indices.contains($0) || words[$0] != expected[$0] }
+            log("unmatched cue positions (zero-based) \(misses)")
+            // The optional routing check accepts only these two complete,
+            // read-only requests. Report them separately from exact matches.
+            guard step == 3, CommandLine.arguments.contains("--comparison-variants"),
+                  ["compare the screen with the previous one", "compare my screen with the previous one"]
+                      .contains(sentence) else { return false }
+            variants += 1
+            log("spoken comparison variant")
+        } else {
+            matches += 1
+            log("spoken exact match")
+        }
         accepted = true
         stopMic()
         submitted = now
-        log("spoken exact match")
         return true
     }
 

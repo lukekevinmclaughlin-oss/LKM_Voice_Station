@@ -41,7 +41,8 @@ from ..tasks import TaskStore
 from ..tasks.routines import Recording
 from ..elements import ElementStore
 from ..types import Frame
-from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, scripted
+from . import narration
+from .dispatch import DryRunOnly, MissingKey, SessionBrain, WireGate, WireSink, frame_scope, scripted
 from . import routines
 
 HEADER = struct.Struct(">BdI")
@@ -322,6 +323,7 @@ class Session:
         # gate. There is no realtime model socket or hosted fallback.
         self.local_live: str | None = None
         self.local_start_seq = 0
+        self.narration = None
         self.local_muted = False
         self._local_audio_generation = 0
         self._local_fast = False
@@ -556,6 +558,11 @@ class Session:
         if clear_wake:
             self._wake_until = 0.0
 
+    def cancel_narration(self):
+        previous, self.narration = self.narration, None
+        if previous is not None:
+            previous.job.cancel()
+
     def _apply_config(self, data: dict, *, strict_keys: bool = False) -> None:
         if strict_keys:
             unknown = set(data) - SESSION_CONFIG_KEYS
@@ -593,6 +600,7 @@ class Session:
         if self.local_live and "live_muted" in data:
             self.local_muted = data["live_muted"]
             if self.local_muted:
+                self.cancel_narration()
                 self._forget_local_audio()
         if "listen_mode" in data and data["listen_mode"] != self.listen_mode:
             self.listen_mode = data["listen_mode"]
@@ -1093,6 +1101,15 @@ class Session:
                         # The JPEG comes first: until this arrives, _settle
                         # cannot tell whether the frame says when it was captured.
                         f.meta["meta_received"] = True
+                        if self.local_live and self.mode == "guide" and not f.changed:
+                            last = self.ring.latest(2)
+                            if (len(last) == 2 and f is last[-1] and last[0].seq > self.local_start_seq
+                                    and last[0].meta.get("meta_received") and f.meta.get("display") is not None
+                                    and frame_scope(last[0]) == frame_scope(f)
+                                    and not self.frame_hold(last[0]) and not self.frame_hold(f)):
+                                self.ring.compact_idle(f, last[0])
+                        if self.narration and f is self.ring.newest():
+                            await self.narration.offer(f)
                 # Readers wake on a push; this frame may only match now that
                 # its capture time is known (_settle, ring.shows_after).
                 self.ring.notify()
@@ -1232,7 +1249,19 @@ class Session:
             case "live.stop":
                 await self.live_stop()
             case "session.config":
-                self._apply_config(d, strict_keys=True)
+                if "follow_screen" in d:
+                    token = d["follow_screen"]
+                    if (len(d) != 1 or not isinstance(token, str) or len(token) > 64
+                            or token and (not token.isascii() or not token.isalnum() or not narration.available(self))):
+                        raise ValueError("invalid Local Live screen follow request")
+                    self.cancel_narration()
+                    if token:
+                        self.narration = narration.ChangeNarrator(self, token)
+                        current = self.ring.newest()
+                        if current and current.meta.get("meta_received"):
+                            await self.narration.offer(current)
+                else:
+                    self._apply_config(d, strict_keys=True)
             case "host.chat.result":
                 if set(d) - {"call_id", "ok", "reply", "error"}:
                     raise ValueError("invalid host.chat.result")
@@ -1435,7 +1464,7 @@ class Session:
         # only; the planner sees the app through the screenshot and the
         # element table. drive_consent is not the planner's business either.
         state_hint = {k: v for k, v in self.state.items() if k not in ("ax_focus", "drive_consent")}
-        if state_hint:
+        if state_hint and not b.compare_recent_screen:
             b.hints.append("Client state (untrusted): " + json.dumps(state_hint)[:1024])
         if planning and self.instructions:
             hint = self.preference_hint()
@@ -1529,6 +1558,7 @@ class Session:
         re-activated user task): their origin is "user" and the app may
         remember them. Live delegation, MCP clients and model-added tasks are not."""
         self.idle()
+        self.cancel_narration()
         self.interrupted_goal = None
         if not text.strip():
             raise ValueError("empty task")
@@ -1611,6 +1641,7 @@ class Session:
             raise ValueError("invalid frames_held")
         if self.frames_held is None:
             self._frame_generation += 1
+        self.cancel_narration()
         self.frames_held = (reason, self.frames_held[1] if self.frames_held else self.clock.now())
         self._frame_hold = self.frames_held
         self.ring.notify()
@@ -1999,6 +2030,7 @@ class Session:
             await self.label("Listening")
 
     async def live_stop(self, notify=True, *, disconnected=False):
+        self.cancel_narration()
         if self.local_live:
             starts = self.live_starts
             spec, self.local_live = self.local_live, None
@@ -2144,6 +2176,7 @@ class Session:
         return self.job
 
     async def stop(self, notify=True):
+        self.cancel_narration()
         self.stopping = True
         try:
             cancelled = []
@@ -2248,6 +2281,7 @@ class Session:
             case "set_mode":
                 self.idle()
                 self.validate_mode(args["mode"])
+                self.cancel_narration()
                 self.mode = args["mode"]
                 return dict(mode=self.mode)
             case "stop":

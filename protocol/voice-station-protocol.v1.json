@@ -2644,6 +2644,15 @@
         "text": {
           "type": "string"
         },
+        "reading": {
+          "type": "boolean",
+          "description": "Provisional on-device digits. Never a completed answer, command or speech."
+        },
+        "follow_id": {
+          "type": "string",
+          "maxLength": 64,
+          "description": "Local Guide subscription identifier. Empty text ends this subscription."
+        },
         "final": {
           "type": "boolean"
         }
@@ -2763,6 +2772,12 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "follow_screen": {
+          "type": "string",
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9]*$",
+          "description": "Enable local Guide change descriptions with this ID. Empty cancels. Send alone."
+        },
         "live_muted": {
           "type": "boolean",
           "description": "Mute Local Live and discard pending speech. Typed turns remain available."

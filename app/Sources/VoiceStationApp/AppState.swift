@@ -430,6 +430,8 @@ final class AppState: ObservableObject {
     @Published var localPreview = ""
     @Published var localReplyDraft = ""
     @Published var watchedLabel: String?
+    @Published var followingScreen = false
+    @Published var localReading = ""
     @Published private(set) var localSpeechReady = false
 
     var localVoiceStartup: String? {
@@ -552,6 +554,7 @@ final class AppState: ObservableObject {
     private var stopAudioWatch: (() -> Void)?
     private var audioGeneration = 0
     private var audioWarningShowing = false
+    private var localRecoveryStarted: TimeInterval?
     static let noAudioWarning = "No microphone audio"
     var confirmStarted: [String: Date] = [:]
     /// The brain session task and command ids belong to (set on connect).
@@ -1296,6 +1299,15 @@ final class AppState: ObservableObject {
             guard let self, self.session === s, self.live else { return }
             self.localPreview = words
         }
+        s.events.localReading = { [weak self, weak s] reading in
+            guard let self, self.session === s else { return }
+            self.localReading = reading
+        }
+        s.events.followingScreen = { [weak self, weak s] enabled in
+            guard let self, self.session === s else { return }
+            self.followingScreen = enabled
+            self.caption = ""
+        }
         s.events.localWatch = { [weak self, weak s] name in
             guard let self, self.session === s, self.live else { return }
             self.watchedLabel = name
@@ -1613,6 +1625,7 @@ final class AppState: ObservableObject {
     /// Starts the watchdog for one capture run and wires the mic callbacks to
     /// that run's generation, so a late callback from an earlier run is ignored.
     private func beginAudioCapture(requiresLive: Bool) {
+        localRecoveryStarted = nil
         audioWarningShowing = false
         audioWatchLock.lock()
         audioGeneration &+= 1
@@ -1706,13 +1719,40 @@ final class AppState: ObservableObject {
         let stalled = audioWatch.check(now: now)
         let stalledFor = audioWatch.stalledFor(now: now)
         audioWatchLock.unlock()
-        if let stalledFor, stalledFor >= Self.micStopAfter {
+        if stalledFor == nil { localRecoveryStarted = nil }
+        if let stalledFor, stalledFor >= Self.micStopAfter ||
+            localRecoveryStarted.map({ now - $0 >= Self.micStopAfter }) == true {
             if live {
                 endLive(notify: true)
                 overlay.model.showError(Self.liveMicStopped)
             } else {
                 stopListening()
                 overlay.model.showError(Self.talkMicStopped)
+            }
+            return
+        }
+        // Reinstall a silent tap once per outage on the selected input.
+        // Invalidate queued chunks before stop() can flush its tail. Keep
+        // the original watchdog deadline even if restart never produces PCM.
+        if let stalledFor, stalledFor >= 3, localRecoveryStarted == nil, live, usesLocalLive,
+           !liveMuted, pillShowsMicState, mic.deviceID == chosenMicrophone {
+            let since = now - stalledFor
+            endAudioCapture()
+            session?.muteLocalLive(true)
+            mic.stop()
+            beginAudioCapture(requiresLive: true)
+            localRecoveryStarted = since
+            audioWatchLock.lock()
+            audioWatch.start(now: since)
+            _ = audioWatch.check(now: now)
+            audioWatchLock.unlock()
+            do {
+                try mic.start()
+                session?.muteLocalLive(false)
+                audioWarningShowing = true
+            } catch {
+                endLive(notify: true)
+                overlay.model.showError(Self.liveMicStopped)
             }
             return
         }
@@ -1882,6 +1922,8 @@ final class AppState: ObservableObject {
         localReplyTiming = LocalReplyTiming()
         localReplyDraft = ""
         watchedLabel = nil
+        followingScreen = false
+        localReading = ""
         localSpeechReady = false
         localPreview = ""
         talkOverReplies(false)

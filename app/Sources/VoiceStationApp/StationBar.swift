@@ -238,6 +238,8 @@ struct StationBar: View {
         if state.status == .connecting { return "Connecting…" }
         if case .unreachable(let why) = state.status { return why }
         if let starting = state.localVoiceStartup { return starting }
+        if !state.localReading.isEmpty { return "Quick read · " + state.localReading }
+        if state.followingScreen { return state.caption.isEmpty ? "Following screen changes" : "Following · " + state.caption }
         if let name = state.watchedLabel { return "Watching for “\(name)”" }
         if !state.localReplyDraft.isEmpty { return state.localReplyDraft + "…" }
         if let task = state.current { return task.steps.first(where: { $0.status == .waiting })?.text ?? task.title }
@@ -253,8 +255,8 @@ struct StationBar: View {
     private var prompt: String {
         if state.allowancePrompt != nil || state.usageNotice != nil { return status }
         if !state.localPreview.isEmpty { return state.localPreview }
-        if state.answerIsProblem || state.yieldedControl || state.current != nil || state.watchedLabel != nil
-            || !state.localReplyDraft.isEmpty || state.status == .connecting { return status }
+        if state.answerIsProblem || state.yieldedControl || state.current != nil || state.watchedLabel != nil || state.followingScreen
+            || !state.localReplyDraft.isEmpty || !state.localReading.isEmpty || state.status == .connecting { return status }
         if let starting = state.localVoiceStartup { return starting }
         if state.handsFree == .wakePhrase && state.caption.isEmpty { return state.wakePhrase }
         if case .unreachable = state.status { return status }
@@ -438,6 +440,12 @@ struct StationBar: View {
         if state.live && state.usesLocalLive && state.liveVoice {
             Toggle("Talk over replies (headphones)", isOn: Binding(
                 get: { state.headphoneOutput != nil }, set: state.talkOverReplies))
+        }
+        if state.followingScreen {
+            Button("Stop following screen changes") { state.session?.setScreenFollowing(false) }
+        } else if state.live && state.usesLocalLive && state.effectiveMode == .guide && !state.liveMuted {
+            Button("Follow screen changes for 2 minutes") { state.session?.setScreenFollowing(true) }
+                .disabled(state.current != nil || state.localVoiceStartup != nil)
         }
         if let name = state.watchedLabel {
             Button("Stop watching for “\(name)”") { state.session?.dismissLocalPreview() }

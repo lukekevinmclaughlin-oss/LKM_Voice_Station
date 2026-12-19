@@ -1,5 +1,6 @@
 """Per-run bridge from the streaming planner to an acknowledging client."""
 
+import asyncio
 import base64
 import math
 import os
@@ -445,6 +446,7 @@ class SessionBrain(Brain):
             self.executor.stopping = self._stopping
             self.executor.releasing = lambda: self._releasing
 
+    _reading = None
     _draft_at = float("-inf")
     _draft_len = 0
 
@@ -459,6 +461,36 @@ class SessionBrain(Brain):
         if text and len(text) > self._draft_len:
             self._draft_at, self._draft_len = now, len(text)
             await s.emit("live.transcript", role="agent", text=text, final=False)
+
+    def _past_image(self, image):
+        if preview := getattr(self, "_past_previews", {}).get(image.seq):
+            original, small = preview
+            if original is image:
+                return small
+        return image
+
+    async def _prepare_past_images(self):
+        from .narration import preview
+
+        s = self.executor.s
+        if not (s.local_live and s._local_fast and self.cfg.guide):
+            return
+        frames = self.ring.latest(s.cfg.ring_size)
+        if not frames:
+            return
+        before = self._previous_screen(frames)
+        if before is None:
+            return
+        sources = [before]
+        if self.screen_sequence:
+            first = self._previous_screen([f for f in frames if f.seq <= before.seq])
+            if first:
+                sources.append(first)
+        large = [f for f in sources if max(f.width, f.height) > 896]
+        if large:
+            self._past_previews = await asyncio.to_thread(
+                lambda: {f.seq: (f, preview(f)) for f in large}
+            )
 
     def _turn_frames(self, turn: int):
         """Compare two screens or describe a short sequence, with the current screen last."""
@@ -481,7 +513,20 @@ class SessionBrain(Brain):
                     f"image 2 was {current.t - earlier.t:.1f}s ago, and image 3 is current. "
                     "Describe the sequence briefly, including visible values in order. Only point on image 3."
                 )
-                return [first, earlier, current]
+                if self._sequence_numbers and self._sequence_numbers[:3] == (first.seq, earlier.seq, current.seq):
+                    from .screen_numbers import quick_read
+
+                    values = self._sequence_numbers[3]
+                    hint = ("Local OCR estimates for images 1, 2 and 3 respectively: " + " → ".join(values)
+                            + ". Check all three against the pictures. Report any disagreement.")
+                    self.private_hints.append(hint)
+                    self.hints.append(hint)
+                    if self.cfg.live_guide and s.planning is self and self._reading is None:
+                        self._reading = asyncio.create_task(quick_read(
+                            s, first, current, readings=values,
+                            current=lambda: not self._draft_len and s.planning is self and not self._stopping(),
+                        ))
+                return [self._past_image(first), self._past_image(earlier), current]
         if earlier is not None:
             self.feedback.append(
                 f"Image 1 is the earlier screen, {current.t - earlier.t:.1f} seconds before image 2. "
@@ -496,13 +541,23 @@ class SessionBrain(Brain):
                     )
                     self.hints.append(hint)
                     self.private_hints.append(hint)
-            return [earlier, current]
+            if (self.cfg.live_guide and s.planning is self and self._reading is None
+                    and not self._stopping() and not s.stopping and not s.guard_tripped()):
+                from .screen_numbers import quick_read
+
+                digits = self._numbers[2] if self._numbers and self._numbers[:2] == (earlier.seq, current.seq) else None
+                self._reading = asyncio.create_task(quick_read(
+                    s, earlier, current, readings=digits,
+                    current=lambda: not self._draft_len and s.planning is self and not self._stopping(),
+                ))
+            return [self._past_image(earlier), current]
         self.feedback.append(
             "Only the current screen is available. Say you could not verify a recent change. Do not invent one."
         )
         return [current]
 
     _numbers = None
+    _sequence_numbers = None
 
     def _previous_screen(self, frames):
         s = self.executor.s
@@ -526,12 +581,12 @@ class SessionBrain(Brain):
         return None
 
     async def _check_numbers(self):
-        from .screen_numbers import read_pair
+        from .screen_numbers import read_pair, read_sequence
 
         s = self.executor.s
         if not self.cfg.guide or not s.local_live or not self.compare_recent_screen:
             return
-        if "how much did the " not in " ".join(self.task.casefold().split()):
+        if not self.screen_sequence and "how much did the " not in " ".join(self.task.casefold().split()):
             return
         frames = self.ring.latest(s.cfg.ring_size)
         if not frames:
@@ -540,6 +595,13 @@ class SessionBrain(Brain):
         if before is None:
             return
         after = frames[-1]
+        if self.screen_sequence:
+            first = self._previous_screen([f for f in frames if f.seq <= before.seq])
+            if first is not None:
+                numbers = await read_sequence(first.jpeg, before.jpeg, after.jpeg)
+                if numbers:
+                    self._sequence_numbers = (first.seq, before.seq, after.seq, numbers)
+            return
         numbers = await read_pair(before.jpeg, after.jpeg)
         # _turn_frames rechecks freshness, privacy holds, display, region
         # and both sequence numbers after this asynchronous operation.
@@ -771,8 +833,15 @@ class SessionBrain(Brain):
 
     async def _turn(self, turn):
         if turn == 1 and self.compare_recent_screen:
-            await self._check_numbers()
-        result = await super()._turn(turn)
+            await asyncio.gather(self._check_numbers(), self._prepare_past_images())
+        try:
+            result = await super()._turn(turn)
+        finally:
+            self._past_previews = {}
+            if self._reading:
+                self._reading.cancel()
+                await asyncio.gather(self._reading, return_exceptions=True)
+                self._reading = None
         await self.report_updates()
         return result
 

@@ -511,3 +511,26 @@ def test_local_live_prompt_preserves_platform_language_coordinates_and_mode():
     assert "Windows" in no_ink and "French" in no_ink and "1000" in no_ink
     assert "erase @id" not in no_ink
     assert system_prompt(guide=False, live_guide=True) == system_prompt(guide=False)
+
+
+def test_direct_comparison_keeps_a_plain_answer_literal_without_a_retry(monkeypatch):
+    planner = FakeProvider(script=['The text changed from "click 100 200" to "type value".'])
+    monkeypatch.setattr("voice_station.server.session.get_provider", lambda *_: planner)
+
+    async def run():
+        async with client(mode="guide", target=None) as (ws, s):
+            s.cfg.provider = "local-engine:vision"
+            s.cfg.stt = "off"
+            await send(ws, "live.start", provider="local-live:device")
+            await until(ws, "live.state", on=True)
+            for seq, color in [(18, "black"), (19, "red")]:
+                await ws.send(frame(seq=seq, color=color))
+                await send(ws, "media.frame.meta", seq=seq, display=7)
+            await send(ws, "input.text.append", text="What changed on the screen?")
+            cmd = (await until(ws, "computer.commands"))["cmds"][0]
+            assert cmd["line"] == r'say "The text changed from \"click 100 200\" to \"type value\"."'
+            await send(ws, "computer.command.results", results=[dict(cmd_id=cmd["cmd_id"], at=1, ok=True)])
+            await until(ws, "task.updated", state="done")
+            assert not s.acted and [call["images"] for call in planner.calls] == [2]
+
+    asyncio.run(run())

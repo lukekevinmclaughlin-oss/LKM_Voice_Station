@@ -371,6 +371,7 @@ class Brain:
     # at the previous app. The server's brain stops or recovers on each line
     # in its own _dispatch.
     stops_on_refused_line = True
+    compare_recent_screen = False
 
     def __init__(
         self,
@@ -1812,7 +1813,7 @@ class Brain:
             held=self.executor.held.describe(),
             confirmed=self.confirmed,
             feedback=self.feedback,
-            tasks_summary=self.tasks.summary(),
+            tasks_summary="" if self.compare_recent_screen else self.tasks.summary(),
             notes=self.tasks.notes(a.id) if a and a.status != "done" else [],  # notes(None) includes every task
             transcript=self.transcript,
             cursor_px=cursor_px,
@@ -2005,6 +2006,19 @@ class Brain:
                     )
                 else:
                     handle(parser.flush(), self.clock.now(), line_start)
+                    # A vision model may answer a direct comparison as one
+                    # sentence of prose. Keep it literal. Never feed untrusted
+                    # text back as an instruction or repeat the request with
+                    # just the last frame.
+                    if (self.cfg.live_guide and self.cfg.guide and self.compare_recent_screen
+                            and not n_cmds and not rejected and len(parser.prose) == 1
+                            and not getattr(getattr(self.provider, "timing", None), "truncated", False)):
+                        answer = parser.prose[0]
+                        if (answer == guard.text.strip() and answer.isprintable() and len(answer) <= 320
+                                and not answer.startswith(("<", "#", "`", "{", "["))):
+                            literal = parse_line("say " + quote(answer))
+                            if isinstance(literal, Command) and literal.verb == "say":
+                                handle([literal], self.clock.now(), line_start)
             queue.put_nowait(None)
             await disp_task
         except (asyncio.CancelledError, Exception) as exc:

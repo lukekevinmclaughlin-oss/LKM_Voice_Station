@@ -130,8 +130,10 @@ public struct SessionEvents {
     /// Incomplete local captions stay on the Mac and never enter task history.
     public var localPreview: (String) -> Void = { _ in }
     /// Incomplete Guide text, never spoken, executed or committed to history.
+    public var localReading: (String) -> Void = { _ in }
     public var localReplyDraft: (String) -> Void = { _ in }
     public var localWatch: (String?) -> Void = { _ in }
+    public var followingScreen: (Bool) -> Void = { _ in }
     public var localSpeechReady: () -> Void = {}
     public var outputChanged: () -> Void = {}
     public var liveActivity: (LiveActivity) -> Void = { _ in }
@@ -230,10 +232,24 @@ public final class ClientSession {
     let axWork = DispatchQueue(label: "voice_station.ax")
     public private(set) var live: LiveState?
     private var localRoute: LocalLive?
+    private var readingVersion = 0
+    private func showReading(_ text: String) {
+        readingVersion &+= 1
+        let version = readingVersion
+        events.localReading(text)
+        if !text.isEmpty {
+            DispatchQueue.main.asyncAfter(deadline: .now()+5) { [weak self] in
+                guard let self, self.readingVersion == version else { return }
+                self.showReading("")
+            }
+        }
+    }
+
     private var draftTaskID: String?
     private func endReplyDraft() {
         guard draftTaskID != nil else { return }
         draftTaskID = nil
+        showReading("")
         events.localReplyDraft("")
     }
     var labelPreview = LocalLabelPreview()
@@ -247,7 +263,38 @@ public final class ClientSession {
         labelPreview.update(text, now: clock.now())
     }
 
-    public func dismissLocalPreview() { labelPreview.cancel() }
+    private(set) var followID: String?
+
+    public func setScreenFollowing(_ enabled: Bool) {
+        if enabled {
+            guard followID == nil, config.mode == .guide, hasWatchSource, !localMuted,
+                  let route = localRoute, live?.provider == route.rawValue, brainVerified,
+                  !closed, !stopped, !planning, !inputUnfinished, !takeoverPending,
+                  framesHeld == nil, lastCaptureFailure == nil, overlay?.model.confirm == nil else { return }
+            stopSpeaking()
+            labelPreview.cancel()
+            let id = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+            followID = id
+            DispatchQueue.main.asyncAfter(deadline: .now()+120) { [weak self] in
+                guard let self, self.followID == id else { return }
+                self.setScreenFollowing(false)
+            }
+        } else {
+            guard followID != nil else { return }
+            followID = nil
+            stopSpeaking()
+        }
+        showReading("")
+        events.followingScreen(enabled)
+        var update = SessionConfigUpdate()
+        update.follow_screen = followID ?? ""
+        if !closed { send(EventType.sessionConfig, update) }
+    }
+
+    public func dismissLocalPreview() {
+        setScreenFollowing(false)
+        labelPreview.cancel()
+    }
 
     private var hasWatchSource: Bool {
 #if DEBUG
@@ -261,6 +308,16 @@ public final class ClientSession {
     /// contains words that happen to name an action.
     private func localWatchRequest(_ text: String) -> Bool {
         let words = text.lowercased().trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
+        if config.mode == .guide, localRoute != nil {
+            if ["follow screen changes", "follow my screen", "keep describing screen changes",
+                "describe changes as they happen"].contains(words) {
+                setScreenFollowing(true)
+                if followID == nil { events.log("Screen follow needs an idle Local Live Guide with screen sharing and the mic on.") }
+                return true
+            }
+            setScreenFollowing(false)
+            if ["stop following", "stop following my screen", "stop describing changes"].contains(words) { return true }
+        }
         if labelPreview.watching {
             labelPreview.cancel()
             if ["stop watching", "cancel watch", "stop watching the screen"].contains(words) { return true }
@@ -682,6 +739,7 @@ public final class ClientSession {
             dictation?.reset()
             stopSpeaking()
             if !replay && !steer && localWatchRequest(text) { return }
+            setScreenFollowing(false)
             if labelPreview.watching { labelPreview.cancel() }
             previewLabel(replay ? "" : text)
         }
@@ -1039,7 +1097,10 @@ public final class ClientSession {
                 }
                 input.preview = { [weak self, weak input] text in
                     guard let self, self.dictation === input, !self.closed else { return }
-                    if !text.isEmpty { self.endReplyDraft() }
+                    if !text.isEmpty {
+                        self.setScreenFollowing(false)
+                        self.endReplyDraft()
+                    }
                     self.events.localPreview(text)
                     if !self.localMuted, !text.isEmpty { self.previewLabel(text) }
                     // Stop outstanding actions on the first recognized word of
@@ -1214,6 +1275,7 @@ public final class ClientSession {
 
     func sendFrame(_ f: CapturedFrame) {
         guard connection.isOpen, mayTalk else { return }
+        if followID != nil, let latest, latest != f.mapping { setScreenFollowing(false) }
         lastCaptureFailure = nil
         lastFrameSeq = max(lastFrameSeq, f.seq)
         // A frame goes out: whatever held frames before (even a capture that
@@ -1470,7 +1532,10 @@ public final class ClientSession {
         case EventType.taskUpdated:
             if let t = try? env.payload(TaskUpdated.self) {
                 if localRoute != nil {
-                    if t.state == "active" && labelPreview.watching { labelPreview.cancel() }
+                    if t.state == "active" {
+                        setScreenFollowing(false)
+                        if labelPreview.watching { labelPreview.cancel() }
+                    }
                     if t.state == "active", !stopped, !takeoverPending, !closed { draftTaskID = t.task_id }
                     else if draftTaskID == t.task_id { endReplyDraft() }
                 }
@@ -1518,9 +1583,32 @@ public final class ClientSession {
             }
         case EventType.liveTranscript:
             if let t = try? env.payload(LiveTranscript.self) {
+                if t.reading == true {
+                    guard t.role == "agent", t.final == false, let route = localRoute, live?.provider == route.rawValue,
+                          framesHeld == nil, !closed, !stopped, !takeoverPending,
+                          t.text.count <= 48, t.text.allSatisfy({ $0.isNumber || "-. →".contains($0) }) else { return }
+                    if let id = t.follow_id {
+                        guard id == followID, !localMuted, config.mode == .guide else { return }
+                    } else if draftTaskID == nil { return }
+                    showReading(t.text)
+                    return
+                }
+                if let token = t.follow_id {
+                    guard followID == token, let route = localRoute, live?.provider == route.rawValue,
+                          t.role == "agent", t.final == true, config.mode == .guide, framesHeld == nil,
+                          !closed, !stopped, !localMuted, !takeoverPending else { return }
+                    showReading("")
+                    if t.text.isEmpty { setScreenFollowing(false); return }
+                    // Never queue a backlog of narration or interpret captions as commands.
+                    if !playbackActive { say(String(t.text.prefix(320))) }
+                    else { events.say(String(t.text.prefix(320))) }
+                    return
+                }
+                if t.role == "user", t.final == true { setScreenFollowing(false) }
                 if t.role == "agent", t.final == false, localRoute != nil || live == nil {
                     guard draftTaskID != nil, let route = localRoute, live?.provider == route.rawValue,
                           framesHeld == nil, !closed, !stopped, !takeoverPending else { return }
+                    showReading("")
                     events.localReplyDraft(String(t.text.prefix(240)))
                     return
                 }

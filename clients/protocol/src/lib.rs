@@ -242,6 +242,8 @@ pub struct SessionCreate {
 #[serde(deny_unknown_fields)]
 pub struct SessionConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub follow_screen: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_muted: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub listen_mode: Option<ListenMode>,

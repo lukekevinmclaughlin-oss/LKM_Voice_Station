@@ -436,3 +436,34 @@ private func runOverlayErrorReset(_ state: AppState) {
     s.setLive(true)
     #expect(!s.live && mic.starts == 0 && s.answer?.contains("built-in") == true)
 }
+
+@MainActor @Test func localLiveReopensAStalledMicrophoneOnlyOnceAndIgnoresOldAudio() throws {
+    let mic = FakeMic()
+    let state = watchState(mic)
+    state.autoStartBrain = true
+    state.preferredInput = .live
+    var api = ProviderConnection.from(preset: try #require(ProviderPreset.named("custom")))
+    api.baseUrl = "http://127.0.0.1:8081/v1"
+    api.keyless = true
+    state.connections = [api]
+    state.activePlanner = .connection(connectionID: api.id, modelID: "local-vision")
+    state.consent = Disclosure.Consent(accepted: Set(state.recipients(includeLive: true)))
+    var now: TimeInterval = 100
+    state.audioClock = { now }
+    state.toggleVoice()
+    defer { state.stop() }
+    let old = try #require(mic.onChunk)
+    now = 102
+    state.checkMicrophoneAudio()
+    #expect(mic.starts == 1)
+    now = 103
+    state.checkMicrophoneAudio()
+    #expect(mic.starts == 2 && mic.stops == 1 && state.live)
+    now = 108
+    old(Data([0, 0]))
+    state.checkMicrophoneAudio()
+    #expect(mic.starts == 2)
+    now = 112
+    state.checkMicrophoneAudio()
+    #expect(!state.live && mic.starts == 2 && mic.stops == 2)
+}

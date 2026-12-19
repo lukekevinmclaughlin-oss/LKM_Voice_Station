@@ -115,6 +115,7 @@ fn client_payloads_fit_the_spec() {
         &s,
         "SessionConfig",
         &SessionConfig {
+            follow_screen: Some("subscription".into()),
             live_muted: Some(true),
             listen_mode: Some(ListenMode::OpenMic),
             wake_phrase: Some("Hey Voice Station".into()),

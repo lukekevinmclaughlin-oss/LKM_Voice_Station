@@ -489,7 +489,115 @@ extension LocalLiveTests {
     let stream = AppleOnDeviceSpeech.streamingRequest(locale: en)
     #expect(stream.requiresOnDeviceRecognition && stream.shouldReportPartialResults)
     #expect(stream.contextualStrings.contains("menu bar"))
+    #expect(stream.contextualStrings.contains("previous screen"))
     #expect(AppleOnDeviceSpeech.request(locale: en).contextualStrings == stream.contextualStrings)
     let other = AppleOnDeviceSpeech.streamingRequest(locale: Locale(identifier: "de-DE"))
     #expect(other.contextualStrings.isEmpty && other.requiresOnDeviceRecognition)
+}
+
+extension LocalLiveTests {
+    @Test func aSecondOnsetRetainsUnfinishedSpeechAndSubmitsOnlyTheFinalRecording() async throws {
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        defer { s.close() }
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        phrase(s)
+        let first = try #require(r.streams.first)
+        first.report(.partial("Move"))
+        phrase(s)
+        let second = try #require(r.streams.last)
+        #expect(first !== second && first.cancelled && second.ended)
+        #expect(second.bytes.starts(with: first.bytes) && second.bytes.count > first.bytes.count)
+        first.report(.final("Move"))
+        #expect(sent.isEmpty)
+        second.report(.final("Move the slider"))
+        #expect(sent.count == 1 && sent.first?.data["text"]?.string == "Move the slider")
+        phrase(s)
+        #expect(r.streams.last?.bytes.count == first.bytes.count + 2 * silence.count)
+    }
+
+    @Test func emptyFinalWithPreviewRetriesTheWholeUtteranceOnDevice() async throws {
+        let r = StreamingProbe()
+        let s = try await ready(r)
+        defer { s.close() }
+        var sent: [Envelope] = []
+        s.connection.sentTap = { sent.append($0) }
+        phrase(s)
+        let stream = try #require(r.streams.first)
+        stream.report(.partial("Maybe"))
+        stream.report(.final(" "))
+        for _ in 0..<100 where sent.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(r.buffered == [stream.bytes])
+        #expect(sent.count == 1 && sent.first?.data["text"]?.string == "complete recording")
+    }
+
+    @Test func followIsReadOnlyAndDropsDelayedCaptionsOnHoldOrNewRequest() throws {
+        let s = labelSession { _, _, _ in }
+        defer { s.close() }
+        var spoken: [String] = []
+        var sent: [Envelope] = []
+        s.events.say = { spoken.append($0) }
+        s.connection.sentTap = { sent.append($0) }
+        func caption(_ token: String) {
+            s.handle(Envelope(type: EventType.liveTranscript, ts: 0,
+                              data: ["role": "agent", "text": "Visible change", "final": true, "follow_id": .string(token)]))
+        }
+        s.sendText("Follow screen changes")
+        let first = try #require(s.followID)
+        #expect(sent.count == 1 && sent[0].data["follow_screen"]?.string == first)
+        caption("old")
+        caption(first)
+        #expect(spoken == ["Visible change"])
+        s.sendText("Which tab?")
+        caption(first)
+        #expect(s.followID == nil && sent.last?.type == EventType.inputTextAppend)
+        s.setScreenFollowing(true)
+        let second = try #require(s.followID)
+        s.heldFrames(.noBounds, since: 0)
+        caption(second)
+        #expect(spoken.count == 1 && s.followID == nil && s.executor.postedCount == 0)
+    }
+}
+
+extension LocalLiveTests {
+    @Test func marginalRoomNoiseDoesNotKeepResettingTheEndpoint() {
+        var vad = LocalUtterance(fast: true)
+        let room = PCMChunker.littleEndian(Array(repeating: Int16(460), count: 960))
+        let bump = PCMChunker.littleEndian(Array(repeating: Int16(1130), count: 960))
+        for _ in 0..<12 { _ = vad.append(room) }
+        for _ in 0..<8 { _ = vad.append(voiced) }
+        for _ in 0..<5 { #expect(vad.append(room) == .waiting) }
+        #expect(vad.append(bump) == .waiting)
+        for _ in 0..<2 { #expect(vad.append(room) == .waiting) }
+        guard case .speech = vad.append(room) else { Issue.record("Transient reset the whole pause"); return }
+    }
+}
+
+extension LocalLiveTests {
+    @Test func quickReadingIsSeparateFromAnswerTimingAndNeverSpeaks() throws {
+        let s = labelSession { _, _, _ in }
+        defer { s.close() }
+        var previews = [String]()
+        var replies = [String]()
+        var drafts = [String]()
+        s.events.localReading = { previews.append($0) }
+        s.events.say = { replies.append($0) }
+        s.events.localReplyDraft = { drafts.append($0) }
+        func read(_ text: String) {
+            s.handle(Envelope(type: EventType.liveTranscript, ts: 0,
+                              data: ["reading": true, "role": "agent", "text": .string(text), "final": false]))
+        }
+        read("1 → 2")
+        s.handle(Envelope(type: EventType.taskUpdated, ts: 0,
+                          data: ["task_id": "test", "state": "active", "title": "test"]))
+        read("click 5 5")
+        read("3 → 4")
+        #expect(previews == ["3 → 4"] && replies.isEmpty && drafts.isEmpty)
+        s.handle(Envelope(type: EventType.liveTranscript, ts: 0,
+                          data: ["role": "agent", "text": "The number rose", "final": false]))
+        #expect(previews.last == "" && drafts == ["The number rose"] && replies.isEmpty)
+        s.escapePressed()
+        #expect(s.executor.postedCount == 0)
+    }
 }

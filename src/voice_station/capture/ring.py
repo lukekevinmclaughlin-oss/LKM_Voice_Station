@@ -36,6 +36,17 @@ class FrameRing:
         self._wake(waiters)
         return frame
 
+    def compact_idle(self, newest: Frame, previous: Frame) -> None:
+        """Replace only a redundant, already validated heartbeat in Guide.
+
+        Keep the real change frame, most recent observation and latest
+        sequence. Call only after checking both frames' capture scopes.
+        """
+        with self._lock:
+            if (len(self._frames) >= 2 and self._frames[-1] is newest and self._frames[-2] is previous
+                    and not newest.changed and not previous.changed and newest.jpeg == previous.jpeg):
+                del self._frames[-2]
+
     def notify(self) -> None:
         """Wake readers after a kept frame changed in place (its metadata arrived
         after the pixels): a predicate may match it now without a new push."""
