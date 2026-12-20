@@ -421,7 +421,9 @@ def render(runs_dir: Path = RUNS) -> str:
                 diff = changes(step, data, load(step.vs, runs_dir))
                 if diff:
                     lines += ["", *diff]
-    return "\n".join(lines) + "\n"
+    # Local Live measurements are recorded separately from the replay fixtures.
+    local_live = (RUNS / "local-live.md").read_text(encoding="utf-8")
+    return "\n".join(lines) + "\n\n" + local_live
 
 
 def main() -> int:
