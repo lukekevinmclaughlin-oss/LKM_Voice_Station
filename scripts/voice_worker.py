@@ -36,7 +36,7 @@ def synthesize(tts, request):
     result = io.BytesIO()
     with wave.open(result, "wb") as w:
         w.setparams((1, 2, audio.sample_rate, 0, "NONE", ""))
-        w.writeframes(samples.tobytes())
+        w.writeframes(memoryview(samples).cast("B"))
     return result.getvalue()
 
 
@@ -59,8 +59,10 @@ def main():
             wav = synthesize(tts, json.loads(line))
         except Exception:
             wav = b""
-        sys.stdout.buffer.write(len(wav).to_bytes(4, "big") + wav)
+        sys.stdout.buffer.write(len(wav).to_bytes(4, "big"))
+        sys.stdout.buffer.write(wav)
         sys.stdout.buffer.flush()
+        del wav
 
 
 if __name__ == "__main__":

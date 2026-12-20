@@ -113,6 +113,12 @@ public struct LocalRuntimeSettings: Codable, Equatable, Sendable {
     public var ttlMinutes: Int
     public var politeMode: Bool
     public var autoRecoverOOM: Bool
+    // Optional storage lets older saved settings decode without losing model locations.
+    private var idleSleep: Bool?
+    public var sleepWhenIdle: Bool {
+        get { idleSleep == true }
+        set { idleSleep = newValue ? true : nil }
+    }
 
     public static var defaultDownloadDir: String {
         let home = FileManager.default.homeDirectoryForCurrentUser.path
@@ -135,6 +141,7 @@ public struct LocalRuntimeSettings: Codable, Equatable, Sendable {
     /// Keep model locations, CPU preferences and recovery settings intact.
     public var lowMemoryPreset: Self {
         var settings = self
+        settings.sleepWhenIdle = true
         settings.contextLimit = min(contextLimit, 4096)
         settings.ttlMinutes = ttlMinutes > 0 ? min(ttlMinutes, 5) : 5
         return settings

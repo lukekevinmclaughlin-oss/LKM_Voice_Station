@@ -6,6 +6,7 @@ microphone, downloaded weights or user configuration are accessed implicitly.
 
 import argparse
 import asyncio
+import ctypes
 import io
 import os
 import resource
@@ -78,6 +79,15 @@ async def run(engine, rounds):
     )
 
 
+def footprint(pid, phase):
+    """macOS rusage_info_v0 starts with a 16-byte UUID followed by ten uint64 fields."""
+    usage = (ctypes.c_uint64 * 12)()
+    lib = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True)
+    if lib.proc_pid_rusage(pid, 0, ctypes.byref(usage)):
+        raise OSError(ctypes.get_errno(), "Cannot measure model process")
+    print(phase, "physical MiB", round(usage[9] / 1048576, 1), "RSS MiB", round(usage[8] / 1048576, 1), flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
@@ -85,7 +95,13 @@ def main():
     parser.add_argument("--context", type=int, default=4096)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--cache-mib", type=int, default=128, help="Use -1 for the server default")
+    parser.add_argument("--ubatch", type=int, help="Override the model server physical batch size")
+    parser.add_argument("--sleep-idle-seconds", type=int, help="Measure the same server before sleep and on wake")
     args = parser.parse_args()
+    if args.sleep_idle_seconds is not None and args.sleep_idle_seconds < 1:
+        parser.error("Idle sleep must be a positive number of seconds")
+    if args.ubatch is not None and not 1 <= args.ubatch <= args.context:
+        parser.error("Physical batch must be between 1 and the context size")
     if sys.platform != "darwin" or args.context < 2048 or args.rounds < 1 or args.cache_mib < -1:
         parser.error("Requires macOS, context >= 2048, rounds >= 1 and cache >= -1")
     with socket.socket() as sock:
@@ -96,6 +112,8 @@ def main():
     engine = OpenAICompatibleProvider("probe", key, url + "/v1", vendor="local-engine", extra_body={"temperature": 0})
     env = {k: os.environ[k] for k in ("PATH", "HOME", "TMPDIR", "LANG") if k in os.environ}
     env.update(LLAMA_API_KEY=key, LLAMA_ARG_OFFLINE="1")
+    if args.ubatch is not None:
+        env["LLAMA_ARG_UBATCH"] = str(args.ubatch)
     if args.cache_mib >= 0:
         env["LLAMA_ARG_CACHE_RAM"] = str(args.cache_mib)
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -117,6 +135,7 @@ def main():
             str(args.context),
             "--alias",
             "probe",
+            *(["--sleep-idle-seconds", str(args.sleep_idle_seconds)] if args.sleep_idle_seconds else []),
         ],
         env=env,
     )
@@ -133,6 +152,14 @@ def main():
         else:
             raise TimeoutError("Model failed to load")
         asyncio.run(run(engine, args.rounds))
+        if args.sleep_idle_seconds:
+            footprint(p.pid, "after inference")
+            time.sleep(args.sleep_idle_seconds + 2)
+            if p.poll() is not None:
+                raise RuntimeError("Server exited instead of sleeping")
+            footprint(p.pid, "idle")
+            asyncio.run(run(engine, 1))
+            footprint(p.pid, "after wake")
     finally:
         p.terminate()
         try:

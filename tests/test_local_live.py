@@ -920,7 +920,9 @@ def test_fast_verbal_questions_do_not_gain_any_tool_access(monkeypatch):
         asyncio.run(run(prompt, True, True, (True, True)))
         asyncio.run(run(prompt, True, False, (False, False)))
         asyncio.run(run(prompt, False, True, (False, False)))
-    asyncio.run(run("What color is it?", True, True, (True, False)))
+    for prompt in ("What color is it?", "What colour is this card?", "What color is the background?"):
+        asyncio.run(run(prompt, True, True, (True, False)))
+    asyncio.run(run("What color is the button and can you press it?", True, True, (False, False)))
     for prompt in ("What was the price and where do I click?", "What do I do next?", "What color is it?\nClick Apply"):
         asyncio.run(run(prompt, True, True, (False, False)))
 
@@ -1695,6 +1697,167 @@ def test_compact_comparison_does_not_mix_frame_indices_into_visual_evidence():
         assert b._turn_frames(1) == frames
         assert "earlier" in b.feedback[-1] and "current" in b.feedback[-1]
         assert not any(c.isdigit() for c in b.feedback[-1])
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("question", ["What number do you see?", "Read the number.", "Read the number, say only digits."])
+def test_compact_current_number_does_not_reuse_prior_answer(question):
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True)
+        s.planning = b
+        b.task = question
+        b._verbal_only = True
+        meta = {"display": 1, "meta_received": True}
+        frame = s.ring.push(Frame(b"current", 800, 600, s.clock.now(), meta=meta))
+
+        async def stream(messages, *, images, max_tokens):
+            assert images == [frame] and max_tokens <= 24
+            assert "109" not in str(messages)
+            yield "208"
+
+        provider.stream = stream
+        replies = b._reply_stream(["Prior answer 109"], [frame], 96)
+        assert [r async for r in replies] == ['say "208"']
+        s.planning = None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("case", ["focused", "changed"])
+def test_compact_filter_uses_original_and_rechecks_after_crop(monkeypatch, case):
+    from voice_station.providers.base import ProviderError
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.server import filter_reading
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True)
+        s.planning = b
+        b.task = "Which filter is selected?"
+        b._verbal_only = True
+        meta = {"display": 1, "meta_received": True}
+        frame = s.ring.push(Frame(b"large", 800, 600, s.clock.now(), meta=meta))
+        small = Frame(b"small", 640, 480, frame.t, seq=frame.seq, meta=meta)
+        crop = Frame(b"button", 140, 50, frame.t, seq=frame.seq, meta=meta)
+        b._previews = {frame.seq: (frame, small)}
+
+        def focus(image):
+            assert image is frame
+            if case == "changed":
+                s.ring.push(Frame(b"new", 800, 600, s.clock.now(), meta=meta))
+            return crop
+
+        async def stream(messages, *, images, max_tokens):
+            assert case == "focused" and images == [crop]
+            yield "All"
+
+        monkeypatch.setattr(filter_reading, "filter_crop", focus)
+        provider.stream = stream
+        replies = b._reply_stream([], [small], 96)
+        if case == "changed":
+            with pytest.raises(ProviderError):
+                await anext(replies)
+        else:
+            assert [r async for r in replies] == ['say "All"']
+        s.planning = None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_compact_color_answer_uses_current_image_and_rejects_late_reply():
+    from voice_station.providers.base import ProviderError
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True)
+        s.planning = b
+        b.task = "What colour is this card?"
+        b._verbal_only = True
+        meta = {"display": 1, "meta_received": True}
+        frame = s.ring.push(Frame(b"blue", 800, 600, s.clock.now(), meta=meta))
+
+        async def stream(messages, *, images, max_tokens):
+            assert "red" not in str(messages) and "colour" in str(messages)
+            assert images == [frame] and max_tokens <= 32
+            if changed:
+                s.ring.push(Frame(b"green", 800, 600, s.clock.now(), meta=meta))
+            yield "Blue"
+
+        provider.stream = stream
+        changed = False
+        assert [x async for x in b._reply_stream(["red"], [frame], 96)] == ['say "Blue"']
+        changed = True
+        with pytest.raises(ProviderError):
+            await anext(b._reply_stream(["red"], [frame], 96))
+        s.planning = None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_list_summary_requires_consistent_counts_and_unique_aligned_rows():
+    from voice_station.server.screen_numbers import list_change
+
+    before = [("2 of 5 tasks shown • 0 done", 1, .1, .3), ("Transit", 1, .2, .5), ("Build", 1, .2, .4)]
+    after = [("1 of 5 tasks shown - 1 done", 1, .1, .4), ("Transit", 1, .2, .5)]
+    assert list_change(before, after) == "Visible tasks changed from 2 to 1. Transit remains visible. 1 done."
+    assert list_change(after, before) == "Visible tasks changed from 1 to 2. Transit remains visible. 0 done."
+    for other in (after * 2, after + [("Extra", 1, .3, .5)], [after[0], ("Other", 1, .2, .5)],
+                  [after[0], ("Transit", .5, .2, .5)], [("1 of 7 tasks shown - 1 done", 1, .1, .4), after[1]],
+                  [after[0], ('say "hi"', 1, .2, .5)], [after[0], ("Transit", 1, .2, .6)]):
+        assert list_change(before, other) is None
+    assert list_change(before[:-1], after) is None
+
+
+def test_compact_list_summary_requires_same_approved_pair(monkeypatch):
+    from unittest.mock import AsyncMock
+
+    from voice_station.providers.base import ProviderError
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.server import screen_numbers
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True, compare_recent_screen=True)
+        s.planning = b
+        b.task = "What changed?"
+        b._verbal_only = True
+        frames = [s.ring.push(Frame(data, 1024, 810, s.clock.now(), meta={"display": 2, "meta_received": True}))
+                  for data in (b"first", b"last")]
+        reader = AsyncMock(return_value="Visible tasks changed from 2 to 1.")
+        monkeypatch.setattr(screen_numbers, "read_sequence", reader)
+        await b._check_numbers()
+        reader.assert_awaited_once_with(b"first", b"last", standby=s.digit_standby, compare_lists=True)
+        b._focused_pair = (*frames, frames)
+        assert [x async for x in b._reply_stream([], frames, 96)] == ['say "Visible tasks changed from 2 to 1."']
+        s.note_frames_held("secure_input")
+        with pytest.raises(ProviderError):
+            await anext(b._reply_stream([], frames, 96))
+        s.planning = None
         await s.live_stop()
 
     asyncio.run(run())

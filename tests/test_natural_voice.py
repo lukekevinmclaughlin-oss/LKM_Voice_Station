@@ -62,3 +62,40 @@ def test_long_speech_replay_matches_swift_and_rejects_bad_audio(tmp_path):
     for invalid in [b"", frame[:-1], frame + b"x", b"\x00" * 4]:
         with pytest.raises(ValueError):
             fixtures["decode"](invalid, 1)
+
+
+@pytest.mark.parametrize("compact", [False, True])
+def test_voice_bundle_selects_one_verified_pack(monkeypatch, tmp_path, compact):
+    import tarfile
+
+    bundle = runpy.run_path(str(SCRIPTS / "bundle_voice.py"))
+    stage = bundle["stage"]
+    monkeypatch.setenv("VOICE_STATION_COMPACT_VOICE", "1" if compact else "0")
+    monkeypatch.setitem(stage.__globals__, "WHEELS", [])
+    pack = bundle["COMPACT_ARCHIVE"] if compact else bundle["ASSETS"][0]
+    root = bundle["COMPACT_MODEL"] if compact else bundle["MODEL"]
+    deps = bundle["ASSETS"][1:]
+    archive = tmp_path / "voice.tar.bz2"
+    license_file = tmp_path / "license"
+    license_file.write_text("fixture")
+    fetch_stub = Mock(side_effect=lambda cache, url, digest: archive if (url, digest) == pack else license_file)
+    monkeypatch.setitem(stage.__globals__, "fetch", fetch_stub)
+
+    def write_pack(names):
+        with tarfile.open(archive, "w:bz2") as tar:
+            for name in names:
+                item = tarfile.TarInfo(f"{root}/{name}")
+                item.size = len(name)
+                tar.addfile(item, io.BytesIO(name.encode()))
+
+    common = ["tokens.txt", "LICENSE", "voices.bin", "espeak-ng-data/en"]
+    write_pack([*common, "model.int8.onnx", "model.onnx"])
+    stage(tmp_path, tmp_path)
+    assert [c.args[1:] for c in fetch_stub.call_args_list] == [pack, *deps]
+    target = tmp_path / "kokoro"
+    assert (target / "model.onnx").read_text() == ("model.int8.onnx" if compact else "model.onnx")
+    assert not (target / "model.int8.onnx").exists()
+    assert pack[1] in (target / "SOURCES.txt").read_text()
+    write_pack(common)
+    with pytest.raises(ValueError, match="Incomplete voice archive"):
+        stage(tmp_path, tmp_path)

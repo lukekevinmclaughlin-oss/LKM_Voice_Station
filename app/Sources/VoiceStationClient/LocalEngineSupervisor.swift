@@ -311,6 +311,37 @@ public final class LocalEngineSupervisor: ObservableObject {
         return environment
     }
 
+    /// Older llama.cpp releases reject unknown flags. Probe only the selected
+    /// runtime on the engine queue, without the model path or server key.
+    static func supportsIdleSleep(_ binary: String) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: binary)
+        task.arguments = ["--help"]
+        task.environment = runtimeEnvironment()
+        task.standardInput = FileHandle.nullDevice
+        let output = Pipe()
+        task.standardOutput = output
+        task.standardError = output
+        do { try task.run() } catch { return false }
+        let fd = output.fileHandleForReading.fileDescriptor
+        let deadline = ProcessInfo.processInfo.systemUptime + 2
+        var bytes = Data()
+        var buffer = [UInt8](repeating: 0, count: 8192)
+        // Drain while running. The help text may exceed the pipe capacity.
+        while bytes.count < 512 * 1024, ProcessInfo.processInfo.systemUptime < deadline {
+            var descriptor = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&descriptor, 1, 100)
+            if ready < 0 { break }
+            if ready == 0 { continue }
+            let count = read(fd, &buffer, buffer.count)
+            guard count > 0 else { break }
+            bytes.append(contentsOf: buffer.prefix(count))
+        }
+        if task.isRunning { task.terminate() }
+        return String(decoding: bytes, as: UTF8.self).split(whereSeparator: { $0.isWhitespace })
+            .contains("--sleep-idle-seconds")
+    }
+
     private static func probeMLXModules(python: String) -> (hasVLM: Bool, hasLM: Bool) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: python)
@@ -384,8 +415,8 @@ public final class LocalEngineSupervisor: ObservableObject {
         }
     }
 
-    /// Keep a live conversation resident even through a long pause or mute.
-    /// Explicit unload and the memory pressure handler still take precedence.
+    /// Keep the endpoint available during Live. In low memory mode the
+    /// server can still sleep between requests without losing its port.
     public func setLiveActive(_ on: Bool) {
         queue.async { [weak self] in
             guard let self, self.liveActive != on else { return }
@@ -455,6 +486,14 @@ public final class LocalEngineSupervisor: ObservableObject {
             // model precision and single-slot prefix reuse intact. Older servers
             // that predate this optional cache ignore the environment variable.
             env["LLAMA_ARG_CACHE_RAM"] = "128"
+            if settings.sleepWhenIdle {
+                if Self.supportsIdleSleep(bin) {
+                    a += ["--sleep-idle-seconds", "90"]
+                    appendLogs("Idle sleep enabled after 90 seconds without model requests.")
+                } else {
+                    appendLogs("Idle sleep is unavailable on this runtime. Using the normal unload timer.")
+                }
+            }
             if model.displayName.lowercased().contains("qwen") {
                 env["LLAMA_ARG_REASONING"] = "off"
             }

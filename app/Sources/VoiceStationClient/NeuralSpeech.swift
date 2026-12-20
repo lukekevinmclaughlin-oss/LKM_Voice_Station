@@ -167,6 +167,10 @@ struct RecentSpeech {
         if entries.count > 6 { entries.removeFirst() }
     }
 
+    func contains(_ text: String, now: TimeInterval) -> Bool {
+        entries.contains { $0.expires > now && $0.text.utf8.elementsEqual(text.utf8) }
+    }
+
     mutating func lookup(_ text: String, now: TimeInterval) -> Data? {
         entries.removeAll { $0.expires <= now }
         return entries.first { $0.text.utf8.elementsEqual(text.utf8) }?.audio
@@ -184,6 +188,10 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     private var worker: VoiceWorker?
     private var idleRelease: DispatchWorkItem?
     private let idleSeconds: TimeInterval
+    private let pressure = DispatchSource.makeMemoryPressureSource(
+        eventMask: [.normal, .warning, .critical], queue: .main
+    )
+    private var constrained = false
 #if DEBUG
     var workerPID: Int32? { worker?.process.processIdentifier }
 #endif
@@ -232,10 +240,26 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         self.speed = 0.6 + min(1, max(0, rate)) * 0.8
         self.fallback = fallback
         super.init()
+        pressure.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.handleMemoryPressure(self.pressure.data)
+        }
+        pressure.activate()
+    }
+
+    deinit { pressure.cancel() }
+
+    // Only the renderer needs the worker. Playback and queued WAVs are independent.
+    func handleMemoryPressure(_ event: DispatchSource.MemoryPressureEvent) {
+        constrained = !event.intersection([.warning, .critical]).isEmpty
+        guard constrained else { return }
+        recent = RecentSpeech()
+        if pending == nil { closeWorker() }
     }
 
     /// Start loading while listening, only when spoken replies are enabled.
     func prepareForSpeech() {
+        guard !constrained else { return }
         if worker == nil { worker = try? VoiceWorker(root: root) }
         scheduleIdleRelease()
     }
@@ -244,6 +268,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         idleRelease?.cancel()
         idleRelease = nil
         guard let worker, pending == nil else { return }
+        if constrained { closeWorker(); return }
         let release = DispatchWorkItem { [weak self, weak worker] in
             guard let self, let worker, worker === self.worker, self.pending == nil else { return }
             // Rendered WAV data can outlive the process, including a pending
@@ -274,8 +299,11 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     // Render one possible reply on the local worker while the model
     // verifies the screen. No Phrase exists until say supplies a final.
     func prepareReading(_ text: String, task: String) {
-        guard !isSpeaking, !isPreparing, !failedRender, !fallbackActive,
+        guard !constrained, !isSpeaking, !isPreparing, !failedRender, !fallbackActive,
               reading == nil, let candidate = SpokenReading.prediction(text, task: task) else { return }
+        // Avoid launching a large worker for a recent reading. Only the
+        // verified final may fetch audio, and it rechecks the expiry.
+        guard !recent.contains(candidate.value, now: ProcessInfo.processInfo.systemUptime) else { return }
         reading = candidate
         render(candidate.value)
     }
@@ -417,7 +445,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     public func audioPlayerDidFinishPlaying(_ sound: AVAudioPlayer, successfully flag: Bool) {
         guard player === sound else { return }
         player = nil
-        if flag, let line = playingLine, let audio = sound.data {
+        if flag, !constrained, let line = playingLine, let audio = sound.data {
             recent.save(line, audio: audio, now: ProcessInfo.processInfo.systemUptime)
             expiry?.cancel()
             let cleanup = DispatchWorkItem { [weak self] in self?.recent = RecentSpeech() }

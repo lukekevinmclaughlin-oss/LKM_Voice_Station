@@ -47,7 +47,10 @@ class TaskStore:
     gets "unknown task", never a newer task with the same number (public
     #1039). Without it, ids count from 1 in this store (SQLite AUTOINCREMENT)."""
 
-    def __init__(self, path: str | Path = ":memory:", session: str = "", next_id: Callable[[], int] | None = None):
+    def __init__(
+        self, path: str | Path = ":memory:", session: str = "", next_id: Callable[[], int] | None = None,
+        *, changed: set[int] | None = None,
+    ):
         in_memory = str(path) == ":memory:"
         if not in_memory:
             # Private like the brain's control socket, which shares this folder.
@@ -56,9 +59,11 @@ class TaskStore:
         self.db.executescript(SCHEMA)
         self.session = session
         self.next_id = next_id
+        self._changed = changed
         if in_memory:
             # Sessions publish notes for every task. The rowid already orders each task's notes by id.
             self.db.execute("CREATE INDEX notes_by_task ON notes(task_id)")
+            self.db.execute("CREATE INDEX active_task ON tasks(updated) WHERE status='active'")
 
     def close(self) -> None:
         self.db.close()
@@ -82,10 +87,14 @@ class TaskStore:
                 "INSERT INTO tasks (id, title, status, created, updated) VALUES (?,?,?,?,?)",
                 (new_id, title, status, now, now),
             )
+        if self._changed is not None:
+            self._changed.add(cur.lastrowid)
         self.log("task_add", title, cur.lastrowid)
         return Task(cur.lastrowid, title, status)
 
     def _deactivate(self) -> None:
+        if self._changed is not None:
+            self._changed.update(row[0] for row in self.db.execute("SELECT id FROM tasks WHERE status='active'"))
         self.db.execute("UPDATE tasks SET status='queued', updated=? WHERE status='active'", (time.time(),))
 
     def activate(self, task_id: int) -> Task | None:
@@ -94,6 +103,8 @@ class TaskStore:
         self._deactivate()
         self.db.execute("UPDATE tasks SET status='active', updated=? WHERE id=?", (time.time(), task_id))
         self.db.commit()
+        if self._changed is not None:
+            self._changed.add(task_id)
         self.log("task_activate", "", task_id)
         return self.get(task_id)
 
@@ -102,6 +113,8 @@ class TaskStore:
             return None
         self.db.execute("UPDATE tasks SET status='done', updated=? WHERE id=?", (time.time(), task_id))
         self.db.commit()
+        if self._changed is not None:
+            self._changed.add(task_id)
         self.log("task_done", "", task_id)
         return self.get(task_id)
 

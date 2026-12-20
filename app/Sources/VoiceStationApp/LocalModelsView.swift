@@ -646,7 +646,7 @@ struct LocalModelsView: View {
 
             StationFieldRow(
                 label: "Low memory",
-                help: "On the next load, limit GGUF context to 4,096 tokens and unload idle models after 5 minutes. Long chats and multiple images may need more context."
+                help: "On the next load, cap GGUF context at 4,096 tokens, enable idle sleep and unload after at most 5 idle minutes outside Live. Long chats may need more context."
             ) {
                 Button("Apply preset") {
                     state.localSettings = state.localSettings.lowMemoryPreset
@@ -662,6 +662,14 @@ struct LocalModelsView: View {
                     ForEach(Self.contextOptions, id: \.0) { Text($0.1).tag($0.0) }
                 }
                 .labelsHidden().frame(width: 160)
+            }
+
+            StationFieldRow(
+                label: "Sleep when idle",
+                help: "Supported GGUF servers release model memory after 90 seconds without requests, even in Live. The next reply may take longer while the model wakes."
+            ) {
+                Toggle("", isOn: $state.localSettings.sleepWhenIdle).labelsHidden()
+                    .accessibilityLabel("Sleep when idle")
             }
 
             StationFieldRow(

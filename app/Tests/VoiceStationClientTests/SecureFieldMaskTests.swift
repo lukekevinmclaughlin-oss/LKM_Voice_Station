@@ -25,6 +25,22 @@ import Testing
         return pixels
     }
 
+    @Test func captureCreatesImageResourcesOnlyForApprovedFramesAndReleasesOnStop() throws {
+        let capture = ScreenCapturer(options: CaptureOptions(), clock: SessionClock()) { _ in }
+        let pixels = try Self.white()
+        #expect(capture.imageContext == nil)
+        capture.secureFields = { _ in .hold(.noAccess) }
+        capture.emit(pixels, width: 160, height: 120, changed: nil, area: Self.area)
+        #expect(capture.imageContext == nil)
+        capture.secureFields = { _ in .mask([]) }
+        capture.emit(pixels, width: 160, height: 120, changed: nil, area: Self.area)
+        #expect(capture.imageContext != nil)
+        capture.stop()
+        capture.queue.sync {}
+        capture.emit(pixels, width: 160, height: 120, changed: nil, area: Self.area)
+        #expect(capture.imageContext == nil)
+    }
+
     // MARK: Pixels
 
     @Test func screenFramesHideThePasswordFields() throws {

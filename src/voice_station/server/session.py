@@ -12,6 +12,7 @@ import uuid
 from collections import deque
 from contextlib import AsyncExitStack, contextmanager, suppress
 from dataclasses import asdict, replace
+from functools import lru_cache
 from io import BytesIO
 
 from PIL import Image
@@ -369,6 +370,37 @@ HF_FRAME_BYTES = 24000 * 2 * 30 // 1000  # 30 ms PCM16 at 24 kHz = 1440 bytes
 HF_MAX_PENDING_UTTERANCES = 4
 
 
+@lru_cache(maxsize=12)
+def _task_version(status, stopped, user):
+    # Three task states and two flags. Share these immutable versions instead
+    # of retaining a new SQLite string and tuple for every completed turn.
+    return status, stopped, user
+
+
+class _TaskFlags:
+    """Membership changes can require a client update even without a SQL write."""
+
+    def __init__(self, changed):
+        self._changed = changed
+        self._keys = set()
+
+    def __contains__(self, key):
+        return key in self._keys
+
+    def __len__(self):
+        return len(self._keys)
+
+    def add(self, key):
+        if key not in self._keys:
+            self._keys.add(key)
+            self._changed.add(key)
+
+    def discard(self, key):
+        if key in self._keys:
+            self._keys.remove(key)
+            self._changed.add(key)
+
+
 class Session:
     def __init__(self, cfg, ws=None, task_ids=None):
         self.ws = ws
@@ -380,7 +412,8 @@ class Session:
         self._validated_jpeg: tuple[bytes, int, int] | None = None
         # task_ids: the brain's counter, shared by every session (Hub), so an
         # id is never reused after a reconnect (public #1039).
-        self.tasks = TaskStore(next_id=task_ids)
+        self._changed_tasks: set[int] = set()
+        self.tasks = TaskStore(next_id=task_ids, changed=self._changed_tasks)
         self.mode = "dry-run"
         self.modes = {"dry-run"}
         self.consent = False
@@ -402,7 +435,7 @@ class Session:
         self.acting_owner = None
         self.current = None
         self.stopping = False
-        self.stopped = set()
+        self.stopped = _TaskFlags(self._changed_tasks)
         # Tasks whose last run ended on a question to the user (public #1164):
         # MCP reports them as needing input, not completed.
         self.asked = set()
@@ -523,7 +556,7 @@ class Session:
         self.memory = ""
         self.instructions = ""
         self.interrupted_goal = None
-        self.user_tasks = set()  # task ids the user started in the app (origin "user")
+        self.user_tasks = _TaskFlags(self._changed_tasks)  # task ids the user started in the app (origin "user")
         self.routines = {}  # supplied by this client only, never read from another session
         self.displays = {}  # display id -> session.create display info (origin, size in points)
         self.last_scroll = None  # (brain clock, dx, dy) of the last scroll that ran: "again"
@@ -1573,17 +1606,32 @@ class Session:
             for note_id, key in self.tasks.note_targets_since(self._last_note_id):
                 if key is not None:
                     self._published_tasks.pop(key, None)
+                    self._changed_tasks.add(key)
                 self._last_note_id = note_id
-            for t in self.tasks.list():
-                version = (t.status, t.id in self.stopped, t.id in self.user_tasks)
+            if completed is not None and candidate is not None:
+                self._changed_tasks.add(completed)
+            # Snapshot only IDs, never the entire transcript. Changes that
+            # arrive during a send must remain pending for the next pass.
+            for key in sorted(self._changed_tasks):
+                t = self.tasks.get(key)
+                if t is None:
+                    self._changed_tasks.discard(key)
+                    continue
+                version = _task_version(t.status, t.id in self.stopped, t.id in self.user_tasks)
                 routine = t.id == completed and candidate is not None
                 if not routine and self._published_tasks.get(t.id) == version:
+                    self._changed_tasks.discard(key)
                     continue
                 data = self.describe(t)
                 if routine and data["state"] == "done":
                     # Always sent, even when "done" already went out without it.
                     data["routine"] = candidate.payload()
-                await self.emit("task.updated", **data)
+                self._changed_tasks.discard(key)
+                try:
+                    await self.emit("task.updated", **data)
+                except BaseException:
+                    self._changed_tasks.add(key)
+                    raise
                 self._published_tasks[t.id] = version
 
     @property

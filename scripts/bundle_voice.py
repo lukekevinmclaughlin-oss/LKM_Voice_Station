@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 import sys
@@ -11,6 +12,11 @@ import zipfile
 from pathlib import Path
 
 MODEL = "kokoro-multi-lang-v1_0"
+COMPACT_MODEL = "kokoro-int8-multi-lang-v1_0"
+COMPACT_ARCHIVE = (
+    f"https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/{COMPACT_MODEL}.tar.bz2",
+    "72c347230107ef8a31098ec4d468a605244beef5f1ed00db97efa13518800653",
+)
 WHEELS = [
     ("https://files.pythonhosted.org/packages/8e/f5/43071a8120532a57bceb4f3ccd3cc7fb1bd6e17d9465b56e58f3c9b16876/"
      "sherpa_onnx-1.13.3-cp313-cp313-macosx_11_0_arm64.whl",
@@ -47,21 +53,29 @@ def stage(brain: Path, cache: Path) -> None:
     cache.mkdir(parents=True, exist_ok=True)
     target = brain / "kokoro"
     target.mkdir(exist_ok=True)
-    archive, espeak, ort = [fetch(cache, *spec) for spec in ASSETS]
+    compact = os.environ.get("VOICE_STATION_COMPACT_VOICE") == "1"
+    assets = [COMPACT_ARCHIVE, *ASSETS[1:]] if compact else ASSETS
+    model = COMPACT_MODEL if compact else MODEL
+    weights = "model.int8.onnx" if compact else "model.onnx"
+    required = {"tokens.txt", "voices.bin", weights, "LICENSE", "espeak-ng-data"}
+    archive, espeak, ort = [fetch(cache, *spec) for spec in assets]
     with tarfile.open(archive, "r|bz2") as tar:
         for member in tar:
             name = Path(member.name)
             if not member.isfile():
                 continue
-            if name.is_absolute() or ".." in name.parts or name.parts[0] != MODEL:
+            if name.is_absolute() or ".." in name.parts or name.parts[0] != model:
                 raise ValueError("Invalid voice asset path")
-            rel = name.relative_to(MODEL)
-            if rel.parts[0] != "espeak-ng-data" and str(rel) not in {"tokens.txt", "voices.bin", "model.onnx", "LICENSE"}:
+            rel = name.relative_to(model)
+            if rel.parts[0] != "espeak-ng-data" and str(rel) not in {"tokens.txt", "voices.bin", weights, "LICENSE"}:
                 continue
-            dest = target / rel
+            required.discard(rel.parts[0])
+            dest = target / ("model.onnx" if str(rel) == weights else rel)
             dest.parent.mkdir(parents=True, exist_ok=True)
             with tar.extractfile(member) as src, dest.open("wb") as out:
                 shutil.copyfileobj(src, out)
+    if required:
+        raise ValueError(f"Incomplete voice archive: {sorted(required)}")
     for spec in WHEELS:
         with zipfile.ZipFile(fetch(cache, *spec)) as z:
             for name in z.namelist():
@@ -75,7 +89,7 @@ def stage(brain: Path, cache: Path) -> None:
         "Sherpa-ONNX https://github.com/k2-fsa/sherpa-onnx/tree/v1.13.3\n"
         "eSpeak NG https://github.com/espeak-ng/espeak-ng/tree/1.52.0\n"
         "ONNX Runtime https://github.com/microsoft/onnxruntime/tree/v1.24.4\n"
-        + "".join(url + "  " + digest + "\n" for url, digest in ASSETS + WHEELS)
+        + "".join(url + "  " + digest + "\n" for url, digest in assets + WHEELS)
     )
 
 

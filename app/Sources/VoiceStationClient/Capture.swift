@@ -75,11 +75,19 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// never sent to the brain.
     public var onLog: ((String) -> Void)?
     var stream: SCStream?
-    let queue = DispatchQueue(label: "voice_station.capture")
+    let queue = DispatchQueue(label: "voice_station.capture", autoreleaseFrequency: .workItem)
     var gate = FrameGate()
     var seq: UInt32 = 0
     var lastSent: Double = -1
-    let ci = CIContext(options: [.cacheIntermediates: false])
+    // Only the capture queue encodes frames. A paused or permission-blocked
+    // session should not initialize a GPU context just to construct a capturer.
+    private(set) var imageContext: CIContext?
+    private var ci: CIContext {
+        if let imageContext { return imageContext }
+        let context = CIContext(options: [.cacheIntermediates: false])
+        imageContext = context
+        return context
+    }
     var display: DisplayGeometry
     public private(set) var framesSeen = 0
     public private(set) var framesSent = 0
@@ -455,7 +463,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
                 let filter = Self.displayFilter(d, content: content, includeOwn: includeOwn,
                                                 allowSelfTarget: allowSelf, me: me)
                 try? await s.updateContentFilter(filter)
-                self.queue.async { self.snapshotFilter = filter }  // quiet-stream snapshots see the same windows
+                self.queue.async { if !self.stopped { self.snapshotFilter = filter } }  // quiet-stream snapshots see the same windows
             }
         }
         drawObserver = NotificationCenter.default.addObserver(forName: DrawOverlayController.windowsChanged, object: nil,
@@ -475,6 +483,10 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
         queue.async { [self] in
             watchdog?.cancel()
             watchdog = nil
+            snapshotFilter = nil
+            imageContext?.clearCaches()
+            imageContext = nil
+            gate = FrameGate(threshold: gate.threshold)
         }
         let s = stream
         stream = nil
@@ -600,6 +612,7 @@ public final class ScreenCapturer: NSObject, SCStreamOutput, SCStreamDelegate {
     /// One picture from the stream or a quiet-stream snapshot. `status` nil:
     /// a complete frame.
     func process(_ pb: CVPixelBuffer, status: SCFrameStatus?, displayTime: UInt64?, captured: Double?) {
+        guard !stopped else { return }
         refreshRegionIfDue()
         // This frame's own geometry: masking and mapping never use another config's.
         guard let area = geometry(of: pb, displayTime: displayTime) else { return }

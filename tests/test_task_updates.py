@@ -1,6 +1,7 @@
 """Per-task updates on one connection, using the real in-memory task store."""
 
 import asyncio
+from itertools import count
 import json
 from contextlib import asynccontextmanager
 from unittest.mock import AsyncMock, patch
@@ -162,6 +163,53 @@ def test_routine_payload_goes_out_even_after_done_was_sent():
             await s.publish_tasks(t.id, candidate)
             (row,) = take_updates(s)
             assert row["task_id"] == t.id and row["routine"] == {"steps": ["click 1 2"]}
+            await s.publish_tasks()
+            assert take_updates(s) == []
+
+    asyncio.run(run())
+
+
+def test_long_session_updates_only_changed_rows():
+    async def run():
+        async with session() as s:
+            for i in range(1000):
+                task = s.tasks.add(str(i))
+                s.tasks.done(task.id)
+            await s.publish_tasks()
+            assert len(take_updates(s)) == 1000
+            # Even a single full scan would exceed the SQLite instruction budget.
+            steps = count()
+            s.tasks.db.set_progress_handler(lambda: next(steps) >= 1500, 1)
+            try:
+                await s.publish_tasks()
+                new = s.tasks.add("current", activate=True)
+                s.user_tasks.add(new.id)
+                await s.publish_tasks()
+                assert take_updates(s) == [s.describe(new)]
+                s.tasks.note_for(task.id, "late note")
+                await s.publish_tasks()
+                assert take_updates(s) == [s.describe(s.tasks.get(task.id))]
+            finally:
+                s.tasks.db.set_progress_handler(None, 0)
+
+    asyncio.run(run())
+
+
+def test_changes_during_successful_delivery_are_not_dropped():
+    async def run():
+        async with session() as s:
+            first = s.tasks.add("first")
+
+            async def change(*args, **kwargs):
+                s.user_tasks.add(first.id)
+                s.tasks.add("second", activate=True)
+
+            s.emit.side_effect = change
+            await s.publish_tasks()
+            assert take_updates(s)[0]["origin"] == "model"
+            s.emit.side_effect = None
+            await s.publish_tasks()
+            assert take_updates(s) == app_fields(await s.call("tasks"))
             await s.publish_tasks()
             assert take_updates(s) == []
 

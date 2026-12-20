@@ -38,6 +38,11 @@ and includes about 432 MiB of local speech assets. The development build from
 `make app` uses installed voices when the bundle is absent. Voice Station does
 not need to download the speech engine or make a cloud call at playback time.
 
+For a smaller voice bundle, run `VOICE_STATION_COMPACT_VOICE=1 scripts/build_dmg.sh --check`.
+This packages only the INT8 Kokoro weights with the same four voice choices. It saves
+about 202 MiB in bundled files and reduced peak worker memory in the [speech test](BENCHMARKS.md#offline-speech-worker).
+It took longer to generate speech on the test Mac. The standard build keeps full precision.
+
 ## Choose your model on Mac
 
 Setup skips desktop account discovery. The ChatGPT plan remains available by explicit
@@ -58,6 +63,15 @@ these controls live in **Settings → Models & folders**. A local file uses llam
 weights are separate from the disk image. Ollama is optional. Loading starts a server on
 this Mac. After quitting or unloading, choose **Load & use** to load the saved selection
 again. The app keeps the selection and will not silently move a task to a cloud model.
+
+**Low memory on Mac.** In Settings → Models & folders, choose **Low memory → Apply preset**
+before loading a model. This caps GGUF context at 4,096 tokens, turns on
+**Sleep when idle**, and limits the unload timer to five minutes. Supported
+llama.cpp servers can release model memory after 90 seconds without inference
+and wake on the next request, including during Live. Waking can delay the
+next answer. Older runtimes and MLX use the existing unload timer outside
+Live. Your current model, voice and model folders stay selected. Reload the
+model to apply changes. If you need longer context, raise the cap separately.
 
 **Local Live on Mac.** With a local vision model loaded, select **Start Local Live** on
 the running model card. You can also choose **Settings → Voice → Live conversation**

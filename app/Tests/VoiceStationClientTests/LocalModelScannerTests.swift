@@ -162,3 +162,25 @@ private func makeSparseFile(at url: URL, sizeBytes: UInt64) throws {
     #expect(!env.values.contains("example"))
     #expect(env["HF_HUB_OFFLINE"] == "1" && env["TRANSFORMERS_OFFLINE"] == "1")
 }
+
+@Test func localIdleSleepRequiresAnExactSupportedOption() throws {
+    let fm = FileManager.default
+    let root = fm.temporaryDirectory.appendingPathComponent("vs-runtime-\(UUID().uuidString)")
+    try fm.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: root) }
+    let binary = root.appendingPathComponent("llama-server")
+    func probe(_ option: String) throws -> Bool {
+        let script = """
+        #!/bin/sh
+        test "$1" = "--help" && test -z "$LLAMA_API_KEY" || exit 1
+        /usr/bin/yes help | /usr/bin/head -n 18000
+        echo "\(option) SECONDS" >&2
+        """
+        try Data(script.utf8).write(to: binary, options: .atomic)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        return LocalEngineSupervisor.supportsIdleSleep(binary.path)
+    }
+    #expect(try probe("--sleep-idle-seconds"))
+    #expect(try !probe("--sleep-idle-seconds-extra"))
+    #expect(!LocalEngineSupervisor.supportsIdleSleep(root.appendingPathComponent("missing").path))
+}

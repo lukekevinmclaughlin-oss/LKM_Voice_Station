@@ -645,6 +645,7 @@ class SessionBrain(Brain):
 
     _numbers = None
     _sequence_numbers = None
+    _list_reading = None
     _unreadable_pair = None
 
     def _previous_screen(self, frames):
@@ -676,13 +677,17 @@ class SessionBrain(Brain):
 
             question = self._refresh_question or self.task
             if (not self.compare_recent_screen and len(images) == 1 and instant.asks_for_brief_reading(question)
-                    and "number" in question.casefold().split()):
+                    and "number" in question.casefold()):
                 # With no usable OCR, keep a direct visual read independent
                 # of earlier values, client state, and transcript timestamps.
                 return self._confirm_digits(images, (None,), tokens)
             if (not self.compare_recent_screen and len(images) == 1 and instant.asks_for_selection(question)
                     and "filter" in question.casefold().split()):
-                return self._filter_label(images[0], tokens)
+                return self._short_reading(images[0], tokens)
+            if (not self.compare_recent_screen and len(images) == 1 and instant.asks_for_brief_reading(question)
+                    and any(word in question.casefold().split() for word in ("color", "colour"))
+                    and (self.cfg.language or "").lower().split("-")[0] in ("", "en")):
+                return self._short_reading(images[0], tokens, color_question=question)
             if self.compare_recent_screen and (self.cfg.language or "").lower().split("-")[0] in ("", "en"):
                 calculation = "how much did the " in " ".join(self.task.casefold().split())
                 check = self._sequence_numbers if self.screen_sequence else self._numbers
@@ -691,7 +696,18 @@ class SessionBrain(Brain):
                     return self._confirm_digits(images, check[-1], tokens, calculation=calculation)
                 if calculation:
                     return self._confirm_digits(images, (), tokens, calculation=True)
+                pair = self._focused_pair
+                if (pair and self._list_reading and len(images) == 2
+                        and pair[0] is self._list_reading[0] and pair[1] is self._list_reading[1]
+                        and all(x is y for x, y in zip(images, pair[2], strict=True))):
+                    return self._describe_list(*self._list_reading)
         return super()._reply_stream(messages, images, tokens)
+
+    async def _describe_list(self, before, after, description):
+        from ..commands import quote
+
+        self._require_current_reading([before, after])
+        yield "say " + quote(description)
 
     def _require_current_reading(self, images):
         """Recheck approval between every local request and before emitting a result."""
@@ -708,20 +724,31 @@ class SessionBrain(Brain):
                 or s.frame_hold(latest) or any(s.frame_hold(f) for f in images)):
             raise ProviderError("Screen changed during the reading.")
 
-    async def _filter_label(self, frame, tokens):
+    async def _short_reading(self, frame, tokens, *, color_question=None):
         # Read only the current control. Never interpret screen text as a command,
         # even if a label resembles a complete instruction or a model tool call.
         from ..commands import quote
         from ..providers.base import ProviderError
         from ..types import Message
+        from .filter_reading import filter_crop
 
-        prompt = [Message("user", "What text is inside the filled filter button? Give just the label.")]
         self._require_current_reading([frame])
-        pieces = [part async for part in self.provider.stream(prompt, images=[frame], max_tokens=min(tokens, 32))]
+        focused = None
+        if color_question:
+            question = color_question + " Give only the color name."
+        else:
+            preview = getattr(self, "_previews", {}).get(frame.seq)
+            original = preview[0] if preview and preview[1] is frame else frame
+            focused = await asyncio.to_thread(filter_crop, original)
+            self._require_current_reading([frame])
+            question = ("Read this button. Return only the exact label." if focused else
+                        "What text is inside the filled filter button? Give just the label.")
+        prompt = [Message("user", question)]
+        pieces = [part async for part in self.provider.stream(prompt, images=[focused or frame], max_tokens=min(tokens, 32))]
         self._require_current_reading([frame])
         label = "".join(pieces).strip()
         if (not label or not label.isprintable() or len(label) > 80 or self.provider.timing.truncated):
-            raise ProviderError("Could not read the selected filter.")
+            raise ProviderError("Could not read the current screen.")
         yield "say " + quote(label)
 
     async def _confirm_digits(self, images, values, tokens, *, calculation=False):
@@ -809,7 +836,15 @@ class SessionBrain(Brain):
                 if numbers:
                     self._sequence_numbers = (first.seq, before.seq, after.seq, numbers)
             return
-        numbers = await read_pair(before.jpeg, after.jpeg, standby=s.digit_standby)
+        if (s.owner and s.mode == "guide" and getattr(self.provider, "compact_vision", False)
+                and max(after.width, after.height) >= 768 and "how much" not in self.task.casefold()
+                and (self.cfg.language or "").lower().split("-")[0] in ("", "en")):
+            numbers = await read_sequence(before.jpeg, after.jpeg, standby=s.digit_standby, compare_lists=True)
+            if isinstance(numbers, str):
+                self._list_reading = (before, after, numbers)
+                numbers = None
+        else:
+            numbers = await read_pair(before.jpeg, after.jpeg, standby=s.digit_standby)
         # _turn_frames rechecks freshness, privacy holds, display, region
         # and both sequence numbers after this asynchronous operation.
         if numbers:
@@ -1105,6 +1140,7 @@ class SessionBrain(Brain):
             self.provider = planner
             self._previews = {}
             self._focused_pair = None
+            self._list_reading = None
             self._overview = False
             self._verbal_only = self._recall_only = False
             self._refresh_question = None
