@@ -176,10 +176,9 @@ public final class ClientSession {
         didSet {
             if oldValue, !speakLive {
                 voice.flush()
-                if localRoute != nil {
-                    stopSpeaking()
-                    (speaker as? NeuralSpeech)?.clearRecentSpeech()
-                }
+                if localRoute != nil { releaseSpeaker() }
+            } else if !oldValue, speakLive, localRoute != nil {
+                (speaker as? NeuralSpeech)?.prepareForSpeech()
             }
         }
     }
@@ -540,8 +539,9 @@ public final class ClientSession {
 
     /// Swap the voice (Settings > Voice changed): stops the old one first.
     public func setSpeech(_ settings: SpeechSettings?, key: () -> String?) {
-        speaker?.stop()
+        releaseSpeaker()
         speaker = settings.flatMap { Speech.make($0, openAIKey: key) }
+        if speakLive, localRoute != nil { (speaker as? NeuralSpeech)?.prepareForSpeech() }
         if let cloud = speaker as? OpenAISpeech {
             cloud.onError = { [weak self] m in DispatchQueue.main.async { self?.events.log(m) } }
         }
@@ -549,6 +549,11 @@ public final class ClientSession {
 
     /// Silence now (talk shortcut, Esc). Queued lines are dropped too.
     public func stopSpeaking() { speaker?.stop() }
+
+    private func releaseSpeaker() {
+        if let neural = speaker as? NeuralSpeech { neural.releaseSpeech() }
+        else { stopSpeaking() }
+    }
 
     /// One Esc: stop talking and wipe the drawings (the brain hears it).
     /// Esc twice still stops everything.
@@ -620,6 +625,7 @@ public final class ClientSession {
 
     public func close() {
         closed = true
+        if localRoute == nil { releaseSpeaker() }
         finishLocalLive()
         stopped = true
         stopSessionMicrophone(flush: false)
@@ -1185,6 +1191,7 @@ public final class ClientSession {
                 return
             }
             localRoute = route
+            if speakLive { (speaker as? NeuralSpeech)?.prepareForSpeech() }
             if route == .device, let recognizer = config.onDeviceSpeech {
                 let input = LocalDictation(recognizer, locale: config.speechLocale, fast: responsive)
                 input.useGuideTranscriber = config.mode == .guide
@@ -1333,7 +1340,6 @@ public final class ClientSession {
 
     private func finishLocalLive() {
         guard localRoute != nil else { return }
-        (speaker as? NeuralSpeech)?.clearRecentSpeech()
         endReplyDraft()
         dismissLocalPreview()
         dictation?.reset()
@@ -1345,7 +1351,7 @@ public final class ClientSession {
         localRoute = nil
         lastLocalPCM = nil
         echoUntil = 0
-        stopSpeaking()
+        releaseSpeaker()
     }
 
     public func stopLive() {

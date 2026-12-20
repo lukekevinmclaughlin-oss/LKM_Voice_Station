@@ -19,6 +19,33 @@ def single_number(lines):
     return None
 
 
+def model_number(answer):
+    """Only unqualified literal transcriptions count as a second reading."""
+    match = re.fullmatch(
+        r'(?:(?:the )?number(?: (?:on the card|shown|displayed))? is |answer: )?'
+        r'("?)(-?[0-9]{1,12}(?:\.[0-9]{1,6})?)\1[.]?', answer.strip(), re.IGNORECASE
+    )
+    return match[2] if match else None
+
+
+def numeric_answer(values, question):
+    """Format only fully corroborated readings. Use exact decimal arithmetic."""
+    from decimal import Decimal
+
+    if len(values) == 1:
+        return values[0]
+    if len(values) == 3:
+        return f"The number went from {values[0]} to {values[1]}, then to {values[2]}."
+    before, after = values
+    if "how much did the " in " ".join(question.casefold().split()):
+        delta = Decimal(after) - Decimal(before)
+        if not delta:
+            return "The number stayed the same."
+        direction = "increased" if delta > 0 else "decreased"
+        return f"It {direction} by {abs(delta):f}."
+    return f"The number changed from {before} to {after}."
+
+
 def _read(jpeg):
     # The existing macOS runtime bundles PyObjC. Use native collections so
     # a Vision worker thread never needs Python to access the request array.
@@ -56,7 +83,9 @@ def _worker():
 class StandbyReader:
     """Preload Vision in one empty child. A child exits after its first request."""
 
-    def __init__(self):
+    def __init__(self, *, idle_seconds=30):
+        self.idle_seconds = idle_seconds
+        self.read_budget = 1.5
         self.child = None
         self.launch = None
         self.closed = False
@@ -71,7 +100,7 @@ class StandbyReader:
     async def _start(self):
         try:
             self.child = await _launch()
-            self.timer = asyncio.get_running_loop().call_later(30, self._discard)
+            self.timer = asyncio.get_running_loop().call_later(self.idle_seconds, self._discard)
         except (OSError, RuntimeError, subprocess.SubprocessError):
             pass
         finally:
@@ -135,11 +164,16 @@ async def read_sequence(*pictures, standby=None):
         return None
     if len(pictures) not in (1, 2, 3) or not all(0 < len(jpeg) <= 8_000_000 for jpeg in pictures):
         return None
-    data = b"".join(len(jpeg).to_bytes(4, "big") + jpeg for jpeg in pictures)
+    # Join headers and buffers once. Concatenating each pair first kept two
+    # copies of every image alive during a multiple-screen comparison.
+    data = b"".join(part for jpeg in pictures for part in (len(jpeg).to_bytes(4, "big"), jpeg))
     try:
         # A standby process has never received pixels. Even on cancellation,
         # the worker that saw this request can never serve another one.
-        async with asyncio.timeout(1.5):
+        # Vision reads the frames serially. Bound the total, while allowing
+        # additional frames their own processing time under CPU contention.
+        budget = standby.read_budget if standby else 1.5
+        async with asyncio.timeout(budget + 0.6 * (len(pictures) - 1)):
             child = (standby and standby.take()) or await _launch()
             try:
                 output, _ = await child.communicate(data)
@@ -152,6 +186,11 @@ async def read_sequence(*pictures, standby=None):
         lines = output.decode("ascii").splitlines()
         if len(lines) == len(pictures) and all(single_number([(line, 1)]) for line in lines):
             return tuple(lines)
+    except TimeoutError:
+        # A timed-out worker saw this request and was retired. Let a fresh
+        # empty process load Vision before the next question.
+        if standby:
+            standby.prime()
     except (OSError, UnicodeError, subprocess.SubprocessError):
         pass
     return None

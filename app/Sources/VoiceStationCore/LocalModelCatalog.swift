@@ -132,6 +132,14 @@ public struct LocalRuntimeSettings: Codable, Equatable, Sendable {
         self.autoRecoverOOM = autoRecoverOOM
     }
 
+    /// Keep model locations, CPU preferences and recovery settings intact.
+    public var lowMemoryPreset: Self {
+        var settings = self
+        settings.contextLimit = min(contextLimit, 4096)
+        settings.ttlMinutes = ttlMinutes > 0 ? min(ttlMinutes, 5) : 5
+        return settings
+    }
+
     public func isSourceEnabled(_ source: LocalModelSource) -> Bool {
         if source == .downloads || source == .custom { return true }
         return !disabledSources.contains(source.rawValue)

@@ -182,6 +182,11 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     private let speed: Double
     private let fallback: SystemSpeech
     private var worker: VoiceWorker?
+    private var idleRelease: DispatchWorkItem?
+    private let idleSeconds: TimeInterval
+#if DEBUG
+    var workerPID: Int32? { worker?.process.processIdentifier }
+#endif
     private var player: AVAudioPlayer?
     private struct Phrase {
         let text: String
@@ -214,23 +219,59 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     var isSpeaking: Bool { player != nil || fallback.isSpeaking }
     var isPreparing: Bool { !work.isEmpty }
 #if DEBUG
+    public var silentReplay = false
     public var playback: ((Bool) -> Void)?
     public var predictionMatched: (() -> Void)?
     public var fallbackUsed: (() -> Void)?
 #endif
 
-    init(root: URL, speaker: Int, rate: Double, fallback: SystemSpeech) {
+    init(root: URL, speaker: Int, rate: Double, fallback: SystemSpeech, idleSeconds: TimeInterval = 45) {
+        self.idleSeconds = idleSeconds
         self.root = root
         self.speaker = speaker
         self.speed = 0.6 + min(1, max(0, rate)) * 0.8
         self.fallback = fallback
         super.init()
-        worker = try? VoiceWorker(root: root)
+    }
+
+    /// Start loading while listening, only when spoken replies are enabled.
+    func prepareForSpeech() {
+        if worker == nil { worker = try? VoiceWorker(root: root) }
+        scheduleIdleRelease()
+    }
+
+    private func scheduleIdleRelease() {
+        idleRelease?.cancel()
+        idleRelease = nil
+        guard let worker, pending == nil else { return }
+        let release = DispatchWorkItem { [weak self, weak worker] in
+            guard let self, let worker, worker === self.worker, self.pending == nil else { return }
+            // Rendered WAV data can outlive the process, including a pending
+            // prediction. Never interrupt playback or invalidate a queued line.
+            self.closeWorker()
+        }
+        idleRelease = release
+        DispatchQueue.main.asyncAfter(deadline: .now() + idleSeconds, execute: release)
+    }
+
+    private func closeWorker() {
+        idleRelease?.cancel()
+        idleRelease = nil
+        worker?.close()
+        worker = nil
+    }
+
+    /// Called only at a session boundary or when speech is switched off.
+    /// A normal interruption can reuse the warm worker on the next turn.
+    func releaseSpeech() {
+        stop()
+        clearRecentSpeech()
+        closeWorker()
     }
 
     public func speak(_ text: String) { speak(text, didStart: nil) }
 
-    // Render one possible reply on the existing local worker while Qwen
+    // Render one possible reply on the local worker while the model
     // verifies the screen. No Phrase exists until say supplies a final.
     func prepareReading(_ text: String, task: String) {
         guard !isSpeaking, !isPreparing, !failedRender, !fallbackActive,
@@ -245,8 +286,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         buffered = nil
         if pending != nil {
             pending = nil
-            worker?.close()
-            worker = nil
+            closeWorker()
         }
     }
 
@@ -278,7 +318,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         work.removeAll()
         buffered = nil
         failedRender = false
-        if pending != nil { worker?.close(); worker = nil }
+        if pending != nil { closeWorker() }
         pending = nil
         playingLine = nil
         player?.stop()
@@ -299,6 +339,8 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     }
 
     private func render(_ text: String) {
+        idleRelease?.cancel()
+        idleRelease = nil
         if worker == nil { worker = try? VoiceWorker(root: root) }
         guard let worker, var request = try? JSONSerialization.data(withJSONObject: [
             "text": text, "speaker": speaker, "speed": speed
@@ -313,6 +355,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
                 self.pending = nil
                 guard let data else { self.fail(); return }
                 self.buffered = data
+                self.scheduleIdleRelease()
                 if self.reading == nil { self.playReady() }
             }
         }
@@ -329,6 +372,9 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
             fail()
             return
         }
+#if DEBUG
+        if silentReplay { sound.volume = 0 }
+#endif
         sound.delegate = self
         player = sound
         guard sound.play() else { player = nil; fail(); return }
@@ -346,8 +392,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
 
     private func fail() {
         pending = nil
-        worker?.close()
-        worker = nil
+        closeWorker()
         if reading != nil { discardReading(); return }
         failedRender = true
         guard player == nil else { return }

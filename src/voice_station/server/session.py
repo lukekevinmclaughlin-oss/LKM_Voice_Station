@@ -443,6 +443,7 @@ class Session:
         self.local_muted = False
         self._local_audio_generation = 0
         self._local_fast = False
+        self._compact_vision = False
         self.digit_standby = None
         # Live start attempts so far: a late stop of an older Live reports its
         # end only when no newer attempt came since (live_stop, public #1374).
@@ -828,13 +829,11 @@ class Session:
                 except RuntimeError:
                     work.close()  # no event loop (unit tests)
             return
-        if self.cfg.ring_size:
-            self._validated_jpeg = (payload, w, h)
         prev = self.ring.newest()
         meta = {"client_ts": ts, "display": self.display}
         if self._frame_generation:
             meta["hold_generation"] = self._frame_generation if self.frames_held is None else -1
-        self.ring.push(
+        accepted = self.ring.push(
             Frame(
                 payload,
                 w,
@@ -845,6 +844,10 @@ class Session:
             ),
             seq=seq,
         )
+        if self.cfg.ring_size:
+            # The ring may have reused an older immutable JPEG after validation.
+            # Do not keep a second copy alive until the next incoming frame.
+            self._validated_jpeg = (accepted.jpeg, w, h)
 
     def guard_tripped(self):
         return self.frame_guard is not None and bool(self.frame_guard.tripped)
@@ -986,7 +989,8 @@ class Session:
                         local_answer=True,
                     )
                 return
-            if (self.owner and self.mode == "guide" and self._local_fast and not self.turn_busy()
+            if (self.owner and self.mode == "guide"
+                    and (self._local_fast or self._compact_vision) and not self.turn_busy()
                     and not self.frame_hold() and not self._pending_confirm_id):
                 reading = _quoted_exchange(text, self._first_quote, self._last_quote)
                 if reading is None:
@@ -1010,7 +1014,7 @@ class Session:
                     not self.guide_history
                     or (
                         instant.asks_for_previous_value(text)
-                        and _missing_predecessor(self.guide_history, self._first_exchange)
+                        and (self._compact_vision or _missing_predecessor(self.guide_history, self._first_exchange))
                     )
                 )
             ):
@@ -2230,6 +2234,9 @@ class Session:
             self.local_live = spec
             self.local_muted = False
             self._local_fast = responsive
+            from ..providers.openai_compatible import is_compact_vision
+
+            self._compact_vision = is_compact_vision(*split_spec(cfg.provider))
             if responsive and self.owner and self.mode == "guide" and sys.platform == "darwin" and sys.executable:
                 from .screen_numbers import StandbyReader
 

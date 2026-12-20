@@ -29,6 +29,7 @@ struct LocalModelsView: View {
     ]
 
     static let ttlOptions: [(Int, String)] = [
+        (5, "5 minutes"),
         (10, "10 minutes"),
         (30, "30 minutes"),
         (60, "1 hour"),
@@ -641,6 +642,16 @@ struct LocalModelsView: View {
             ) {
                 StatusTag(text: rt.hasMLX ? "Ready" : "Not found",
                           tone: rt.hasMLX ? .good : .warn, showDot: true)
+            }
+
+            StationFieldRow(
+                label: "Low memory",
+                help: "On the next load, limit GGUF context to 4,096 tokens and unload idle models after 5 minutes. Long chats and multiple images may need more context."
+            ) {
+                Button("Apply preset") {
+                    state.localSettings = state.localSettings.lowMemoryPreset
+                }
+                .disabled(state.localSettings == state.localSettings.lowMemoryPreset)
             }
 
             StationFieldRow(

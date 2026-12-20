@@ -451,6 +451,10 @@ public final class LocalEngineSupervisor: ObservableObject {
             ]
             env["LLAMA_API_KEY"] = token
             env["LLAMA_ARG_OFFLINE"] = "1"
+            // Bound saved prompts between requests, leaving the active context,
+            // model precision and single-slot prefix reuse intact. Older servers
+            // that predate this optional cache ignore the environment variable.
+            env["LLAMA_ARG_CACHE_RAM"] = "128"
             if model.displayName.lowercased().contains("qwen") {
                 env["LLAMA_ARG_REASONING"] = "off"
             }

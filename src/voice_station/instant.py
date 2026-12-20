@@ -120,7 +120,8 @@ _BRIEF_READING = re.compile(
     r"(?:what (?:number|value|colour|color|price|score|time|date|total|name|title) "
     r"(?:do you see|can you see|is (?:it|this|shown|visible|displayed|that))(?: (?:now|here|on (?:the|my) screen))?"
     r"|read (?:out )?the (?:number|value|price|score|time|date|total|name|title)"
-    r"(?: on (?:the|this|my) (?:card|screen|page))?)[.?!]*"
+    r"(?: on (?:the|this|my) (?:card|screen|page))?)"
+    r"(?:[.?!,]? (?:answer with|give|say) (?:just |only )?(?:the )?digits(?: exactly as (?:displayed|shown))?)?[.?!]*"
 )
 
 

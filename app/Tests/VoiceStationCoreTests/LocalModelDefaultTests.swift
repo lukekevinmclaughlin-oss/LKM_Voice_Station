@@ -23,3 +23,17 @@ import Testing
         #expect(!other.contains("GB"), "the size is known only for the default")
     }
 }
+
+@Test func lowMemoryPresetOnlyReducesContextAndIdleTime() {
+    var original = LocalRuntimeSettings(extraFolders: ["/models"], disabledSources: ["external"],
+                                        ttlMinutes: 0, politeMode: true, autoRecoverOOM: false)
+    let preset = original.lowMemoryPreset
+    #expect(original.ttlMinutes == 0)
+    original.contextLimit = 4096
+    original.ttlMinutes = 5
+    #expect(preset == original)
+    #expect(preset.lowMemoryPreset == preset)
+    original.contextLimit = 2048
+    original.ttlMinutes = 2
+    #expect(original.lowMemoryPreset == original)
+}

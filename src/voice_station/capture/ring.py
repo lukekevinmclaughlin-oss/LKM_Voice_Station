@@ -28,6 +28,15 @@ class FrameRing:
         with self._lock:
             self._seq = self._seq + 1 if seq is None else seq
             frame.seq = self._seq
+            # Heartbeats and alternating displays often repeat the same JPEG.
+            # Share only immutable pixels, never the timestamp, metadata or scope.
+            # Bound comparison work even for a very large configured history.
+            if isinstance(frame.jpeg, bytes):
+                for offset in range(1, min(2, len(self._frames)) + 1):
+                    pixels = self._frames[-offset].jpeg
+                    if isinstance(pixels, bytes) and pixels == frame.jpeg:
+                        frame.jpeg = pixels
+                        break
             self._frames.append(frame)
             if frame.changed:
                 self.last_changed_t = frame.t

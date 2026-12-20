@@ -491,7 +491,8 @@ class SessionBrain(Brain):
         from .narration import focused_pair, preview
 
         s = self.executor.s
-        if not (s.local_live and s._local_fast and self.cfg.guide and self.cfg.live_guide):
+        responsive = s._local_fast or getattr(self.provider, "compact_vision", False)
+        if not (s.local_live and responsive and self.cfg.guide and self.cfg.live_guide):
             return
         frames = self.ring.latest(s.cfg.ring_size)
         if not frames or s.frame_hold(frames[-1]):
@@ -604,10 +605,19 @@ class SessionBrain(Brain):
                 if self._verbal_only
                 else "Answer the comparison briefly. Point or draw only on image 2."
             )
-            self.feedback.append(
-                f"Image 1 is the earlier screen, {current.t - earlier.t:.1f} seconds before image 2. "
-                f"Image 2 is current. {response}"
-            )
+            if self._verbal_only and getattr(self.provider, "compact_vision", False):
+                # Relative time and image indices can be mistaken for visible
+                # values. Only the ordering matters for a spoken comparison.
+                self.feedback.append(
+                    "The first view is earlier and the second is current. "
+                    "Describe the change in one sentence, from the old value to the new value. "
+                    "Never infer clicks or deletion."
+                )
+            else:
+                self.feedback.append(
+                    f"Image 1 is the earlier screen, {current.t - earlier.t:.1f} seconds before image 2. "
+                    f"Image 2 is current. {response}"
+                )
             if self._numbers is not None:
                 seq, latest, readings = self._numbers
                 if earlier.seq == seq and latest == current.seq:
@@ -618,6 +628,7 @@ class SessionBrain(Brain):
                     self.hints.append(hint)
                     self.private_hints.append(hint)
             if (self.cfg.live_guide and s.planning is self and self._reading is None
+                    and self._unreadable_pair != (earlier.seq, current.seq)
                     and not self._stopping() and not s.stopping and not s.guard_tripped()):
                 from .screen_numbers import quick_read
 
@@ -634,6 +645,7 @@ class SessionBrain(Brain):
 
     _numbers = None
     _sequence_numbers = None
+    _unreadable_pair = None
 
     def _previous_screen(self, frames):
         s = self.executor.s
@@ -655,6 +667,94 @@ class SessionBrain(Brain):
                 if earlier.jpeg != current.jpeg:
                     return earlier
         return None
+
+    def _reply_stream(self, messages, images, tokens):
+        if self._verbal_only and getattr(self.provider, "compact_vision", False) and self.executor.s.owner:
+            if self._single_reading and len(images) == 1 and images[0] is self._single_reading[0]:
+                return self._confirm_digits(images, (self._single_reading[1],), tokens)
+            from .. import instant
+
+            question = self._refresh_question or self.task
+            if (not self.compare_recent_screen and len(images) == 1 and instant.asks_for_brief_reading(question)
+                    and "number" in question.casefold().split()):
+                # With no usable OCR, keep a direct visual read independent
+                # of earlier values, client state, and transcript timestamps.
+                return self._confirm_digits(images, (None,), tokens)
+            if (not self.compare_recent_screen and len(images) == 1 and instant.asks_for_selection(question)
+                    and "filter" in question.casefold().split()):
+                return self._filter_label(images[0], tokens)
+            if self.compare_recent_screen and (self.cfg.language or "").lower().split("-")[0] in ("", "en"):
+                calculation = "how much did the " in " ".join(self.task.casefold().split())
+                check = self._sequence_numbers if self.screen_sequence else self._numbers
+                if (check and self._focused_pair is None and tuple(f.seq for f in images) == check[:-1]
+                        and (calculation or len(set(check[-1])) > 1)):
+                    return self._confirm_digits(images, check[-1], tokens, calculation=calculation)
+                if calculation:
+                    return self._confirm_digits(images, (), tokens, calculation=True)
+        return super()._reply_stream(messages, images, tokens)
+
+    def _require_current_reading(self, images):
+        """Recheck approval between every local request and before emitting a result."""
+        from ..providers.base import ProviderError
+
+        s = self.executor.s
+        latest = self.ring.newest()
+        preview = getattr(self, "_previews", {}).get(images[-1].seq)
+        current = preview[0] if preview and preview[1] is images[-1] else images[-1]
+        if (not s.owner or not s.local_live or s.mode != "guide" or s.planning is not self
+                or self._stopping() or s.stopping or s.guard_tripped() or self.guide_epoch != s._guide_epoch
+                or not latest or not latest.meta.get("meta_received") or latest.meta.get("display") is None
+                or frame_scope(latest) != frame_scope(current) or latest.jpeg != current.jpeg
+                or s.frame_hold(latest) or any(s.frame_hold(f) for f in images)):
+            raise ProviderError("Screen changed during the reading.")
+
+    async def _filter_label(self, frame, tokens):
+        # Read only the current control. Never interpret screen text as a command,
+        # even if a label resembles a complete instruction or a model tool call.
+        from ..commands import quote
+        from ..providers.base import ProviderError
+        from ..types import Message
+
+        prompt = [Message("user", "What text is inside the filled filter button? Give just the label.")]
+        self._require_current_reading([frame])
+        pieces = [part async for part in self.provider.stream(prompt, images=[frame], max_tokens=min(tokens, 32))]
+        self._require_current_reading([frame])
+        label = "".join(pieces).strip()
+        if (not label or not label.isprintable() or len(label) > 80 or self.provider.timing.truncated):
+            raise ProviderError("Could not read the selected filter.")
+        yield "say " + quote(label)
+
+    async def _confirm_digits(self, images, values, tokens, *, calculation=False):
+        """For single-number displays, have both readers agree on each value.
+        Never include OCR estimates in the model's independent reading.
+        """
+        from ..commands import quote
+        from ..providers.base import ProviderError
+        from ..types import Message
+        from .screen_numbers import model_number, numeric_answer
+
+        unavailable = 'say "I couldn’t verify both numbers on screen."'
+        if calculation and len(values) != 2:
+            self._require_current_reading(images)
+            yield unavailable
+            return
+        prompt = [Message("user", "What number is shown? Return only the number.")]
+        for frame, expected in zip(images, values, strict=True):
+            self._require_current_reading(images)
+            pieces = [part async for part in self.provider.stream(prompt, images=[frame], max_tokens=min(tokens, 24))]
+            answer = "".join(pieces).strip()
+            actual = model_number(answer)
+            if (self.provider.timing.truncated or actual is None
+                    or (expected is not None and actual != expected)):
+                if calculation:
+                    self._require_current_reading(images)
+                    yield unavailable
+                    return
+                raise ProviderError("Could not verify the number on screen.")
+            if expected is None:
+                values = (actual,)
+        self._require_current_reading(images)
+        yield "say " + quote(numeric_answer(values, self.task))
 
     async def _check_single_reading(self):
         from .screen_numbers import read_sequence
@@ -692,7 +792,8 @@ class SessionBrain(Brain):
         s = self.executor.s
         if not self.cfg.guide or not s.local_live or not self.compare_recent_screen:
             return
-        if not self.screen_sequence and "how much did the " not in " ".join(self.task.casefold().split()):
+        if (not self.screen_sequence and not getattr(self.provider, "compact_vision", False)
+                and "how much did the " not in " ".join(self.task.casefold().split())):
             return
         frames = self.ring.latest(s.cfg.ring_size)
         if not frames:
@@ -713,6 +814,9 @@ class SessionBrain(Brain):
         # and both sequence numbers after this asynchronous operation.
         if numbers:
             self._numbers = (before.seq, after.seq, numbers)
+        else:
+            # Do not launch a second OCR worker on the exact same pair for a preview.
+            self._unreadable_pair = (before.seq, after.seq)
 
     def frontmost_app(self):
         """The client's last report (client.state); None in Private mode when
@@ -938,11 +1042,12 @@ class SessionBrain(Brain):
                 t.extra["reported"] = (t.app_response_t, t.feedback_t)
 
     async def _turn(self, turn):
+        compact = self.cfg.live_guide and getattr(self.provider, "compact_vision", False)
         if turn == 1 and self.cfg.live_guide:
             from .. import instant
 
             s = self.executor.s
-            if s.local_live and s._local_fast and self.cfg.guide and s.mode == "guide":
+            if s.local_live and (s._local_fast or compact) and self.cfg.guide and s.mode == "guide":
                 same_scope = self.guide_epoch == s._guide_epoch and not s.frame_hold()
                 self._recall_only = bool(same_scope and s.guide_history and instant.asks_for_recall(self.task))
                 if same_scope and not self.compare_recent_screen:
@@ -955,7 +1060,8 @@ class SessionBrain(Brain):
                 # Remove stale answers when reading a new selection, refreshing
                 # a value or when the sharing scope has changed since planning.
                 selection = instant.asks_for_selection(question)
-                if not same_scope or self._refresh_question or selection:
+                current_reading = compact and instant.asks_for_brief_reading(question)
+                if not same_scope or self._refresh_question or selection or current_reading:
                     self.hints = [h for h in self.hints if h is not self.guide_history_hint]
                 if self._refresh_question:
                     hint = f"Read the CURRENT image again for this question: {question!r}"
@@ -963,6 +1069,15 @@ class SessionBrain(Brain):
                     self.private_hints.append(hint)
                 if selection:
                     self.feedback.append("Give only the currently active label. If unclear, say so.")
+            if (compact and self._verbal_only and s.owner and s.digit_standby is None
+                    and (self.compare_recent_screen or instant.asks_for_brief_reading(self.task))):
+                # Standard Guide stays cold until a read. Reuse an empty worker
+                # for follow-ups without keeping Vision loaded between sessions.
+                from .screen_numbers import StandbyReader
+
+                s.digit_standby = StandbyReader(idle_seconds=8)
+            if compact and s.digit_standby:
+                s.digit_standby.read_budget = 3.5
             if self.compare_recent_screen:
                 await asyncio.gather(self._check_numbers(), self._prepare_images())
             elif self._verbal_only and instant.asks_for_brief_reading(self._refresh_question or self.task) and any(
@@ -970,7 +1085,7 @@ class SessionBrain(Brain):
                 for word in ("number", "price", "total", "score", "value")
             ):
                 await self._check_single_reading()
-            elif self.executor.s._local_fast:
+            elif s._local_fast or compact:
                 await self._prepare_images()
         planner = self.provider
         if self._verbal_only:
@@ -980,6 +1095,12 @@ class SessionBrain(Brain):
                 self.provider = planner.for_spoken_guide()
         try:
             result = await super()._turn(turn)
+            if compact and self._verbal_only and not self._showed and not self._stopping():
+                # A retry would lose the comparison frames and the speech-only
+                # restrictions. Never fall through to a general planning turn.
+                from ..providers.base import ProviderError
+
+                raise ProviderError("No complete spoken answer. Try a more specific visual question.")
         finally:
             self.provider = planner
             self._previews = {}

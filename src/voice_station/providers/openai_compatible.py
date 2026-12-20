@@ -40,6 +40,10 @@ def build_payload(model: str, messages: list[Message], images: Sequence[Frame], 
     }
 
 
+def is_compact_vision(vendor: str, model: str) -> bool:
+    return vendor == "local-engine" and model.casefold().startswith("lfm2-vl-450m")
+
+
 class OpenAICompatibleProvider:
     supports_images = True
     supports_audio_in = False
@@ -77,8 +81,19 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
 
+    @property
+    def compact_vision(self) -> bool:
+        return is_compact_vision(self.vendor, self.model)
+
     def for_spoken_guide(self):
         """Keep an interactive read separate from planning and explicit reasoning settings."""
+        from copy import copy
+
+        if self.compact_vision:
+            spoken = copy(self)
+            spoken.timing = StreamTiming()
+            spoken._extra_body = {"temperature": 0.0, **self._extra_body}
+            return spoken
         if (self.vendor != "local-engine" or not self.model.casefold().startswith("inkling-2-")
                 or self.reasoning_effort or self.think_off
                 or {"reasoning_effort", "chat_template_kwargs", "reasoning_budget"} & self._extra_body.keys()):
@@ -86,8 +101,6 @@ class OpenAICompatibleProvider:
         # The Inkling 2 template otherwise defaults to high effort (0.9),
         # even for single-label reads. Supply the template setting just
         # for this request, without modifying a shared planner instance.
-        from copy import copy
-
         spoken = copy(self)
         spoken._extra_body = {**self._extra_body, "chat_template_kwargs": {"reasoning_effort": "none"}}
         return spoken

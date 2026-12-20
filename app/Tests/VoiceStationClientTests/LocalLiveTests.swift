@@ -1291,3 +1291,42 @@ extension LocalLiveTests {
     recent.save("large", audio: Data(count: 192_001), now: 101)
     #expect(recent.lookup("large", now: 101) == nil)
 }
+
+#if DEBUG
+extension LocalLiveTests {
+    @Test func neuralWorkerSleepsUntilNeededAndReleasesOnIdleAndSessionExit() async throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("vs-idle-\(UUID().uuidString)")
+        let binary = root.appendingPathComponent("python/bin/python3")
+        try fm.createDirectory(at: binary.deletingLastPathComponent(), withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: root) }
+        // No real synthesis, microphone, speakers or network.
+        try Data("#!/bin/sh\nexec /bin/sleep 30\n".utf8).write(to: binary)
+        try fm.setAttributes([.posixPermissions: 0o700], ofItemAtPath: binary.path)
+        let neural = NeuralSpeech(root: root, speaker: 3, rate: 0.5, fallback: SystemSpeech(), idleSeconds: 0.15)
+        let s = make(FakeRecognizer())
+        defer { s.close() }
+        s.speaker = neural
+        #expect(neural.workerPID == nil)
+        s.startLive(provider: LocalLive.device.rawValue)
+        #expect(neural.workerPID == nil)
+        s.speakLive = true
+        let original = try #require(neural.workerPID)
+        s.stopSpeaking()
+        #expect(neural.workerPID == original)
+        for _ in 0..<150 where neural.workerPID != nil { try await Task.sleep(nanoseconds: 10_000_000) }
+        #expect(neural.workerPID == nil)
+        neural.prepareForSpeech()
+        #expect(neural.workerPID != nil && neural.workerPID != original)
+        s.speakLive = false
+        #expect(neural.workerPID == nil)
+        s.speakLive = true
+        #expect(neural.workerPID != nil)
+        s.stopLive()
+        #expect(neural.workerPID == nil)
+        neural.prepareForSpeech()
+        s.close()
+        #expect(neural.workerPID == nil)
+    }
+}
+#endif

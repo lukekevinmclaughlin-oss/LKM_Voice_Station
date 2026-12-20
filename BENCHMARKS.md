@@ -297,3 +297,37 @@ A steady sound well below the speech, held for a while, now ends the request.
 - `scroll+fan` endpoint p50: none before, 820 ms now.
 - `scroll+fan` no end: 30/30 before, 0/30 now.
 - `trailing` cut off early: 0/30 before, 0/30 now.
+
+## Local vision memory on macOS
+
+Run `PYTHONPATH=src python scripts/bench_local_memory.py MODEL.gguf PROJECTOR.gguf` from the repository with the project environment and llama-server on PATH. Supply a matching GGUF pair. Use `--context 16384 --cache-mib -1` to compare with the original context and the server's own prompt-cache default. The script runs a fresh loopback server and stops it after measuring. It never uses the user's screen or microphone.
+
+The probe sends eight synthetic questions three times through the streaming provider at temperature zero. It checks three numbers, three selected filters and both positions of an image pair. A match ignores case and a trailing period. Latency starts at the provider request and ends at the first text token. Peak RSS covers the child server only. These figures exclude capture, speech, the app and long conversation history. The repeated cases test consistency and cover only eight distinct questions.
+
+The session receive test used eight slots and 24 pushes of 900 × 550 synthetic RGB images generated from Python Random seeds 0 through 7, JPEG quality 71. It counted distinct encoded buffers in the ring and validation cache. Compared with 9c15803, alternating two images dropped from 2,259,344 to 564,836 bytes (75%). Consecutive identical heartbeats already shared storage and stayed at 282,590 bytes. Eight distinct images stayed at 2,259,056 bytes. These figures exclude metadata, transient decoding and other app memory. Each transition still undergoes validation and privacy checks.
+
+| Model and projector | Context | Cache cap | Exact | Server peak RSS (MiB) | Median first token (ms) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| SmolVLM-256M-Instruct Q8_0 + Q8_0 | 4096 | 128 MiB | 15/24 | 598.5 | 51 |
+| LFM2-VL-450M Q4_0 + Q8_0 | 4096 | 128 MiB | 21/24 | 541.9 | 202 |
+| LFM2-VL-450M Q4_0 + Q8_0 | 16384 | server default | 21/24 | 688.3 | 235 |
+| LFM2.5-VL-1.6B Q4_0 + Q8_0 | 4096 | 128 MiB | 21/24 | 1465.3 | 591 |
+
+For 450M the table reports medians of three runs per setting. The lower-memory runs peaked at 541.0–547.7 MiB versus 682.9–691.3 MiB. First-token medians varied from 191–256 ms versus 120–480 ms, so the speed difference is inconclusive. The other models ran once each. The 450M and 1.6B models missed different selected labels. The 256M model also misread the second image. None qualifies for automatic selection on this evidence.
+
+## Signed Local Live numeric checks with LFM2-VL-450M
+
+The macOS debug app used the working-tree Python service, Q4_0 weights with the Q8_0 projector, 4,096 tokens, one slot and a 128 MiB saved-prompt cap. The app ran with `--benchmark-local-live LFM2-VL-450M-Q4_0 --fast` on six typed prompts and twelve generated frames. This exercises the app, session, model and Vision text recognition. It excludes desktop capture, speech recognition and playback.
+
+| Stage | Passed | Median time to reply | Sampled peak physical footprint | Sampled peak summed RSS |
+| --- | ---: | ---: | ---: | ---: |
+| Initial standard Guide | 0/6 | 34.72 s across two replies | 473 MiB | 745 MiB |
+| Standard Guide before the final calculation guard | 6/6 | 2.09 s | 361 MiB | 687 MiB |
+| Fast Guide before the final calculation guard | 4/6 | 3.04 s | 354 MiB | 687 MiB |
+| Fast Guide after the final changes | 6/6 | 1.17 s | 354 MiB | 685 MiB |
+
+Timing runs used different system loads. The initial run hit the retry limit four times. The final replies took 0.79, 1.51, 0.75, 0.84, 9.57 and 8.40 seconds from typed submission. Heavy concurrent work still causes stalls. Earlier loaded runs also missed OCR deadlines, and one unverified calculation was wrong. The compact model now requires independent matching readings for an explicit screen difference and reports uncertainty if it cannot verify both numbers.
+
+The sampler summed macOS proc_pid_rusage physical footprints and resident sizes across the app and its descendants every 200 ms plus sampling overhead. The two peaks can occur at different times. Short peaks can be missed, summed RSS can count shared pages more than once, and system services outside the process tree are excluded. Compare these numbers separately from the isolated server probe.
+
+A separate synthetic Guide session correctly read six consecutive filter labels, including two short follow-ups. A low-contrast layout in a separate prompt probe produced a spelling error. Real microphone reliability, complex desktop tasks and sustained speech latency remain unverified for this model.

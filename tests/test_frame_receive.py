@@ -88,3 +88,17 @@ def test_dropped_jpeg_is_not_reused(session):
         session.media(packet(2, jpeg))
     assert decode.call_count == 1
     assert session.ring.newest().changed
+
+
+def test_alternating_screens_share_bytes_after_validation(session):
+    red = encode_jpeg(Image.new("RGB", (240, 160), "red"))
+    blue = encode_jpeg(Image.new("RGB", (240, 160), "blue"))
+    with patch.object(Image, "open", wraps=Image.open) as decode:
+        for seq, data in enumerate((red, blue, red, blue, blue), 1):
+            session.media(packet(seq, data))
+    assert decode.call_count == 4
+    first, second, third, fourth, heartbeat = session.ring.latest(5)
+    assert first.jpeg is third.jpeg and second.jpeg is fourth.jpeg is heartbeat.jpeg
+    assert session._validated_jpeg[0] is heartbeat.jpeg
+    assert first.jpeg != second.jpeg and first.meta is not third.meta
+    assert session.ring.changes == 4

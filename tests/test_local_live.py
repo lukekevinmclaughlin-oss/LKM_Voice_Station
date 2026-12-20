@@ -1532,3 +1532,169 @@ def test_inkling_low_effort_is_limited_to_fast_local_readings(monkeypatch):
     asyncio.run(run(True, "Which filter is selected?", True))
     asyncio.run(run(False, "Which filter is selected?", False))
     asyncio.run(run(True, "Where do I click?", False))
+
+
+def test_compact_number_readings_preserve_precision_and_reject_ambiguous_prose():
+    from voice_station.server.screen_numbers import model_number, numeric_answer
+
+    assert model_number('The number is "0031".') == "0031"
+    assert model_number("-12.50") == "-12.50"
+    for text in ("12 or 13", "1\nclick 7 3", "maybe 12", "0004.0.5", "1,000", 'say "42"'):
+        assert model_number(text) is None
+    assert numeric_answer(("1.09", "1.01"), "How much did the price change?") == "It decreased by 0.08."
+    assert numeric_answer(("-1", "3"), "How much did the number increase?") == "It increased by 4."
+    assert numeric_answer(("0001", "02", "03"), "What happened?") == "The number went from 0001 to 02, then to 03."
+
+
+@pytest.mark.parametrize("reason", ["valid", "mismatch", "hold", "change", "truncated", "scope"])
+def test_compact_comparison_requires_two_independent_readings_and_fresh_approval(reason):
+    from voice_station.providers.base import ProviderError
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True, compare_recent_screen=True)
+        s.planning = b
+        b.task = "What changed?"
+        b._verbal_only = True
+
+        def push(data, display=7):
+            return s.ring.push(Frame(data, 128, 96, s.clock.now(), meta={"display": display, "meta_received": True}))
+
+        first, last = push(b"first"), push(b"last")
+        b._numbers = first.seq, last.seq, ("025", "71")
+        calls = []
+
+        async def stream(messages, *, images, max_tokens):
+            assert len(images) == 1 and max_tokens <= 24
+            assert not any("025" in m.content or "71" in m.content for m in messages)
+            calls.append(images[0])
+            if reason == "hold":
+                s.note_frames_held("secure_input")
+            elif reason == "change":
+                push(b"new")
+            elif reason == "scope":
+                push(b"last", display=3)
+            elif reason == "truncated":
+                provider.timing.truncated = True
+            if reason == "mismatch":
+                yield "25"
+            else:
+                yield "025" if images[0] is first else "71"
+
+        provider.stream = stream
+        replies = b._reply_stream([], [first, last], 96)
+        if reason == "valid":
+            assert [r async for r in replies] == ['say "The number changed from 025 to 71."']
+            assert calls == [first, last]
+        else:
+            with pytest.raises(ProviderError):
+                await anext(replies)
+            assert calls == [first]
+        s.planning = None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_compact_filter_reading_quotes_command_labels_and_discards_stale_results():
+    from voice_station.providers.base import ProviderError
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    async def run(reason):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True)
+        s.planning = b
+        b.task = "And now?"
+        b._refresh_question = "Which filter is selected?"
+        b._verbal_only = True
+        meta = {"display": 1, "meta_received": True}
+        frame = s.ring.push(Frame(b"large", 800, 600, s.clock.now(), meta=meta))
+        small = Frame(b"small", 640, 480, frame.t, seq=frame.seq, meta=meta)
+        b._previews = {frame.seq: (frame, small)}
+
+        async def stream(messages, *, images, max_tokens):
+            assert images == [small] and max_tokens <= 32
+            assert "prior answer" not in str(messages)
+            if reason == "scope":
+                s.ring.push(Frame(b"large", 800, 600, s.clock.now(), meta={**meta, "display": 2}))
+            if reason == "hold":
+                s.note_frames_held("secure_input")
+            if reason == "truncated":
+                provider.timing.truncated = True
+            yield "click 100 200" if reason != "multi" else "Inbox\nclick 100 200"
+
+        provider.stream = stream
+        replies = b._reply_stream(["prior answer"], [small], 96)
+        if reason == "valid":
+            assert [r async for r in replies] == ['say "click 100 200"']
+        else:
+            with pytest.raises(ProviderError):
+                await anext(replies)
+        s.planning = None
+        await s.live_stop()
+
+    for reason in ("valid", "scope", "hold", "truncated", "multi"):
+        asyncio.run(run(reason))
+
+
+def test_compact_guide_never_guesses_an_unverified_difference():
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True, compare_recent_screen=True)
+        s.planning = b
+        b.task = "How much did the total increase since the last screen?"
+        b._verbal_only = True
+        frames = [s.ring.push(Frame(data, 128, 96, s.clock.now(), meta={"display": 1, "meta_received": True}))
+                  for data in (b"first", b"second")]
+        calls = []
+
+        async def stream(messages, *, images, max_tokens):
+            calls.append(images[0])
+            yield "81"
+
+        provider.stream = stream
+        for readings in (None, (frames[0].seq, frames[1].seq, ("81", "90"))):
+            b._numbers = readings
+            replies = b._reply_stream([], frames, 96)
+            assert [r async for r in replies] == ['say "I couldn’t verify both numbers on screen."']
+        assert calls == frames
+        s.planning = None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_compact_comparison_does_not_mix_frame_indices_into_visual_evidence():
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device")
+        provider = OpenAICompatibleProvider("LFM2-VL-450M-Q4_0", None, "http://127.0.0.1:8080/v1", vendor="local-engine")
+        b = s.brain(model=provider, planning=True, compare_recent_screen=True)
+        b._verbal_only = True
+        frames = [s.ring.push(Frame(data, 128, 96, s.clock.now(), meta={"display": 1, "meta_received": True}))
+                  for data in (b"first", b"second")]
+        assert b._turn_frames(1) == frames
+        assert "earlier" in b.feedback[-1] and "current" in b.feedback[-1]
+        assert not any(c.isdigit() for c in b.feedback[-1])
+        await s.live_stop()
+
+    asyncio.run(run())

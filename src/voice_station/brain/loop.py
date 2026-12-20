@@ -1790,6 +1790,9 @@ class Brain:
     def _turn_frames(self, turn: int) -> list[Frame]:
         return self.ring.latest(self.cfg.frames_per_turn)
 
+    def _reply_stream(self, messages, images, tokens):
+        return self.provider.stream(messages, images=images, max_tokens=tokens)
+
     async def _turn(self, turn: int) -> tuple[int, bool]:
         """Run one planner turn. Returns (#commands, stopped_early)."""
         frames = self._turn_frames(turn)
@@ -1875,7 +1878,9 @@ class Brain:
         if self._verbal_only:
             from .prompt import spoken_guide_prompt
 
-            prompt = spoken_guide_prompt(self.cfg.language, recall=self._recall_only)
+            prompt = spoken_guide_prompt(
+                self.cfg.language, recall=self._recall_only, compact=getattr(self.provider, "compact_vision", False)
+            )
             if self._recall_only:
                 images = []
         messages = [Message("system", prompt), Message("user", context)]
@@ -1922,7 +1927,10 @@ class Brain:
         replan = self.cfg.replan_check if self.cfg.replan_check is not None else not self.cfg.dry_run
         if replan and not self.cfg.guide:
             replan_task = asyncio.create_task(self._replan_watch(request_t))
-        stream = self.provider.stream(messages, images=images, max_tokens=self.cfg.max_tokens)
+        tokens = self.cfg.max_tokens
+        if self._verbal_only and getattr(self.provider, "compact_vision", False) and not self._recall_only:
+            tokens = min(tokens, 96)
+        stream = self._reply_stream(messages, images, tokens)
         line_start: float | None = None
         stopped = False
         text_parts: list[str] = []

@@ -230,8 +230,10 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         session = client
         if useMic {
             let speaker = Speech.make(SpeechSettings(enabled: true), openAIKey: { nil })
+            let silent = replay && CommandLine.arguments.contains("--silent-replay")
             if let neural = speaker as? NeuralSpeech {
-                log("neural voice selected")
+                neural.silentReplay = silent
+                log(silent ? "neural voice selected, silent replay" : "neural voice selected")
                 neural.predictionMatched = { [weak self] in self?.log("prepared speech matched final") }
                 neural.playback = { [weak self] playing in
                     guard let self else { return }
@@ -250,6 +252,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
                 }
                 neural.fallbackUsed = { [weak self] in self?.log("neural speech failed"); self?.finish(13) }
             } else {
+                if silent { log("Silent replay requires the bundled neural voice"); finish(13); return }
                 (speaker as? SystemSpeech)?.observeBenchmarkPlayback(self)
             }
             client.speaker = speaker
