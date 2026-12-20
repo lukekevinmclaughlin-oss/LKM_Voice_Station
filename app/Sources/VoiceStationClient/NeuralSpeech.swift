@@ -149,6 +149,30 @@ struct SpokenReading: Equatable {
     }
 }
 
+/// Recent completed speech, private to one voice at one rate. Retain
+/// only a few short lines in RAM. Exact UTF-8 keeps different punctuation,
+/// numbers and names separate. Never use a preview to fetch playback.
+struct RecentSpeech {
+    private struct Entry {
+        let text: String
+        let audio: Data
+        let expires: TimeInterval
+    }
+    private var entries: [Entry] = []
+
+    mutating func save(_ text: String, audio: Data, now: TimeInterval) {
+        guard !text.isEmpty, text.utf8.count <= 96, !audio.isEmpty, audio.count <= 192_000 else { return }
+        entries.removeAll { $0.expires <= now || $0.text.utf8.elementsEqual(text.utf8) }
+        entries.append(Entry(text: text, audio: audio, expires: now + 60))
+        if entries.count > 6 { entries.removeFirst() }
+    }
+
+    mutating func lookup(_ text: String, now: TimeInterval) -> Data? {
+        entries.removeAll { $0.expires <= now }
+        return entries.first { $0.text.utf8.elementsEqual(text.utf8) }?.audio
+    }
+}
+
 /// All queue state and playback live on main. A stopped generation cannot
 /// begin playback even if the worker has already sent the whole reply.
 public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDelegate {
@@ -163,7 +187,21 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         let text: String
         let last: Bool
         let didStart: (() -> Void)?
+        var liveGeneration: Int?
     }
+    private var recent = RecentSpeech()
+    private var liveGeneration = 0
+    private var playingLine: String?
+    private var expiry: DispatchWorkItem?
+
+    func clearRecentSpeech() {
+        liveGeneration &+= 1
+        playingLine = nil
+        recent = RecentSpeech()
+        expiry?.cancel()
+        expiry = nil
+    }
+
     private var work: [Phrase] = []
     private var buffered: Data?
     private var lastPhrase = false
@@ -212,13 +250,13 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         }
     }
 
-    func speak(_ text: String, task: String? = nil, didStart: (() -> Void)?) {
+    func speak(_ text: String, task: String? = nil, localLive: Bool = false, didStart: (() -> Void)?) {
         if reading?.matches(text, task: task) == true {
             reading = nil
 #if DEBUG
             predictionMatched?()
 #endif
-            work.append(Phrase(text: text, last: true, didStart: didStart))
+            work.append(Phrase(text: text, last: true, didStart: didStart, liveGeneration: localLive ? liveGeneration : nil))
             playReady() // An in-flight render will call playReady on completion.
             return
         }
@@ -228,7 +266,8 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         if fallbackActive { fallback.speak(text); return }
         for (index, phrase) in phrases.enumerated() {
             work.append(Phrase(text: phrase, last: index == phrases.count - 1,
-                               didStart: index == 0 ? didStart : nil))
+                               didStart: index == 0 ? didStart : nil,
+                               liveGeneration: localLive && phrases.count == 1 ? liveGeneration : nil))
         }
         renderNext()
     }
@@ -241,6 +280,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         failedRender = false
         if pending != nil { worker?.close(); worker = nil }
         pending = nil
+        playingLine = nil
         player?.stop()
         player = nil
         fallback.stop()
@@ -249,6 +289,12 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
 
     private func renderNext() {
         guard pending == nil, buffered == nil, !failedRender, let text = work.first?.text else { return }
+        if work.first?.liveGeneration == liveGeneration,
+           let audio = recent.lookup(text, now: ProcessInfo.processInfo.systemUptime) {
+            buffered = audio
+            playReady()
+            return
+        }
         render(text)
     }
 
@@ -286,6 +332,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
         sound.delegate = self
         player = sound
         guard sound.play() else { player = nil; fail(); return }
+        playingLine = phrase.liveGeneration == liveGeneration ? phrase.text : nil
         lastPhrase = phrase.last
         work.removeFirst()
         phrase.didStart?()
@@ -315,6 +362,7 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     public func audioPlayerDecodeErrorDidOccur(_ sound: AVAudioPlayer, error: Error?) {
         guard player === sound else { return }
         player = nil
+        playingLine = nil
         // Discard the failed audio. Replaying a partly spoken instruction
         // can sound like a second request.
         buffered = nil
@@ -324,6 +372,14 @@ public final class NeuralSpeech: NSObject, LocalReplySpeaker, AVAudioPlayerDeleg
     public func audioPlayerDidFinishPlaying(_ sound: AVAudioPlayer, successfully flag: Bool) {
         guard player === sound else { return }
         player = nil
+        if flag, let line = playingLine, let audio = sound.data {
+            recent.save(line, audio: audio, now: ProcessInfo.processInfo.systemUptime)
+            expiry?.cancel()
+            let cleanup = DispatchWorkItem { [weak self] in self?.recent = RecentSpeech() }
+            expiry = cleanup
+            DispatchQueue.main.asyncAfter(deadline: .now() + 60, execute: cleanup)
+        }
+        playingLine = nil
 #if DEBUG
         if lastPhrase { playback?(false) }
 #endif

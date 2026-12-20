@@ -113,9 +113,11 @@ def _spoken_number(text: str) -> str:
 
 def _spoken_prose(text: str) -> str:
     """Remove a stray model label only on a complete, literal verbal reply."""
-    wrapped = re.fullmatch(r'\$(?:say|answer) +"([^"\\\r\n]+)"', text, flags=re.IGNORECASE)
-    if wrapped and wrapped[1].isprintable() and wrapped[1].strip():
-        return wrapped[1]
+    wrapped = re.fullmatch(r'([$§])(?:say|answer) +"([^"\\\r\n]+)"\1', text, flags=re.IGNORECASE)
+    if wrapped is None:
+        wrapped = re.fullmatch(r'(\$)(?:say|answer) +"([^"\\\r\n]+)"', text, flags=re.IGNORECASE)
+    if wrapped and wrapped[2].isprintable() and wrapped[2].strip():
+        return wrapped[2]
     return _spoken_number(text)
 
 

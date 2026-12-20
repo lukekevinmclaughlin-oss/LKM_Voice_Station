@@ -77,6 +77,21 @@ class OpenAICompatibleProvider:
         self.timing = StreamTiming()
         self.coordinate_space = model_space(model)
 
+    def for_spoken_guide(self):
+        """Keep an interactive read separate from planning and explicit reasoning settings."""
+        if (self.vendor != "local-engine" or not self.model.casefold().startswith("inkling-2-")
+                or self.reasoning_effort or self.think_off
+                or {"reasoning_effort", "chat_template_kwargs", "reasoning_budget"} & self._extra_body.keys()):
+            return self
+        # The Inkling 2 template otherwise defaults to high effort (0.9),
+        # even for single-label reads. Supply the template setting just
+        # for this request, without modifying a shared planner instance.
+        from copy import copy
+
+        spoken = copy(self)
+        spoken._extra_body = {**self._extra_body, "chat_template_kwargs": {"reasoning_effort": "none"}}
+        return spoken
+
     def headers(self) -> dict[str, str]:
         h = dict(self._extra_headers)
         h["content-type"] = "application/json"

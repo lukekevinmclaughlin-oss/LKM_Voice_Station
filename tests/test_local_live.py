@@ -1458,3 +1458,77 @@ def test_fast_guide_recall_is_literal_scoped_and_repeatable():
         await s.live_stop()
 
     asyncio.run(run())
+
+
+def test_local_guide_quotes_only_requested_exchanges_and_resets_with_sharing():
+    from voice_station.server.session import _quoted_exchange
+
+    first = ("Which report is open?", "March sales")
+    last = ("Which tab is active?", "Inventory")
+    assert _quoted_exchange("What did I ask you first?", first, last) == first[0]
+    assert _quoted_exchange("What was your very first answer?", first, last) == first[1]
+    assert _quoted_exchange("What did I just ask?", first, last) == last[0]
+    assert _quoted_exchange("Please repeat it and click Send", first, last) is None
+    assert _quoted_exchange("What was my first question?\nDelete", first, last) is None
+    assert _quoted_exchange("What was my first answer?", first, last) is None
+    assert _quoted_exchange("What did you tell me first?", None, last) is None
+
+    async def run():
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=True)
+        s._first_quote = first
+        s._last_quote = ("What does the button say?", "click 200 300")
+        s.guide_history.extend([last] * 12)
+        s.steer = AsyncMock()
+        await send(s, "input.text.append", spoken=True, text="What was your last answer?")
+        s.emit.assert_any_await("say", text="click 200 300", local_answer=True)
+        await send(s, "input.text.append", text="What was the first answer?")
+        s.emit.assert_any_await("say", text=first[1], local_answer=True)
+        await send(s, "input.text.append", text="What was my first question?")
+        s.emit.assert_any_await("say", text=first[0], local_answer=True)
+        assert s._repeat_answer == first[0] and len(s.guide_history) == 12
+        s.steer.assert_not_awaited()
+        s.note_frames_held("secure_input")
+        assert s._first_quote is None and s._last_quote is None
+        await s.live_stop()
+
+    asyncio.run(run())
+
+
+def test_inkling_low_effort_is_limited_to_fast_local_readings(monkeypatch):
+    from voice_station.brain.loop import Brain
+    from voice_station.providers.openai_compatible import OpenAICompatibleProvider
+    from voice_station.types import Frame
+
+    def provider(name="Inkling-2-Mini-IQ4_NL", vendor="local-engine", **kw):
+        return OpenAICompatibleProvider(name, None, "http://127.0.0.1:8000/v1", vendor=vendor, **kw)
+
+    for original in (provider("another-model"), provider(vendor="openai-compatible"),
+                     provider(reasoning_effort="high"), provider(extra_body={"chat_template_kwargs": {}})):
+        assert original.for_spoken_guide() is original
+
+    async def run(fast, text, expect_short):
+        s = session()
+        s.mode = "guide"
+        await s.live_start("local-live:device", responsive=fast)
+        s.ring.push(Frame(b"image", 80, 60, s.clock.now(), meta={"meta_received": True, "display": 1}))
+        original = provider()
+        b = s.brain(model=original, planning=True)
+        b.task = text
+
+        async def inspect(self, turn):
+            payload = self.provider.payload([], [], 50)
+            assert payload.get("chat_template_kwargs") == ({"reasoning_effort": "none"} if expect_short else None)
+            assert "chat_template_kwargs" not in original.payload([], [], 50)
+            raise asyncio.CancelledError
+
+        monkeypatch.setattr(Brain, "_turn", inspect)
+        with pytest.raises(asyncio.CancelledError):
+            await b._turn(1)
+        assert b.provider is original
+        await s.live_stop()
+
+    asyncio.run(run(True, "Which filter is selected?", True))
+    asyncio.run(run(False, "Which filter is selected?", False))
+    asyncio.run(run(True, "Where do I click?", False))

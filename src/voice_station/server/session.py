@@ -281,6 +281,27 @@ _READING_VALUE = r"-?[0-9]{1,12}(?:\.[0-9]{1,6})?"
 _READING_KIND = r"number|value|score|price|total"
 
 
+def _quoted_exchange(text: str, first, last) -> str | None:
+    """Quote a complete local exchange literally. No new screen or planner request."""
+    if len(text) > 160 or not text.isprintable():
+        return None
+    ask = " ".join(text.casefold().rstrip(" .?!").split())
+    ask = re.sub(r"^(?:(?:can|could|would) you (?:tell me |remind me )?)?(?:please )?", "", ask)
+    ask = ask.replace(" very first", " first").replace(" at first", " first")
+    for position, pair in (("first", first), ("last", last)):
+        if not pair:
+            continue
+        if ask in (f"what was my {position} question", f"what was the {position} question",
+                   f"what did i ask {position}", f"what did i ask you {position}"):
+            return pair[0]
+        if ask in (f"what was your {position} answer", f"what was the {position} answer",
+                   f"what did you say {position}", f"what did you tell me {position}"):
+            return pair[1]
+    if last and ask in ("what did i just ask", "what did i just ask you"):
+        return last[0]
+    return None
+
+
 def _known_reading(text: str, history, first) -> str | None:
     """Reuse only unambiguous, already answered readings in this sharing scope."""
     if not history or not instant.asks_for_recall(text):
@@ -417,6 +438,7 @@ class Session:
         self.last_description = None
         self._guide_scope = None
         self._first_exchange = None
+        self._first_quote = self._last_quote = None
         self.narration = None
         self.local_muted = False
         self._local_audio_generation = 0
@@ -966,9 +988,12 @@ class Session:
                 return
             if (self.owner and self.mode == "guide" and self._local_fast and not self.turn_busy()
                     and not self.frame_hold() and not self._pending_confirm_id):
-                reading = _known_reading(text, self.guide_history, self._first_exchange)
+                reading = _quoted_exchange(text, self._first_quote, self._last_quote)
+                if reading is None:
+                    reading = _known_reading(text, self.guide_history, self._first_exchange)
                 if reading is not None:
                     self._repeat_answer = reading
+                    self._last_quote = (text, reading)
                     self.guide_history.append((text[:300], reading))
                     del self.guide_history[:-LIVE_GUIDE_HISTORY]
                     await self.emit("say", text=reading, local_answer=True)
@@ -1853,6 +1878,7 @@ class Session:
         self.last_description = None
         self._guide_scope = None
         self._first_exchange = None
+        self._first_quote = self._last_quote = None
         self.guide_history.clear()
 
     def note_frames_held(self, reason):
@@ -1964,7 +1990,14 @@ class Session:
                 if self.mode == "guide":
                     if getattr(b, "guide_epoch", self._guide_epoch) == self._guide_epoch:
                         if self.local_live:
-                            self._repeat_answer = " ".join(b.said)[:600] if result.status == "done" else ""
+                            answer = " ".join(b.said) if result.status == "done" else ""
+                            self._repeat_answer = answer[:600]
+                            # Keep only complete spoken replies. A prompt hint, a
+                            # drawing description or a truncated task isn't a quote.
+                            self._last_quote = None
+                            if (answer and len(answer) <= 600 and answer.isprintable()
+                                    and 0 < len(t.title) <= 300 and t.title.isprintable()):
+                                self._last_quote = (t.title, answer)
                             # Preserve the actual answer, without command syntax, so
                             # follow-ups can distinguish a change from the first view.
                             if self._repeat_answer:
@@ -1979,6 +2012,7 @@ class Session:
                         exchange = (t.title[:300], shown[:600] or "(nothing)")
                         if self.local_live and self._first_exchange is None and shown:
                             self._first_exchange = exchange
+                            self._first_quote = self._last_quote
                         self.guide_history.append(exchange)
                         limit = LIVE_GUIDE_HISTORY if self.local_live else GUIDE_HISTORY
                         del self.guide_history[:-limit]

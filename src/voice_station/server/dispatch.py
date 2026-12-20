@@ -972,9 +972,16 @@ class SessionBrain(Brain):
                 await self._check_single_reading()
             elif self.executor.s._local_fast:
                 await self._prepare_images()
+        planner = self.provider
+        if self._verbal_only:
+            from ..providers.openai_compatible import OpenAICompatibleProvider
+
+            if isinstance(planner, OpenAICompatibleProvider):
+                self.provider = planner.for_spoken_guide()
         try:
             result = await super()._turn(turn)
         finally:
+            self.provider = planner
             self._previews = {}
             self._focused_pair = None
             self._overview = False

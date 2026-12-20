@@ -7,6 +7,31 @@ import Speech
 struct GuideTranscriber {
     let recognize: (Data) async throws -> String
 
+    /// Bounded gain for a confirmed but truncated question. Never change
+    /// the audio used by the speech detector, echo guard or microphone meter.
+    static func liftQuietSpeech(_ pcm: Data) -> Data {
+        guard !pcm.isEmpty, pcm.count.isMultiple(of: 2) else { return pcm }
+        let peak = pcm.withUnsafeBytes { bytes in
+            var peak = 0
+            for i in stride(from: 0, to: bytes.count, by: 2) {
+                let v = Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i, as: Int16.self))
+                peak = max(peak, abs(Int(v)))
+                if peak >= 4096 { break }
+            }
+            return peak
+        }
+        guard peak > 0, peak < 4096 else { return pcm }
+        let gain = min(6, 8192 / peak)
+        var copy = pcm
+        copy.withUnsafeMutableBytes { bytes in
+            for i in stride(from: 0, to: bytes.count, by: 2) {
+                let v = Int16(littleEndian: bytes.loadUnaligned(fromByteOffset: i, as: Int16.self))
+                bytes.storeBytes(of: Int16(Int(v) * gain).littleEndian, toByteOffset: i, as: Int16.self)
+            }
+        }
+        return copy
+    }
+
     static func installed(for locale: Locale) async -> Self? {
 #if compiler(>=6.2)
         if #available(macOS 26, *),

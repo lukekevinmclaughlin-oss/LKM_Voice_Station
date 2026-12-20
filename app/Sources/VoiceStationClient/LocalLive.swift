@@ -465,6 +465,10 @@ final class LocalDictation {
                 recognizeBuffer(pcm)
                 return
             }
+            if let pcm = endBuffer, let alternate = guideTranscriber, clippedQuestion(words) {
+                recoverQuestion(words, pcm: pcm, alternate: alternate)
+                return
+            }
             complete(words)
         case .final, .failed:
             // Speech can finish early (for instance during an internal
@@ -475,14 +479,66 @@ final class LocalDictation {
     }
 
     static func lostEnding(final: String, partial: String) -> Bool {
-        func tokens(_ text: String) -> [Substring] {
-            text.lowercased().split { !$0.isLetter && !$0.isNumber }
-        }
         let done = tokens(final), preview = tokens(partial)
         return !done.isEmpty && preview.count > done.count && preview.starts(with: done)
     }
 
+    private static func tokens(_ text: String) -> [Substring] {
+        text.lowercased().split { !$0.isLetter && !$0.isNumber }
+    }
+
+    // Only Guide can recheck an incomplete question. Avoid complete
+    // endings like “what should I do?” and “what colour is that?”.
+    private func clippedQuestion(_ text: String) -> Bool {
+        guard guideTranscriber != nil, locale.language.languageCode?.identifier == "en" else { return false }
+        let words = Self.tokens(text)
+        guard words.count >= 2, ["what", "which", "where", "when", "how", "why"].contains(words[0]),
+              let last = words.last else { return false }
+        if ["a", "an", "the", "my", "your", "our"].contains(last) { return true }
+        let auxiliary: Set<Substring> = ["do", "does", "did", "can", "could", "would", "should"]
+        let previous = words[words.count - 2]
+        if last == "you" { return auxiliary.contains(previous) }
+        return auxiliary.contains(last) && (words.count == 2 ||
+            !["i", "you", "we", "they", "it", "he", "she"].contains(previous))
+    }
+
+    private func recoverQuestion(_ fragment: String, pcm: Data, alternate: GuideTranscriber) {
+        // Keep the original buffer available to join a continuation. A
+        // new onset, route change, mute or stop invalidates this entire pass.
+        discardRecognition()
+        endBuffer = pcm
+        detector.awaitingGuideFinal = true
+        let token = revision
+#if DEBUG
+        fullGuideReads += 1
+#endif
+        work = Task { @MainActor [weak self] in
+            guard !Task.isCancelled else { return }
+            let result = try? await alternate.recognize(GuideTranscriber.liftQuietSpeech(pcm))
+            guard let self, self.revision == token, !Task.isCancelled else { return }
+            let words = Self.tokens(result ?? ""), original = Self.tokens(fragment)
+            // Do not turn a different interpretation into a new request.
+            if let result, words.count > original.count, words.starts(with: original) {
+                self.complete(result.trimmingCharacters(in: .whitespacesAndNewlines))
+            } else {
+                self.complete(fragment)
+            }
+        }
+    }
+
     private func complete(_ text: String) {
+        if clippedQuestion(text) {
+            // Do not submit a known fragment when the full pass failed.
+            let token = revision
+            work = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 470_000_000)
+                guard !Task.isCancelled, let self, self.revision == token else { return }
+                self.discardRecognition()
+                self.warned = true
+                self.unclearInput(true)
+            }
+            return
+        }
         if !text.isEmpty { clearInputWarning() }
         let last = text.lowercased().split(whereSeparator: { !$0.isLetter }).last
         if locale.language.languageCode?.identifier == "en", let last,

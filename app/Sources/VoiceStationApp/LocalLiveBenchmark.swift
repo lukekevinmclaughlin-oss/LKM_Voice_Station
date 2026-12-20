@@ -363,7 +363,7 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
         let digits = self.reply.split(whereSeparator: { !$0.isNumber }).compactMap { Int($0) }
         let correct: Bool
         let line = self.reply.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if line.hasPrefix("$say ") || line.hasPrefix("$answer ") {
+        if ["$say ", "$answer ", "§say ", "§answer "].contains(where: line.hasPrefix) {
             self.log("unexpected speech label")
             correct = false
         } else if self.projectReplay {
@@ -720,7 +720,18 @@ final class LocalLiveBenchmark: NSObject, AVSpeechSynthesizerDelegate {
               let audio = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length)),
               (try? file.read(into: audio)) != nil, let samples = audio.int16ChannelData?[0] else { finish(9); return }
         var filter = SpeechHighPass()
-        let signal = Array(UnsafeBufferPointer(start: samples, count: Int(audio.frameLength)))
+        var signal = Array(UnsafeBufferPointer(start: samples, count: Int(audio.frameLength)))
+        if args.contains("--soft-endings") {
+            // Fixed end-of-phrase fade, independent of the words, replay
+            // speaker and expected answer. Leave timing and pauses intact.
+            let span = max(1, signal.count / 2)
+            for i in signal.indices {
+                let fraction = Double(min(span, signal.count - i)) / Double(span)
+                let gain = 0.04 + 0.28 * fraction
+                signal[i] = Int16((Double(signal[i]) * gain).rounded())
+            }
+            log("Added deterministic soft ending")
+        }
         var input = [Int16](repeating: 0, count: 12000) + signal + [Int16](repeating: 0, count: 72000)
         if args.contains("--room-noise") {
             // Fixed hardware-independent challenge. The expected transcript

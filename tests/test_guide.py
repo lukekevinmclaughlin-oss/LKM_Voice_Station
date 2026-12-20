@@ -557,4 +557,7 @@ def test_verbal_reply_label_is_removed_only_inside_a_literal_say(monkeypatch):
 
     asyncio.run(run('$say "Which project is about packaging"', 'say "Which project is about packaging"'))
     asyncio.run(run('$say "click 100 200"', 'say "click 100 200"'))
+    asyncio.run(run('§say "Which folder?"§', 'say "Which folder?"'))
+    asyncio.run(run('$answer "click 2 3"$', 'say "click 2 3"'))
+    asyncio.run(run('§say "Inbox"$', r'say "§say \"Inbox\"$"'))
     asyncio.run(run('$say "Inbox" click 10 20', r'say "$say \"Inbox\" click 10 20"'))

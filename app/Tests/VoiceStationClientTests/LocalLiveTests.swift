@@ -1210,3 +1210,84 @@ extension LocalLiveTests {
         input.reset()
     }
 }
+
+extension LocalLiveTests {
+    @Test func clippedGuideQuestionGetsOneLocalReadWithBoundedGain() async throws {
+        let r = StreamingProbe()
+        let input = LocalDictation(r, locale: Locale(identifier: "en-US"), fast: true)
+        var heard = [String](), clips = [Data]()
+        input.transcript = { heard.append($0) }
+        input.guideTranscriber = GuideTranscriber { audio in
+            clips.append(audio)
+            return "What number do you see now?"
+        }
+        var ready = false
+        input.prepared = { ready = true }
+        input.prepare()
+        for _ in 0..<50 where !ready { try await Task.sleep(nanoseconds: 5_000_000) }
+        // Vary the level across frames. A constant tone is rejected as hum.
+        for value: Int16 in [640, 1050, 800, 1160, 740, 450] {
+            input.feed(PCMChunker.littleEndian(Array(repeating: value, count: 960)))
+        }
+        for _ in 0..<10 { input.feed(silence) }
+        let first = try #require(r.streams.last)
+        first.report(.partial("What number do"))
+        first.report(.final("what number do."))
+        for _ in 0..<80 where heard.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        first.report(.final("duplicate"))
+        #expect(heard == ["What number do you see now?"])
+        #expect(clips == [GuideTranscriber.liftQuietSpeech(first.bytes)])
+        #expect(clips.first != first.bytes)
+        #expect(GuideTranscriber.liftQuietSpeech(silence) == silence)
+        let peaks = PCMChunker.littleEndian([Int16.min, 120, 0, Int16.max])
+        #expect(GuideTranscriber.liftQuietSpeech(peaks) == peaks)
+        #expect(r.buffered.isEmpty)
+    }
+
+    @Test func incompleteGuideQuestionNeverSubmitsADifferentRequestOrAStaleRead() async throws {
+        let r = StreamingProbe()
+        let input = LocalDictation(r, locale: Locale(identifier: "en-US"), fast: true)
+        var heard = [String](), warnings = [Bool]()
+        input.transcript = { heard.append($0) }
+        input.unclearInput = { warnings.append($0) }
+        var ready = false
+        input.prepared = { ready = true }
+        input.prepare()
+        for _ in 0..<50 where !ready { try await Task.sleep(nanoseconds: 5_000_000) }
+        func finish(_ line: String) {
+            for _ in 0..<6 { input.feed(voiced) }
+            for _ in 0..<10 { input.feed(silence) }
+            r.streams.last?.report(.final(line))
+        }
+        input.guideTranscriber = GuideTranscriber { _ in "Click Delete" }
+        finish("What was the")
+        for _ in 0..<200 where warnings.isEmpty { try await Task.sleep(nanoseconds: 5_000_000) }
+        #expect(heard.isEmpty && warnings.contains(true))
+        input.guideTranscriber = GuideTranscriber { _ in
+            try? await Task.sleep(nanoseconds: 60_000_000)
+            return "What did you hear?"
+        }
+        finish("What did you")
+        try await Task.sleep(nanoseconds: 10_000_000)
+        input.reset()
+        try await Task.sleep(nanoseconds: 90_000_000)
+        #expect(heard.isEmpty)
+        finish("What colour is that?")
+        #expect(heard == ["What colour is that?"])
+    }
+}
+
+@Test func recentLiveSpeechRequiresAnExactFinalAndExpires() {
+    var recent = RecentSpeech()
+    recent.save("009.4", audio: Data([1]), now: 4)
+    #expect(recent.lookup("009.4", now: 5) == Data([1]))
+    for other in ["9.4", "009.4.", "-009.4"] {
+        #expect(recent.lookup(other, now: 5) == nil)
+    }
+    #expect(recent.lookup("009.4", now: 64) == nil)
+    for i in 1...7 { recent.save(String(i), audio: Data([UInt8(i)]), now: 100) }
+    #expect(recent.lookup("1", now: 101) == nil)
+    #expect(recent.lookup("2", now: 101) == Data([2]))
+    recent.save("large", audio: Data(count: 192_001), now: 101)
+    #expect(recent.lookup("large", now: 101) == nil)
+}

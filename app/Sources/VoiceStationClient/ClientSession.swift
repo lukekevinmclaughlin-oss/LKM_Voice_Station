@@ -176,7 +176,10 @@ public final class ClientSession {
         didSet {
             if oldValue, !speakLive {
                 voice.flush()
-                if localRoute != nil { stopSpeaking() }
+                if localRoute != nil {
+                    stopSpeaking()
+                    (speaker as? NeuralSpeech)?.clearRecentSpeech()
+                }
             }
         }
     }
@@ -332,6 +335,7 @@ public final class ClientSession {
               overlay?.model.confirm == nil else { return false }
         dismissLocalPreview()
         stopSpeaking()
+        (speaker as? NeuralSpeech)?.clearRecentSpeech()
         endReplyDraft()
         dictation?.reset()
         if !localMuted { dictation?.prepare() }
@@ -1316,6 +1320,7 @@ public final class ClientSession {
         suppressingMic = false
         lastLocalPCM = nil
         if muted {
+            (speaker as? NeuralSpeech)?.clearRecentSpeech()
             endReplyDraft()
             dismissLocalPreview()
             dictation?.reset()
@@ -1328,6 +1333,7 @@ public final class ClientSession {
 
     private func finishLocalLive() {
         guard localRoute != nil else { return }
+        (speaker as? NeuralSpeech)?.clearRecentSpeech()
         endReplyDraft()
         dismissLocalPreview()
         dictation?.reset()
@@ -1545,6 +1551,7 @@ public final class ClientSession {
     func heldFrames(_ why: SecureFieldMask.Hold?, since: Double) {
         if why != nil {
             dispatchFrames.suspend()
+            (speaker as? NeuralSpeech)?.clearRecentSpeech()
             endReplyDraft()
             dismissLocalPreview()
         }
@@ -1884,8 +1891,10 @@ public final class ClientSession {
             // Suppress the speaker tail and the brief synth startup delay.
             replyDetector = LocalUtterance(fast: true)
             echoUntil = ProcessInfo.processInfo.systemUptime + 0.35
-            if let neural = system as? NeuralSpeech, let replyID {
-                neural.speak(text, task: replyID) { [weak self] in self?.events.localPlaybackStarted(replyID) }
+            if let neural = system as? NeuralSpeech {
+                neural.speak(text, task: replyID, localLive: true) { [weak self] in
+                    if let replyID { self?.events.localPlaybackStarted(replyID) }
+                }
             } else {
                 system.speak(text)
             }
