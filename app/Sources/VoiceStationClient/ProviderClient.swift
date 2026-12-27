@@ -120,12 +120,6 @@ public enum ProviderClient {
     /// Query `/models` on `connection` (SiliconFlow multi-subtype, Gemini paginated, Anthropic paginated,
     /// or OpenAI-compatible) and return 100% of discovered models with workflow metadata.
     public static func fetchModels(connection: ProviderConnection, apiKey: String?,
-                                   completion: @escaping (Result<[ProviderModelInfo], Error>) -> Void) {
-        fetchModels(connection: connection, apiKey: apiKey, maxPages: defaultMaxPages, fetchPage: nil, completion: completion)
-    }
-
-    /// Testable overload allowing an injected `fetchPage` transport and custom `maxPages` cap.
-    public static func fetchModels(connection: ProviderConnection, apiKey: String?,
                                    maxPages: Int = defaultMaxPages,
                                    fetchPage: PageFetcher? = nil,
                                    completion: @escaping (Result<[ProviderModelInfo], Error>) -> Void) {

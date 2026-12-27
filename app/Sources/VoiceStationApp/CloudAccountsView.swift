@@ -1012,7 +1012,16 @@ struct ConnectionEditorSheet: View {
         updated.retries = retriesVal
         updated.lastError = nil
         let changedEndpoint = updated.baseUrl != initial.baseUrl || updated.effectiveKind != initial.effectiveKind
-        if changedEndpoint { updated.models = [] }
+        if changedEndpoint {
+            updated.models = []
+            updated.selectedModelIds = nil
+        } else if var selected = updated.selectedModelIds {
+            let previousCustom = Set(initial.customModelIds.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) })
+            for cid in customIDs where !previousCustom.contains(cid) && !selected.contains(cid) {
+                selected.append(cid)
+            }
+            updated.selectedModelIds = selected
+        }
         let newKey = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
         if !keyless && newKey.isEmpty && (changedEndpoint || !hasExistingKey || clearKey) {
             errorMessage = changedEndpoint && hasExistingKey

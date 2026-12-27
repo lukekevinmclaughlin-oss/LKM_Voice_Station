@@ -243,9 +243,13 @@ public struct RefreshSelectionOutcome: Equatable, Sendable {
 /// Dynamic 3-tier model capability classifier (mirrors `src/voice_station/providers/discovery.py`).
 public enum ModelCapabilityClassifier {
     private static let typedDecisionPattern = #"(?:^|[/:_-])(?:kev-4b|gemini-decision(?:-[0-9a-z.-]+)?|jev(?:-[0-9a-z.-]+)?|nemotron[^/]*decision)"#
-    private static let wanT2VPattern = #"wan[^/]*t2v"#
-    private static let wanI2VPattern = #"wan[^/]*i2v"#
-    private static let wanDualPattern = #"wan[^/]*(?:ti2v|v2v|2\.[12])"#
+    private static let wanTI2VPattern = #"wan[^/]*(?:^|[-_./])(?:ti2v|v2v)(?:$|[-_./])"#
+    private static let wanT2VPattern = #"wan[^/]*(?:^|[-_./])t2v(?:$|[-_./])"#
+    private static let wanI2VPattern = #"wan[^/]*(?:^|[-_./])i2v(?:$|[-_./])"#
+    private static let wanDualPattern = #"wan[^/]*2\.[12]"#
+    private static let tokenTI2VPattern = #"(?:^|[^a-z0-9])ti2v(?:$|[^a-z0-9])"#
+    private static let tokenI2VPattern = #"(?:^|[^a-z0-9])i2v(?:$|[^a-z0-9])"#
+    private static let tokenT2VPattern = #"(?:^|[^a-z0-9])t2v(?:$|[^a-z0-9])"#
     private static let videoGeneralPattern = #"(?:minimax[-_]?h\d+|minimax[-_]?video|hailuo|hunyuanvideo|cogvideo|ltx[-_]?video|(?:^|[/:_-])sora(?:[-_.]|$|\d)|(?:^|[/:_-])veo(?:[-_.]|\d|$)|grok-imagine-video|(?:^|[/:_-])kling(?:[-_.]|\d)|seedance|runway[-_]?gen|luma[-_]?ray|pika[-_]?video)"#
     private static let imageEditPattern = #"(?:kontext|image[-_]?edit|qwen-image-edit|flux\.2(?:[-_.]|$)|gpt-image|inpaint|img2img|i2i)"#
     private static let imageGenPattern = #"(?:(?:^|[/:_-])flux(?:[-_.]|\d|$)|kontext|qwen-image|z-image|moss-image|kolors|(?:^|[/:_-])sdxl|stable-diffusion|dall-e|gpt-image|(?:^|[/:_-])imagen(?:[-_.]|\d|$)|grok-2-image|grok-imagine(?:-image)?(?:$|-|\d)|seedream|recraft|ideogram|midjourney|4o-image|nano-banana)"#
@@ -256,8 +260,24 @@ public enum ModelCapabilityClassifier {
     private static let speechTTSPattern = #"(?:cosyvoice|fish-speech|indextts|(?:^|[/:_-])tts(?:[-_.]|\d|$)|-tts(?:[-_.]|$)|_tts(?:[-_.]|$)|moss-tts|gpt-4o-mini-tts|kokoro|orpheus-tts|playai-tts|f5-tts|elevenlabs|suno)"#
     private static let visionHintPattern = #"(?:vision|-vl(?:[-_.]|$)|_vl|vl-|llava|pixtral|minicpm-v|internvl|claude-3|claude-4|claude-5|claude-haiku|claude-sonnet|claude-opus|gpt-4o|gpt-4\.1|gpt-5|gpt-6|o3|o4|gemini-|gemma-3|gemma-4|grok-2-vision|grok-3|grok-4|deepseek-flash|deepseek-vl|qwen2\.5-vl|qwen3-vl|qwen3\.5)"#
 
+    private static let nonSpeechPresets: Set<String> = [
+        "anthropic", "deepseek", "google", "gemini-native", "openrouter", "mistral", "xai",
+    ]
+    private static let nonSpeechDomains: [String] = [
+        "generativelanguage.googleapis.com",
+        "openrouter.ai",
+        "api.anthropic.com",
+        "api.deepseek.com",
+        "api.mistral.ai",
+        "api.x.ai",
+    ]
+
     private static func matches(_ text: String, _ pattern: String) -> Bool {
         text.range(of: pattern, options: [.regularExpression, .caseInsensitive]) != nil
+    }
+
+    private static func hostMatchesDomain(_ host: String, _ domain: String) -> Bool {
+        host == domain || host.hasSuffix(".\(domain)")
     }
 
     public static func orderedWorkflows(_ items: [ModelWorkflow]) -> [ModelWorkflow] {
@@ -310,7 +330,11 @@ public enum ModelCapabilityClassifier {
     public static func supportsSpeechExecution(preset: String, baseUrl: String, kind: ProviderKind) -> Bool {
         if isSiliconFlow(preset: preset, baseUrl: baseUrl) { return true }
         let p = preset.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if p == "anthropic" || p == "deepseek" { return false }
+        if nonSpeechPresets.contains(p) { return false }
+        if let host = URL(string: baseUrl)?.host?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: ".")),
+           nonSpeechDomains.contains(where: { hostMatchesDomain(host, $0) }) {
+            return false
+        }
         switch kind {
         case .anthropic, .gemini: return false
         case .openaiCompat, .openaiResponses: return true
@@ -336,6 +360,9 @@ public enum ModelCapabilityClassifier {
         if matches(modelID, embeddingPattern) {
             return ResolvedModelCapabilities(workflows: [.embedding], videoInputs: [], chat: false)
         }
+        if matches(modelID, wanTI2VPattern) {
+            return ResolvedModelCapabilities(workflows: [.videoGeneration], videoInputs: [.text, .image], chat: false)
+        }
         if matches(modelID, wanI2VPattern) {
             return ResolvedModelCapabilities(workflows: [.videoGeneration], videoInputs: [.image], chat: false)
         }
@@ -343,11 +370,12 @@ public enum ModelCapabilityClassifier {
             return ResolvedModelCapabilities(workflows: [.videoGeneration], videoInputs: [.text], chat: false)
         }
         if matches(modelID, wanDualPattern) || matches(modelID, videoGeneralPattern) {
-            let lower = modelID.lowercased()
             let inputs: [VideoInputMode]
-            if lower.contains("i2v") && !lower.contains("t2v") {
+            if matches(modelID, tokenTI2VPattern) {
+                inputs = [.text, .image]
+            } else if matches(modelID, tokenI2VPattern) && !matches(modelID, tokenT2VPattern) {
                 inputs = [.image]
-            } else if lower.contains("t2v") && !lower.contains("i2v") {
+            } else if matches(modelID, tokenT2VPattern) && !matches(modelID, tokenI2VPattern) {
                 inputs = [.text]
             } else {
                 inputs = [.text, .image]
@@ -754,8 +782,10 @@ public struct ProviderConnection: Codable, Equatable, Identifiable, Sendable {
         for rawCustom in customModelIds {
             let cid = rawCustom.trimmingCharacters(in: .whitespacesAndNewlines)
             if cid.isEmpty || seen.contains(cid) { continue }
-            if !previousAvailable.contains(cid) || previousSelected.contains(cid) {
+            if previousSelected.contains(cid) {
                 nextSelected.append(cid)
+            } else {
+                preservedUnchecked.append(cid)
             }
         }
 

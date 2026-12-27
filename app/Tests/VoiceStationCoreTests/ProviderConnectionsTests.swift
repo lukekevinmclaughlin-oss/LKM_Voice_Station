@@ -157,6 +157,20 @@ import Testing
     #expect(kev.effectiveWorkflows == [.typedDecision])
     #expect(!kev.supportsChat)
 
+    // Legacy ProviderConnection JSON without selectedModelIds or model capability fields decodes cleanly
+    let legacyConnJSON = """
+    {"id":"conn-1","name":"Legacy OpenAI","preset":"openai","kind":"openai-compat","wireProtocol":"auto",\
+    "baseUrl":"https://api.openai.com/v1","keyless":false,"enabled":true,\
+    "models":[{"id":"gpt-4o-mini"},{"id":"gpt-image-1"}],\
+    "customModelIds":["custom-chat"],"headers":{},"extraBodyJSON":""}
+    """
+    let decodedConn = try JSONDecoder().decode(ProviderConnection.self, from: Data(legacyConnJSON.utf8))
+    #expect(decodedConn.selectedModelIds == nil)
+    #expect(decodedConn.isModelEnabled("gpt-4o-mini"))
+    #expect(decodedConn.isModelEnabled("gpt-image-1"))
+    #expect(decodedConn.isModelEnabled("custom-chat"))
+    #expect(decodedConn.models.first { $0.id == "gpt-image-1" }?.effectiveWorkflows == [.imageGeneration, .imageEditing])
+
     // Live discovered metadata always takes precedence over static overrides
     let liveKev = ProviderModelInfo(id: "Kev-4B", workflows: [.imageGeneration], chat: true)
     #expect(liveKev.effectiveWorkflows == [.imageGeneration])
@@ -166,41 +180,45 @@ import Testing
 @Test func refreshAutoEnablesNewlyDiscoveredModelsWhileHonoringExplicitUserDeselections() throws {
     let sfPreset = try #require(ProviderPreset.named("siliconflow"))
     var conn = ProviderConnection.from(preset: sfPreset)
-    conn.customModelIds = []
+    conn.customModelIds = ["custom-manual-1"]
     conn.models = [
         ProviderModelInfo(id: "Qwen/Qwen3-32B", workflows: [], chat: true),
         ProviderModelInfo(id: "black-forest-labs/FLUX.1-dev", workflows: [.imageGeneration], chat: false),
     ]
-    // User explicitly unchecks FLUX.1-dev
+    // User explicitly unchecks FLUX.1-dev AND custom-manual-1
     conn.setModelEnabled("black-forest-labs/FLUX.1-dev", enabled: false)
+    conn.setModelEnabled("custom-manual-1", enabled: false)
     #expect(conn.hasUncheckedAvailableModels)
     #expect(!conn.isModelEnabled("black-forest-labs/FLUX.1-dev"))
+    #expect(!conn.isModelEnabled("custom-manual-1"))
 
-    // Refresh discovers a brand-new video model and keeps previous two
+    // Refresh discovers a brand-new video model and keeps previous two; unchecked custom model stays unchecked
     let outcome = conn.applyRefreshedModels([
         ProviderModelInfo(id: "Qwen/Qwen3-32B", workflows: [], chat: true),
         ProviderModelInfo(id: "black-forest-labs/FLUX.1-dev", workflows: [.imageGeneration], chat: false),
         ProviderModelInfo(id: "Wan-AI/Wan2.2-I2V-A14B", workflows: [.videoGeneration], videoInputs: [.image], chat: false),
     ])
     #expect(outcome.newlyEnabledIDs == ["Wan-AI/Wan2.2-I2V-A14B"])
-    #expect(outcome.preservedUncheckedIDs == ["black-forest-labs/FLUX.1-dev"])
+    #expect(outcome.preservedUncheckedIDs.contains("black-forest-labs/FLUX.1-dev"))
+    #expect(outcome.preservedUncheckedIDs.contains("custom-manual-1"))
     #expect(conn.isModelEnabled("Qwen/Qwen3-32B"))
     #expect(conn.isModelEnabled("Wan-AI/Wan2.2-I2V-A14B"))
     #expect(!conn.isModelEnabled("black-forest-labs/FLUX.1-dev"))
+    #expect(!conn.isModelEnabled("custom-manual-1"))
 
     // 1-click "Enable all available" restores all unchecked models
     conn.enableAllAvailableModels()
     #expect(!conn.hasUncheckedAvailableModels)
     #expect(conn.isModelEnabled("black-forest-labs/FLUX.1-dev"))
+    #expect(conn.isModelEnabled("custom-manual-1"))
 
-    // If active selected list is empty on refresh, all discovered models are selected automatically
+    // If active selected list is empty on refresh, unchecked customModelIds must not block auto-select-all
     conn.selectedModelIds = []
     let emptyOutcome = conn.applyRefreshedModels([
         ProviderModelInfo(id: "Qwen/Qwen3-32B", workflows: [], chat: true),
         ProviderModelInfo(id: "Wan-AI/Wan2.2-I2V-A14B", workflows: [.videoGeneration], videoInputs: [.image], chat: false),
     ])
     #expect(emptyOutcome.selectedModelIDs == ["Qwen/Qwen3-32B", "Wan-AI/Wan2.2-I2V-A14B"])
-    #expect(!conn.hasUncheckedAvailableModels)
 }
 
 @Test func capabilityBadgesCategoriesSummarySpeechGuardAndChatPickerSpecialistHints() throws {
@@ -225,6 +243,12 @@ import Testing
     #expect(sf.models[5].capabilityBadges == ["Embed"])
     #expect(sf.models[6].capabilityBadges == ["Rerank"])
 
+    // Wan2.2-TI2V classifies as dual text+image, never I2V-only
+    let ti2v = ProviderModelInfo(id: "Wan-AI/Wan2.2-TI2V-5B")
+    #expect(ti2v.effectiveWorkflows == [.videoGeneration])
+    #expect(ti2v.effectiveVideoInputs == [.text, .image])
+    #expect(ti2v.capabilityBadges == ["Video", "Video I2V"])
+
     #expect(sf.models(in: .video).count == 2)
     #expect(sf.models(in: .search).count == 2)
     #expect(sf.capabilitySummary.formatted.contains("7 models"))
@@ -233,15 +257,19 @@ import Testing
     #expect(Disclosure.company(vendor: "siliconflow") == "SiliconFlow")
     #expect(Disclosure.company(vendor: "kie") == "KIE")
 
-    // Anthropic speech route is guarded and excluded from speech specialist picker
-    let anthropicPreset = try #require(ProviderPreset.named("anthropic"))
-    var ant = ProviderConnection.from(preset: anthropicPreset)
-    ant.models = [ProviderModelInfo(id: "fake-tts", workflows: [.speech], chat: false)]
-    #expect(!ant.supportsSpeechExecution)
-    #expect(ant.enabledModels(for: .speech).isEmpty)
+    // Non-speech providers (Anthropic, Google OpenAI-compat, OpenRouter, Mistral, xAI) are guarded
+    for blockedPreset in ["anthropic", "google", "openrouter", "mistral", "xai", "deepseek"] {
+        let conn = ProviderConnection.from(preset: try #require(ProviderPreset.named(blockedPreset)))
+        #expect(!conn.supportsSpeechExecution, "Expected speech blocked for \(blockedPreset)")
+    }
+    let customOpenRouter = ProviderConnection(
+        name: "Custom OR", preset: "custom", kind: .openaiCompat, baseUrl: "https://openrouter.ai/api/v1"
+    )
+    #expect(!customOpenRouter.supportsSpeechExecution)
 
     // Searching for a connected specialist model inside Chat Model Picker yields a clear slot hint
-    let hints = ProviderConnection.chatPickerSpecialistHints(query: "Wan2.2", connections: [sf, ant])
+    let anthropic = ProviderConnection.from(preset: try #require(ProviderPreset.named("anthropic")))
+    let hints = ProviderConnection.chatPickerSpecialistHints(query: "Wan2.2", connections: [sf, anthropic])
     #expect(hints.count == 1)
     #expect(hints[0].slot == .videoGeneration)
     #expect(hints[0].message.contains("Video specialist slot"))

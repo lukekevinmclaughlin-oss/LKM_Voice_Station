@@ -159,8 +159,11 @@ extension AppState {
     func selectSpecialistSlot(_ slot: SpecialistSlotKind, connectionID: String, modelID: String) {
         let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty,
-              let conn = connections.first(where: { $0.id == connectionID }) else { return }
-        if slot == .speech && !conn.supportsSpeechExecution { return }
+              let idx = connections.firstIndex(where: { $0.id == connectionID }) else { return }
+        if slot == .speech && !connections[idx].supportsSpeechExecution { return }
+        if !connections[idx].isModelEnabled(trimmed) {
+            connections[idx].setModelEnabled(trimmed, enabled: true)
+        }
         specialistSlots[slot] = SpecialistSlotChoice(connectionID: connectionID, modelID: trimmed)
         if slot == .speech { speechChanged() }
     }

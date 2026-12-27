@@ -336,12 +336,17 @@ final class AppState: ObservableObject {
 
     var replyEngine: SpeechSettings.Engine { usesLocalLive ? .system : voiceEngine }
 
-    var activeSpeechSpecialist: (connection: ProviderConnection, modelID: String)? {
+    var activeSpeechSpecialist: (connection: ProviderConnection, modelID: String, endpoint: URL)? {
         guard !usesLocalLive, replyEngine == .openai,
               let choice = specialistSlots[.speech],
               let conn = connections.first(where: { $0.id == choice.connectionID && $0.enabled }),
-              conn.supportsSpeechExecution else { return nil }
-        return (conn, choice.modelID)
+              conn.supportsSpeechExecution,
+              conn.isModelEnabled(choice.modelID) else { return nil }
+        let base = conn.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard ProviderValidation.validateBaseURL(base) == nil,
+              let endpoint = URL(string: "\(base)/audio/speech") else { return nil }
+        return (conn, choice.modelID, endpoint)
     }
 
     func cloudSpeechAPIKey() -> String? {
@@ -353,15 +358,12 @@ final class AppState: ObservableObject {
 
     var speechSettings: SpeechSettings {
         if let spec = activeSpeechSpecialist {
-            let base = spec.connection.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let endpoint = ProviderValidation.validateBaseURL(base) == nil ? URL(string: "\(base)/audio/speech") : nil
             return SpeechSettings(
                 enabled: voiceOn,
                 engine: replyEngine,
                 voice: voiceName.isEmpty ? nil : voiceName,
                 rate: voiceRate,
-                cloudEndpoint: endpoint,
+                cloudEndpoint: spec.endpoint,
                 cloudModel: spec.modelID,
                 isSiliconFlow: spec.connection.isSiliconFlow
             )
@@ -375,7 +377,7 @@ final class AppState: ObservableObject {
     func speechChanged() {
         if !liveVoice { talkOverReplies(false) }
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { self.cloudSpeechAPIKey() })
+        session?.setSpeech(speechSettings, key: { [weak self] in self?.cloudSpeechAPIKey() })
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
@@ -845,15 +847,16 @@ final class AppState: ObservableObject {
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
+        var out: [String]
         switch activePlanner {
         case .builtin:
-            return Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive && !usesLocalLive ? LiveProviders.forApp(liveProvider) : nil,
-                                         openAIKey: !usesLocalLive && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
-                                         voiceLocal: voiceStaysLocal, decider: usesLocalLive ? "local" : deciderSpec,
-                                         brainSpecs: brainReportsSpecs,
-                                         baseURL: { self.brainBaseURL(vendor: $0) })
+            out = Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive && !usesLocalLive ? LiveProviders.forApp(liveProvider) : nil,
+                                        openAIKey: !usesLocalLive && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                                        voiceLocal: voiceStaysLocal, decider: usesLocalLive ? "local" : deciderSpec,
+                                        brainSpecs: brainReportsSpecs,
+                                        baseURL: { self.brainBaseURL(vendor: $0) })
         case .connection(let cid, let mid):
-            var out: [String] = []
+            out = []
             func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
             if let conn = connections.first(where: { $0.id == cid }), let hostName = conn.disclosureRecipient {
                 if let routed = Disclosure.modelCompany(mid), routed != hostName {
@@ -875,15 +878,18 @@ final class AppState: ObservableObject {
                 if usesLocalLive && session?.config.ownerToken != nil && spec == providerSpec { continue }
                 add(Disclosure.recipient(spec: spec, baseURL: { self.brainBaseURL(vendor: $0) }))
             }
-            return out
         case .localModel:
-            var out: [String] = []
+            out = []
             for spec in brainReportsSpecs where !spec.hasPrefix("local-engine:") {
                 if let name = Disclosure.recipient(spec: spec, baseURL: { self.brainBaseURL(vendor: $0) }),
                    !out.contains(name) { out.append(name) }
             }
-            return out
         }
+        if voiceOn, let speechRecipient = activeSpeechSpecialist?.connection.disclosureRecipient,
+           !out.contains(speechRecipient) {
+            out.append(speechRecipient)
+        }
+        return out
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
@@ -1307,7 +1313,7 @@ final class AppState: ObservableObject {
         cfg.micDeviceID = chosenMicrophone
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
-        cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
+        cfg.speechKey = { [weak self] in self?.cloudSpeechAPIKey() }
         // Push to talk's last path: Apple's speech, on this Mac only.
         cfg.onDeviceSpeech = AppleOnDeviceSpeech()
         cfg.speechLocale = SpeechFallback.locale(voiceLanguage: voiceLanguage)

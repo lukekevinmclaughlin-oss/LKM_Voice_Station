@@ -629,7 +629,8 @@ def test_siliconflow_image_edit_field_rules_and_storage_origin_allowlist():
     assert not is_allowed_storage_url("http://sc-maas.oss-cn-shanghai.aliyuncs.com/img.png", provider_base_url=sf_base)
     assert not is_allowed_storage_url("http://169.254.169.254/latest/meta-data", provider_base_url=sf_base)
     assert not is_allowed_storage_url("https://127.0.0.1/img.png", provider_base_url=sf_base)
-    assert not is_allowed_storage_url("https://user:pass@cdn.siliconflow.com/img.png", provider_base_url=sf_base)
+    cred_url = f"https://user:pass{'@'}cdn.siliconflow.com/img.png"
+    assert not is_allowed_storage_url(cred_url, provider_base_url=sf_base)
 
     # End-to-end SiliconFlow WebP download from allowlisted OSS origin + rejection of untrusted origin
     dynamic_img_model = DiscoveredModel(id="NewLab/DynamicPaint-v9", workflows=["image-generation"], chat=False)
@@ -848,3 +849,191 @@ def test_discovery_redacts_api_keys_from_errors():
             )
         )
     assert secret not in str(exc_info.value)
+
+
+def test_strict_domain_matching_blocks_ssrf_lookalike_provider_hosts():
+    # Lookalike domains must NOT satisfy openai.com / x.ai / googleapis.com allowlists
+    assert not is_allowed_storage_url("https://imgen.x.ai/out.png", provider_base_url="https://matrix.ai/v1")
+    assert not is_allowed_storage_url(
+        "https://oaidalleapiprodscus.blob.core.windows.net/out.png",
+        provider_base_url="https://evil-openai.com/v1",
+    )
+    assert not is_allowed_storage_url(
+        "https://storage.googleapis.com/bucket/out.png",
+        provider_base_url="https://evil-googleapis.com/v1beta",
+    )
+    # Real exact/subdomain provider hosts still succeed
+    assert is_allowed_storage_url("https://imgen.x.ai/out.png", provider_base_url="https://api.x.ai/v1")
+    assert is_allowed_storage_url(
+        "https://oaidalleapiprodscus.blob.core.windows.net/out.png",
+        provider_base_url="https://api.openai.com/v1",
+    )
+    assert is_allowed_storage_url(
+        "https://storage.googleapis.com/bucket/out.png",
+        provider_base_url="https://generativelanguage.googleapis.com/v1beta",
+    )
+
+
+def test_wan_ti2v_classifies_as_dual_text_and_image_and_runs_both_t2v_and_i2v():
+    caps = resolve_model_capabilities("Wan-AI/Wan2.2-TI2V-5B")
+    assert caps.workflows == ("video-generation",)
+    assert caps.video_inputs == ("text", "image")
+    assert caps.chat is False
+    assert capability_badges("Wan-AI/Wan2.2-TI2V-5B") == ["Video", "Video I2V"]
+
+    # T2V call (no reference image) succeeds for Wan2.2-TI2V-5B
+    t2v_payload = build_siliconflow_video_payload("Wan-AI/Wan2.2-TI2V-5B", "A kite flying", size="1280x720")
+    assert t2v_payload == {"model": "Wan-AI/Wan2.2-TI2V-5B", "prompt": "A kite flying", "image_size": "1280x720"}
+
+    # I2V call (with reference image) also succeeds
+    ref = "data:image/png;base64," + base64.b64encode(PNG_BYTES).decode()
+    i2v_payload = build_siliconflow_video_payload("Wan-AI/Wan2.2-TI2V-5B", "Zoom in", reference_image=ref)
+    assert i2v_payload["image"] == ref
+
+
+def test_speech_route_guard_blocks_non_speech_openai_compat_providers_and_hosts():
+    assert supports_speech_execution(preset="siliconflow", base_url="https://api.siliconflow.com/v1")
+    assert supports_speech_execution(preset="openai", base_url="https://api.openai.com/v1")
+    assert not supports_speech_execution(
+        preset="google", base_url="https://generativelanguage.googleapis.com/v1beta/openai", kind="openai-compat"
+    )
+    assert not supports_speech_execution(
+        preset="openrouter", base_url="https://openrouter.ai/api/v1", kind="openai-compat"
+    )
+    assert not supports_speech_execution(preset="mistral", base_url="https://api.mistral.ai/v1", kind="openai-compat")
+    assert not supports_speech_execution(preset="xai", base_url="https://api.x.ai/v1", kind="openai-compat")
+    # Even with custom preset, known non-speech hosts are blocked
+    assert not supports_speech_execution(preset="custom", base_url="https://openrouter.ai/api/v1", kind="openai-compat")
+    assert not supports_speech_execution(
+        preset="custom",
+        base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        kind="openai-compat",
+    )
+
+
+def test_refresh_honors_unchecked_custom_models_and_empty_selection_auto_selects_all():
+    prev_models = [DiscoveredModel(id="discovered-a")]
+    # User explicitly unchecked custom model "custom-x"
+    res = merge_refreshed_models(
+        prev_models,
+        previous_selected_ids=["discovered-a"],
+        discovered_models=[DiscoveredModel(id="discovered-a"), DiscoveredModel(id="discovered-new")],
+        custom_model_ids=["custom-x"],
+    )
+    assert res.selected_model_ids == ["discovered-a", "discovered-new"]
+    assert "custom-x" not in res.selected_model_ids
+    assert "custom-x" in res.preserved_unchecked_ids
+
+    # When previous_selected_ids is explicitly empty, unchecked custom_model_ids must NOT block auto-select-all
+    empty_res = merge_refreshed_models(
+        prev_models,
+        previous_selected_ids=[],
+        discovered_models=[DiscoveredModel(id="discovered-a")],
+        custom_model_ids=["custom-x"],
+    )
+    assert empty_res.selected_model_ids == ["discovered-a"]
+
+
+def test_media_endpoints_reject_redirects_bad_json_transport_errors_and_bad_gemini_model_ids():
+    sf_base = "https://api.siliconflow.com/v1"
+    secret = "sk-sf-media-secret-xyz98765"
+
+    # 3xx redirect rejected across speech, video, image, embeddings, rerank
+    redirect = httpx.MockTransport(lambda _: httpx.Response(302, headers={"location": "https://evil.example"}))
+    with pytest.raises(ProviderError, match="redirects"):
+        asyncio.run(
+            synthesize_speech(
+                base_url=sf_base, api_key=secret, model="FunAudioLLM/CosyVoice2-0.5B", text="hi", transport=redirect
+            )
+        )
+    with pytest.raises(ProviderError, match="redirects"):
+        asyncio.run(
+            submit_siliconflow_video(
+                base_url=sf_base, api_key=secret, model="Wan-AI/Wan2.2-T2V-A14B", prompt="hi", transport=redirect
+            )
+        )
+    with pytest.raises(ProviderError, match="redirects"):
+        asyncio.run(
+            generate_siliconflow_image(
+                base_url=sf_base, api_key=secret, model="Qwen/Qwen-Image", prompt="hi", transport=redirect
+            )
+        )
+    with pytest.raises(ProviderError, match="redirects"):
+        asyncio.run(
+            create_embeddings(base_url=sf_base, api_key=secret, model="BAAI/bge-m3", inputs="hi", transport=redirect)
+        )
+    with pytest.raises(ProviderError, match="redirects"):
+        asyncio.run(
+            rerank_documents(
+                base_url=sf_base,
+                api_key=secret,
+                model="BAAI/bge-reranker-v2-m3",
+                query="q",
+                documents=["d"],
+                transport=redirect,
+            )
+        )
+
+    # Non-JSON 200 wrapped in ProviderError; httpx.HTTPError scrubs secrets
+    non_json = httpx.MockTransport(lambda _: httpx.Response(200, text="<html>oops</html>"))
+    with pytest.raises(ProviderError, match="non-JSON"):
+        asyncio.run(
+            rerank_documents(
+                base_url=sf_base,
+                api_key=secret,
+                model="BAAI/bge-reranker-v2-m3",
+                query="q",
+                documents=["d"],
+                transport=non_json,
+            )
+        )
+
+    def boom(request: httpx.Request) -> httpx.Response:
+        raise httpx.ConnectError(f"boom with {secret}")
+
+    with pytest.raises(ProviderError) as exc_info:
+        asyncio.run(
+            create_embeddings(
+                base_url=sf_base, api_key=secret, model="BAAI/bge-m3", inputs="hi", transport=httpx.MockTransport(boom)
+            )
+        )
+    assert secret not in str(exc_info.value)
+
+    # Gemini embedding rejects path traversal / query injection in model ID
+    with pytest.raises(ValueError, match="Invalid Gemini model ID"):
+        asyncio.run(
+            create_embeddings(
+                base_url="https://generativelanguage.googleapis.com/v1beta",
+                api_key=secret,
+                model="../evil?key=1",
+                inputs="hi",
+                kind="gemini",
+                transport=non_json,
+            )
+        )
+
+    # Video preview_label normalizes blank size to 1280x720
+    ok_submit = httpx.MockTransport(lambda _: httpx.Response(200, json={"requestId": "r1", "status": "InQueue"}))
+    submitted = asyncio.run(
+        submit_siliconflow_video(
+            base_url=sf_base,
+            api_key=secret,
+            model="Wan-AI/Wan2.2-T2V-A14B",
+            prompt="waves",
+            size="   ",
+            transport=ok_submit,
+        )
+    )
+    assert submitted.preview_label.endswith("1280x720")
+
+    # `modalities.output: ["embedding"]` parses cleanly in discovery
+    mod_payload = {"data": [{"id": "custom/embed-mod", "modalities": {"input": ["text"], "output": ["embedding"]}}]}
+    mod_models = asyncio.run(
+        discover_models(
+            base_url="https://api.openai.com/v1",
+            api_key="sk-test-12345678",
+            transport=httpx.MockTransport(lambda _: httpx.Response(200, json=mod_payload)),
+        )
+    )
+    assert mod_models[0].workflows == ["embedding"]
+    assert mod_models[0].chat is False

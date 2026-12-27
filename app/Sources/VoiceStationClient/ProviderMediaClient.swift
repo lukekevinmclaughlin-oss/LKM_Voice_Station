@@ -155,14 +155,18 @@ public enum ProviderMediaClient {
             }
         }
 
-        if providerHost.contains("openai.com")
-            && (host == "oaidalleapiprodscus.blob.core.windows.net" || host.hasSuffix(".oaiusercontent.com")) {
+        func hostMatchesDomain(_ candidate: String, _ domain: String) -> Bool {
+            candidate == domain || candidate.hasSuffix(".\(domain)")
+        }
+
+        if hostMatchesDomain(providerHost, "openai.com")
+            && (host == "oaidalleapiprodscus.blob.core.windows.net" || hostMatchesDomain(host, "oaiusercontent.com")) {
             return true
         }
-        if providerHost.contains("x.ai") && (host == "imgen.x.ai" || host == "vidgen.x.ai") {
+        if hostMatchesDomain(providerHost, "x.ai") && (host == "imgen.x.ai" || host == "vidgen.x.ai") {
             return true
         }
-        if providerHost.contains("googleapis.com")
+        if hostMatchesDomain(providerHost, "googleapis.com")
             && (host == "generativelanguage.googleapis.com" || host == "storage.googleapis.com") {
             return true
         }
@@ -367,6 +371,24 @@ public enum ProviderMediaClient {
         return req
     }
 
+    private static let pathSegmentAllowed: CharacterSet = {
+        var set = CharacterSet.urlPathAllowed
+        set.remove(charactersIn: "/:?#")
+        return set
+    }()
+
+    private static func validatedGeminiModelSegment(_ rawModelID: String) throws -> (bareID: String, encoded: String) {
+        let trimmed = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let bareID = trimmed.hasPrefix("models/") ? String(trimmed.dropFirst(7)) : trimmed
+        guard !bareID.isEmpty,
+              !bareID.contains("/"), !bareID.contains("?"), !bareID.contains("#"), !bareID.contains(".."),
+              !bareID.unicodeScalars.contains(where: { CharacterSet.whitespacesAndNewlines.contains($0) || CharacterSet.controlCharacters.contains($0) }),
+              let encoded = bareID.addingPercentEncoding(withAllowedCharacters: pathSegmentAllowed) else {
+            throw MediaError.invalidURL
+        }
+        return (bareID, encoded)
+    }
+
     public static func buildEmbeddingRequest(
         connection: ProviderConnection,
         model: ProviderModelInfo,
@@ -384,14 +406,18 @@ public enum ProviderMediaClient {
         }
         let cleanKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if connection.effectiveKind == .gemini {
-            let bareID = model.id.hasPrefix("models/") ? String(model.id.dropFirst(7)) : model.id
+            let (bareID, encodedID) = try validatedGeminiModelSegment(model.id)
             let endpoint = inputs.count == 1
-                ? "\(base)/models/\(bareID):embedContent"
-                : "\(base)/models/\(bareID):batchEmbedContents"
+                ? "\(base)/models/\(encodedID):embedContent"
+                : "\(base)/models/\(encodedID):batchEmbedContents"
             guard let url = URL(string: endpoint) else { throw MediaError.invalidURL }
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
+            req.timeoutInterval = TimeInterval(connection.timeoutSeconds ?? 30)
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            for (k, v) in connection.headers where !ProviderValidation.blockedHeaderNames.contains(k.lowercased()) {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
             if !cleanKey.isEmpty { req.setValue(cleanKey, forHTTPHeaderField: "x-goog-api-key") }
             let body: [String: Any]
             if inputs.count == 1 {
@@ -408,7 +434,11 @@ public enum ProviderMediaClient {
         guard let url = URL(string: "\(base)/embeddings") else { throw MediaError.invalidURL }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(connection.timeoutSeconds ?? 30)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in connection.headers where !ProviderValidation.blockedHeaderNames.contains(k.lowercased()) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         if !cleanKey.isEmpty { req.setValue("Bearer \(cleanKey)", forHTTPHeaderField: "Authorization") }
         let body: [String: Any] = ["model": model.id, "input": inputs.count == 1 ? inputs[0] : inputs]
         req.httpBody = try JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
@@ -434,7 +464,11 @@ public enum ProviderMediaClient {
         }
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.timeoutInterval = TimeInterval(connection.timeoutSeconds ?? 30)
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        for (k, v) in connection.headers where !ProviderValidation.blockedHeaderNames.contains(k.lowercased()) {
+            req.setValue(v, forHTTPHeaderField: k)
+        }
         if let key = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
             req.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         }

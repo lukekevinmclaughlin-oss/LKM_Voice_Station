@@ -74,9 +74,13 @@ _RE_TYPED_DECISION = re.compile(
     r"(?:^|[/:_-])(?:kev-4b|gemini-decision(?:-[0-9a-z.-]+)?|jev(?:-[0-9a-z.-]+)?|nemotron[^/]*decision)",
     re.I,
 )
-_RE_WAN_T2V = re.compile(r"wan[^/]*t2v", re.I)
-_RE_WAN_I2V = re.compile(r"wan[^/]*i2v", re.I)
-_RE_WAN_DUAL = re.compile(r"wan[^/]*(?:ti2v|v2v|2\.[12])", re.I)
+_RE_WAN_TI2V = re.compile(r"wan[^/]*(?:^|[-_./])(?:ti2v|v2v)(?:$|[-_./])", re.I)
+_RE_WAN_T2V = re.compile(r"wan[^/]*(?:^|[-_./])t2v(?:$|[-_./])", re.I)
+_RE_WAN_I2V = re.compile(r"wan[^/]*(?:^|[-_./])i2v(?:$|[-_./])", re.I)
+_RE_WAN_DUAL = re.compile(r"wan[^/]*2\.[12]", re.I)
+_RE_TOKEN_TI2V = re.compile(r"(?:^|[^a-z0-9])ti2v(?:$|[^a-z0-9])", re.I)
+_RE_TOKEN_I2V = re.compile(r"(?:^|[^a-z0-9])i2v(?:$|[^a-z0-9])", re.I)
+_RE_TOKEN_T2V = re.compile(r"(?:^|[^a-z0-9])t2v(?:$|[^a-z0-9])", re.I)
 _RE_VIDEO_GENERAL = re.compile(
     r"(?:minimax[-_]?h\d+|minimax[-_]?video|hailuo|hunyuanvideo|cogvideo|ltx[-_]?video|"
     r"(?:^|[/:_-])sora(?:[-_.]|$|\d)|(?:^|[/:_-])veo(?:[-_.]|\d|$)|grok-imagine-video|"
@@ -116,6 +120,20 @@ _RE_VISION_HINT = re.compile(
     re.I,
 )
 
+_NON_SPEECH_PRESETS = frozenset({"anthropic", "deepseek", "google", "gemini-native", "openrouter", "mistral", "xai"})
+_NON_SPEECH_DOMAINS = (
+    "generativelanguage.googleapis.com",
+    "openrouter.ai",
+    "api.anthropic.com",
+    "api.deepseek.com",
+    "api.mistral.ai",
+    "api.x.ai",
+)
+
+
+def _host_matches_domain(host: str, domain: str) -> bool:
+    return host == domain or host.endswith(f".{domain}")
+
 
 def is_siliconflow(preset: str = "", base_url: str = "") -> bool:
     """True when the connection targets SiliconFlow international or CN APIs."""
@@ -123,12 +141,10 @@ def is_siliconflow(preset: str = "", base_url: str = "") -> bool:
     if p in ("siliconflow", "siliconflow-cn"):
         return True
     try:
-        host = (urlsplit(base_url).hostname or "").lower()
+        host = (urlsplit(base_url).hostname or "").lower().rstrip(".")
     except ValueError:
         host = ""
-    return host in ("api.siliconflow.com", "api.siliconflow.cn") or host.endswith(
-        (".siliconflow.com", ".siliconflow.cn")
-    )
+    return _host_matches_domain(host, "siliconflow.com") or _host_matches_domain(host, "siliconflow.cn")
 
 
 def supports_speech_execution(preset: str = "", base_url: str = "", kind: str = "openai-compat") -> bool:
@@ -136,9 +152,15 @@ def supports_speech_execution(preset: str = "", base_url: str = "", kind: str = 
     if is_siliconflow(preset, base_url):
         return True
     p = (preset or "").strip().lower()
-    if p in ("anthropic", "deepseek"):
+    if p in _NON_SPEECH_PRESETS:
         return False
-    if kind in ("anthropic",):
+    try:
+        host = (urlsplit(base_url).hostname or "").lower().rstrip(".")
+    except ValueError:
+        host = ""
+    if host and any(_host_matches_domain(host, d) for d in _NON_SPEECH_DOMAINS):
+        return False
+    if kind in ("anthropic", "gemini"):
         return False
     return kind in ("openai-compat", "openai-responses")
 
@@ -250,7 +272,11 @@ def infer_capabilities_from_id(model_id: str) -> ResolvedCapabilities:
     if _RE_EMBEDDING.search(model_id):
         return ResolvedCapabilities(workflows=("embedding",), video_inputs=(), chat=False)
 
-    if _RE_WAN_I2V.search(model_id):
+    if _RE_WAN_TI2V.search(model_id):
+        workflows.append("video-generation")
+        video_inputs.extend(["text", "image"])
+        chat = False
+    elif _RE_WAN_I2V.search(model_id):
         workflows.append("video-generation")
         video_inputs.append("image")
         chat = False
@@ -260,10 +286,11 @@ def infer_capabilities_from_id(model_id: str) -> ResolvedCapabilities:
         chat = False
     elif _RE_WAN_DUAL.search(model_id) or _RE_VIDEO_GENERAL.search(model_id):
         workflows.append("video-generation")
-        lower = model_id.lower()
-        if "i2v" in lower and "t2v" not in lower:
+        if _RE_TOKEN_TI2V.search(model_id):
+            video_inputs.extend(["text", "image"])
+        elif _RE_TOKEN_I2V.search(model_id) and not _RE_TOKEN_T2V.search(model_id):
             video_inputs.append("image")
-        elif "t2v" in lower and "i2v" not in lower:
+        elif _RE_TOKEN_T2V.search(model_id) and not _RE_TOKEN_I2V.search(model_id):
             video_inputs.append("text")
         else:
             video_inputs.extend(["text", "image"])
@@ -524,8 +551,10 @@ def merge_refreshed_models(
         cid = raw_custom.strip()
         if not cid or cid in seen:
             continue
-        if cid not in previous_available or cid in previous_selected:
+        if cid in previous_selected:
             next_selected.append(cid)
+        else:
+            preserved_unchecked.append(cid)
 
     if not next_selected and deduped:
         next_selected = [m.id for m in deduped]
@@ -669,6 +698,8 @@ def _classify_openai_row(
                     video_inputs.append("text")
             if "audio" in out_mods and "text" not in out_mods:
                 workflows.append("speech")
+            if "embeddings" in out_mods or "embedding" in out_mods:
+                workflows.append("embedding")
             if explicit_chat is None:
                 explicit_chat = "text" in out_mods
 

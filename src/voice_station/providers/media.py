@@ -13,7 +13,7 @@ import ipaddress
 import re
 from dataclasses import dataclass
 from typing import Any, Sequence
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -178,24 +178,27 @@ def is_allowed_storage_url(url: str, *, provider_base_url: str) -> bool:
     if provider_host and host == provider_host:
         return True
 
+    def _matches_domain(candidate: str, domain: str) -> bool:
+        return candidate == domain or candidate.endswith(f".{domain}")
+
     # SiliconFlow official domains and OSS buckets
     if is_siliconflow("", provider_base_url):
         if (
-            host in ("siliconflow.com", "siliconflow.cn")
-            or host.endswith((".siliconflow.com", ".siliconflow.cn"))
+            _matches_domain(host, "siliconflow.com")
+            or _matches_domain(host, "siliconflow.cn")
             or bool(_RE_SILICONFLOW_OSS.match(host))
         ):
             return True
 
     # Other trusted provider media storage origins (matched strictly by provider host family)
-    if host in _TRUSTED_PROVIDER_MEDIA_HOSTS or host.endswith(".oaiusercontent.com"):
-        if "openai.com" in provider_host and (
-            host == "oaidalleapiprodscus.blob.core.windows.net" or host.endswith(".oaiusercontent.com")
+    if host in _TRUSTED_PROVIDER_MEDIA_HOSTS or _matches_domain(host, "oaiusercontent.com"):
+        if _matches_domain(provider_host, "openai.com") and (
+            host == "oaidalleapiprodscus.blob.core.windows.net" or _matches_domain(host, "oaiusercontent.com")
         ):
             return True
-        if "x.ai" in provider_host and host in ("imgen.x.ai", "vidgen.x.ai"):
+        if _matches_domain(provider_host, "x.ai") and host in ("imgen.x.ai", "vidgen.x.ai"):
             return True
-        if "googleapis.com" in provider_host and host in (
+        if _matches_domain(provider_host, "googleapis.com") and host in (
             "generativelanguage.googleapis.com",
             "storage.googleapis.com",
         ):
@@ -406,6 +409,47 @@ async def _download_bounded_bytes(
     return b"".join(chunks)
 
 
+async def _post_json(
+    client: httpx.AsyncClient,
+    url: str,
+    *,
+    headers: dict[str, str],
+    payload: dict[str, Any],
+    secret: str,
+) -> Any:
+    try:
+        resp = await client.post(url, headers=headers, json=payload)
+    except httpx.HTTPError as exc:
+        detail = redact_provider_text(str(exc), extra=[secret] if secret else ())
+        raise ProviderError(f"Request failed: {detail}") from exc
+    if 300 <= resp.status_code < 400:
+        raise ProviderError(
+            "Use the final API base URL. Media requests cannot follow redirects.",
+            status=resp.status_code,
+        )
+    if resp.status_code >= 400:
+        detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
+        raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
+    try:
+        return resp.json()
+    except ValueError as exc:
+        raise ProviderError("Provider returned non-JSON response.") from exc
+
+
+def _validated_gemini_model_segment(model_id: str) -> tuple[str, str]:
+    bare_id = model_id.strip().removeprefix("models/")
+    if (
+        not bare_id
+        or "/" in bare_id
+        or "?" in bare_id
+        or "#" in bare_id
+        or ".." in bare_id
+        or any(ch.isspace() or ord(ch) < 32 for ch in bare_id)
+    ):
+        raise ValueError(f"Invalid Gemini model ID {model_id!r}.")
+    return bare_id, quote(bare_id, safe="")
+
+
 async def submit_siliconflow_video(
     *,
     base_url: str,
@@ -426,10 +470,11 @@ async def submit_siliconflow_video(
     clean_base = base_url.strip().rstrip("/")
     check_base_url("siliconflow", clean_base)
     model_id, display_model = _model_id_and_display(model)
+    effective_size = (size or "").strip() or "1280x720"
     payload = build_siliconflow_video_payload(
         model,
         prompt,
-        size=size,
+        size=effective_size,
         duration=duration,
         resolution=resolution,
         reference_image=reference_image,
@@ -446,11 +491,7 @@ async def submit_siliconflow_video(
         trust_env=not _is_loopback(host),
         transport=transport,
     ) as client:
-        resp = await client.post(f"{clean_base}/video/submit", headers=headers, json=payload)
-        if resp.status_code >= 400:
-            detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
-            raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-        data = resp.json()
+        data = await _post_json(client, f"{clean_base}/video/submit", headers=headers, payload=payload, secret=secret)
         if not isinstance(data, dict):
             raise ProviderError("Invalid video submission response.")
         request_id = data.get("requestId") or data.get("request_id") or data.get("id")
@@ -466,7 +507,7 @@ async def submit_siliconflow_video(
         return VideoGenerationResult(
             model=model_id,
             display_model=display_model,
-            preview_label=f"{display_model} · {size}",
+            preview_label=f"{display_model} · {effective_size}",
             request_id=str(request_id) if request_id is not None else None,
             status=status,
             video_urls=tuple(raw_urls),
@@ -489,6 +530,7 @@ async def poll_siliconflow_video(
     clean_base = base_url.strip().rstrip("/")
     check_base_url("siliconflow", clean_base)
     model_id, display_model = _model_id_and_display(model)
+    effective_size = (size or "").strip() or "1280x720"
     secret = (api_key or "").strip()
     headers = _auth_headers(api_key=secret, extra_headers=extra_headers)
     host = urlsplit(clean_base).hostname
@@ -499,15 +541,13 @@ async def poll_siliconflow_video(
         trust_env=not _is_loopback(host),
         transport=transport,
     ) as client:
-        resp = await client.post(
+        data = await _post_json(
+            client,
             f"{clean_base}/video/status",
             headers=headers,
-            json={"requestId": request_id},
+            payload={"requestId": request_id},
+            secret=secret,
         )
-        if resp.status_code >= 400:
-            detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
-            raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-        data = resp.json()
         if not isinstance(data, dict):
             raise ProviderError("Invalid video status response.")
         urls: list[str] = []
@@ -522,7 +562,7 @@ async def poll_siliconflow_video(
         return VideoGenerationResult(
             model=model_id,
             display_model=display_model,
-            preview_label=f"{display_model} · {size}",
+            preview_label=f"{display_model} · {effective_size}",
             request_id=request_id,
             status=status,
             video_urls=tuple(urls),
@@ -558,11 +598,13 @@ async def generate_siliconflow_image(
         trust_env=not _is_loopback(host),
         transport=transport,
     ) as client:
-        resp = await client.post(f"{clean_base}/images/generations", headers=headers, json=payload)
-        if resp.status_code >= 400:
-            detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
-            raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-        body = resp.json()
+        body = await _post_json(
+            client,
+            f"{clean_base}/images/generations",
+            headers=headers,
+            payload=payload,
+            secret=secret,
+        )
         if not isinstance(body, dict):
             raise ProviderError("Invalid image generation response.")
         items = body.get("images") or body.get("data") or []
@@ -663,17 +705,28 @@ async def synthesize_speech(
     ) as client:
         chunks: list[bytes] = []
         total = 0
-        async with client.stream("POST", f"{clean_base}/audio/speech", headers=headers, json=payload) as resp:
-            if resp.status_code >= 400:
-                body = await resp.aread()
-                detail = redact_provider_text(body.decode("utf-8", "replace")[:300], extra=[secret] if secret else ())
-                raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-            ctype = resp.headers.get("content-type", f"audio/{response_format}")
-            async for chunk in resp.aiter_bytes():
-                total += len(chunk)
-                if total > max_bytes:
-                    raise ValueError(f"Audio payload exceeds limit ({max_bytes} bytes).")
-                chunks.append(chunk)
+        try:
+            async with client.stream("POST", f"{clean_base}/audio/speech", headers=headers, json=payload) as resp:
+                if 300 <= resp.status_code < 400:
+                    raise ProviderError(
+                        "Use the final API base URL. Speech synthesis cannot follow redirects.",
+                        status=resp.status_code,
+                    )
+                if resp.status_code >= 400:
+                    body = await resp.aread()
+                    detail = redact_provider_text(
+                        body.decode("utf-8", "replace")[:300], extra=[secret] if secret else ()
+                    )
+                    raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
+                ctype = resp.headers.get("content-type", f"audio/{response_format}")
+                async for chunk in resp.aiter_bytes():
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise ValueError(f"Audio payload exceeds limit ({max_bytes} bytes).")
+                    chunks.append(chunk)
+        except httpx.HTTPError as exc:
+            detail = redact_provider_text(str(exc), extra=[secret] if secret else ())
+            raise ProviderError(f"Speech synthesis failed: {detail}") from exc
         audio = b"".join(chunks)
         if not audio:
             raise ProviderError("Provider returned empty audio payload.")
@@ -718,23 +771,19 @@ async def create_embeddings(
         transport=transport,
     ) as client:
         if kind == "gemini":
-            bare_id = model_id.removeprefix("models/")
+            bare_id, encoded_id = _validated_gemini_model_segment(model_id)
             if len(texts) == 1:
-                url = f"{clean_base}/models/{bare_id}:embedContent"
+                url = f"{clean_base}/models/{encoded_id}:embedContent"
                 payload: dict[str, Any] = {
                     "model": f"models/{bare_id}",
                     "content": {"parts": [{"text": texts[0]}]},
                 }
             else:
-                url = f"{clean_base}/models/{bare_id}:batchEmbedContents"
+                url = f"{clean_base}/models/{encoded_id}:batchEmbedContents"
                 payload = {
                     "requests": [{"model": f"models/{bare_id}", "content": {"parts": [{"text": t}]}} for t in texts]
                 }
-            resp = await client.post(url, headers=headers, json=payload)
-            if resp.status_code >= 400:
-                detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
-                raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-            body = resp.json()
+            body = await _post_json(client, url, headers=headers, payload=payload, secret=secret)
             vectors: list[tuple[float, ...]] = []
             if isinstance(body, dict) and isinstance(body.get("embedding"), dict):
                 vals = body["embedding"].get("values") or []
@@ -746,11 +795,7 @@ async def create_embeddings(
             return EmbeddingResult(model=bare_id, embeddings=tuple(vectors))
 
         payload = {"model": model_id, "input": texts if len(texts) > 1 else texts[0]}
-        resp = await client.post(f"{clean_base}/embeddings", headers=headers, json=payload)
-        if resp.status_code >= 400:
-            detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
-            raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-        body = resp.json()
+        body = await _post_json(client, f"{clean_base}/embeddings", headers=headers, payload=payload, secret=secret)
         rows = body.get("data") if isinstance(body, dict) else None
         if not isinstance(rows, list):
             raise ProviderError("Invalid embeddings response.")
@@ -807,11 +852,7 @@ async def rerank_documents(
         trust_env=not _is_loopback(host),
         transport=transport,
     ) as client:
-        resp = await client.post(f"{clean_base}/rerank", headers=headers, json=payload)
-        if resp.status_code >= 400:
-            detail = redact_provider_text(resp.text[:300], extra=[secret] if secret else ())
-            raise ProviderError(f"HTTP {resp.status_code}: {detail}", status=resp.status_code)
-        body = resp.json()
+        body = await _post_json(client, f"{clean_base}/rerank", headers=headers, payload=payload, secret=secret)
         raw_results = body.get("results") if isinstance(body, dict) else None
         if not isinstance(raw_results, list):
             raise ProviderError("Invalid rerank response.")

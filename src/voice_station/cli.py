@@ -1477,8 +1477,14 @@ def cmd_models(args) -> int:
             print(f"Voice Station needs both: voice-station models --provider {cat.vendor} --vision --tools")
         return 0
 
+    from typing import cast
+
     from .providers import discovery
 
+    raw_category = str(category)
+    cat_filter: discovery.CategoryFilter = (
+        cast(discovery.CategoryFilter, raw_category) if raw_category in discovery.CATEGORY_FILTERS else "all"
+    )
     key_vendor = "openai" if vendor == "openai-responses" else vendor
     kind = _discovery_kind_for_vendor(vendor)
     try:
@@ -1496,41 +1502,41 @@ def cmd_models(args) -> int:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
-    filtered = [m for m in discovered if discovery.matches_category(m, category)]
+    filtered = [item for item in discovered if discovery.matches_category(item, cat_filter)]
     if args.vision:
-        filtered = [m for m in filtered if m.vision is True]
+        filtered = [item for item in filtered if item.vision is True]
     if search:
         needle = search.lower()
         filtered = [
-            m
-            for m in filtered
-            if needle in m.id.lower()
-            or needle in m.display_name.lower()
-            or any(needle in b.lower() for b in discovery.capability_badges(m))
+            item
+            for item in filtered
+            if needle in item.id.lower()
+            or needle in item.display_name.lower()
+            or any(needle in b.lower() for b in discovery.capability_badges(item))
         ]
 
     summary = discovery.capability_summary(discovered)
     hints = (
         discovery.chat_picker_specialist_hints(search, [(vendor, discovered)])
-        if search and category == "chat"
+        if search and cat_filter == "chat"
         else []
     )
     if args.json:
         out = {
             "vendor": vendor,
-            "category": category,
+            "category": cat_filter,
             "summary": summary,
-            "models": [{**m.to_dict(), "badges": discovery.capability_badges(m)} for m in filtered],
+            "models": [{**item.to_dict(), "badges": discovery.capability_badges(item)} for item in filtered],
             "specialist_hints": [{"model_id": h.model_id, "slot": h.slot_label, "message": h.message} for h in hints],
         }
         print(json.dumps(out, indent=1))
         return 0
 
     print(f"{vendor}: {discovery.format_capability_summary(summary)}")
-    for m in filtered:
-        badges = ", ".join(discovery.capability_badges(m)) or "-"
-        vis = " · Vision" if m.vision else ""
-        print(f"  {vendor}:{m.id:<48} [{badges}]{vis}")
+    for item in filtered:
+        badges = ", ".join(discovery.capability_badges(item)) or "-"
+        vis = " · Vision" if item.vision else ""
+        print(f"  {vendor}:{item.id:<48} [{badges}]{vis}")
     if hints:
         print("Specialist models matching your search:")
         for h in hints:

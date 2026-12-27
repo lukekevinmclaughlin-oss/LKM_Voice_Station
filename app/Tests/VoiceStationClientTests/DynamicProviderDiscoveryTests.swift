@@ -357,7 +357,9 @@ private func queryValue(_ url: URL?, name: String) -> String? {
 // MARK: - 5. Universal Speech, Embedding & Rerank Without Static Whitelists
 
 @Test func universalSpeechEmbeddingAndRerankExecuteDynamicModelsWithRouteGuards() throws {
-    let sf = ProviderConnection.from(preset: try #require(ProviderPreset.named("siliconflow")))
+    var sf = ProviderConnection.from(preset: try #require(ProviderPreset.named("siliconflow")))
+    sf.headers = ["X-Trace": "vs-test", "Authorization": "Bearer blocked"]
+    sf.timeoutSeconds = 45
     let dynamicTTS = ProviderModelInfo(id: "NewLab/DynamicVoice-2", workflows: [.speech], chat: false)
     let speechReq = try ProviderMediaClient.buildSpeechRequest(
         connection: sf, model: dynamicTTS, text: "Hello", voice: "bella", apiKey: "sk-sf-12345678"
@@ -365,6 +367,8 @@ private func queryValue(_ url: URL?, name: String) -> String? {
     let speechBody = try #require(speechReq.httpBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
     #expect(speechBody["model"] as? String == "NewLab/DynamicVoice-2")
     #expect(speechBody["voice"] as? String == "NewLab/DynamicVoice-2:bella")
+    #expect(speechReq.value(forHTTPHeaderField: "X-Trace") == "vs-test")
+    #expect(speechReq.timeoutInterval == 45)
 
     let anthropic = ProviderConnection.from(preset: try #require(ProviderPreset.named("anthropic")))
     #expect(throws: ProviderMediaClient.MediaError.unsupportedSpeechRoute("anthropic")) {
@@ -376,10 +380,36 @@ private func queryValue(_ url: URL?, name: String) -> String? {
         connection: sf, model: dynamicEmbed, inputs: ["hello"], apiKey: "sk-sf-12345678"
     )
     #expect(embedReq.url?.absoluteString == "https://api.siliconflow.com/v1/embeddings")
+    #expect(embedReq.value(forHTTPHeaderField: "X-Trace") == "vs-test")
+    #expect(embedReq.timeoutInterval == 45)
 
     let dynamicRerank = ProviderModelInfo(id: "NewLab/DynamicRerank-v2", workflows: [.rerank], chat: false)
     let rerankReq = try ProviderMediaClient.buildRerankRequest(
         connection: sf, model: dynamicRerank, query: "fruit", documents: ["car", "apple"], topN: 1, apiKey: "sk-sf-12345678"
     )
     #expect(rerankReq.url?.absoluteString == "https://api.siliconflow.com/v1/rerank")
+    #expect(rerankReq.value(forHTTPHeaderField: "X-Trace") == "vs-test")
+    #expect(rerankReq.timeoutInterval == 45)
+
+    // Strict domain/subdomain matching blocks lookalike SSRF origins
+    #expect(!ProviderMediaClient.isAllowedStorageURL("https://imgen.x.ai/a.png", providerBaseURL: "https://matrix.ai/v1"))
+    #expect(!ProviderMediaClient.isAllowedStorageURL("https://oaidalleapiprodscus.blob.core.windows.net/a.png", providerBaseURL: "https://evil-openai.com/v1"))
+    #expect(!ProviderMediaClient.isAllowedStorageURL("https://storage.googleapis.com/a.png", providerBaseURL: "https://evil-googleapis.com/v1beta"))
+    #expect(ProviderMediaClient.isAllowedStorageURL("https://imgen.x.ai/a.png", providerBaseURL: "https://api.x.ai/v1"))
+
+    // Wan2.2-TI2V runs T2V cleanly without requiring a reference image
+    let ti2v = try ProviderMediaClient.buildSiliconFlowVideoPayload(
+        model: ProviderModelInfo(id: "Wan-AI/Wan2.2-TI2V-5B"),
+        prompt: "Kite in the sky",
+        size: "1280x720"
+    )
+    #expect(ti2v.payload["model"] as? String == "Wan-AI/Wan2.2-TI2V-5B")
+    #expect(ti2v.payload["image_size"] as? String == "1280x720")
+
+    // Gemini embedding rejects path traversal / query injection in model ID
+    let gemini = ProviderConnection.from(preset: try #require(ProviderPreset.named("gemini-native")))
+    let badGeminiEmbed = ProviderModelInfo(id: "../evil?key=1", workflows: [.embedding], chat: false)
+    #expect(throws: ProviderMediaClient.MediaError.invalidURL) {
+        _ = try ProviderMediaClient.buildEmbeddingRequest(connection: gemini, model: badGeminiEmbed, inputs: ["hi"], apiKey: "AIzaTest")
+    }
 }

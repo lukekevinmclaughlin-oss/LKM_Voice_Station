@@ -282,12 +282,27 @@ public final class OpenAISpeech: SpeechEngine {
         return (error as? URLError).map { "network error \($0.code.rawValue)" } ?? "error"
     }
 
-    /// URLSession streaming: yields the body in pieces as they arrive.
+    /// Do not forward `Authorization` headers to a redirect target.
+    private final class DirectSpeechDelegate: NSObject, URLSessionTaskDelegate {
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest,
+                        completionHandler: @escaping (URLRequest?) -> Void) {
+            completionHandler(nil)
+        }
+    }
+
+    /// URLSession streaming: yields the body in pieces as they arrive without following redirects.
     public static func urlSessionFetch(_ request: URLRequest) -> AsyncThrowingStream<Data, Error> {
         AsyncThrowingStream { continuation in
             let task = Task {
+                let cfg = URLSessionConfiguration.ephemeral
+                cfg.httpShouldSetCookies = false
+                cfg.urlCredentialStorage = nil
+                let session = URLSession(configuration: cfg, delegate: DirectSpeechDelegate(), delegateQueue: nil)
+                defer { session.finishTasksAndInvalidate() }
                 do {
-                    let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    let (bytes, response) = try await session.bytes(for: request)
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         throw FetchError.status(http.statusCode)
                     }
