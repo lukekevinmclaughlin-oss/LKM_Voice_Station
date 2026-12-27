@@ -4,13 +4,18 @@ import VoiceStationCore
 import SwiftUI
 
 /// Settings > Cloud & accounts — ported from AI Station Alpha's multi-connection API & server panel
-/// (15 standard API & local server presets, Keychain secret storage, live `/models` discovery,
+/// (17 standard API & local server presets including SiliconFlow & KIE, Keychain secret storage,
+/// live multi-subtype & paginated `/models` discovery, capability badges & filters, specialist slots,
 /// custom headers/extra body/timeout/retries, ChatGPT plan, built-in fallback, and `models.dev` cache).
 struct CloudAccountsView: View {
     @ObservedObject var state: AppState
     @ViewState private var editingConnection: ProviderConnection?
     @ViewState private var isNewConnection = false
     @ViewState private var selectedModels: [String: String] = [:]
+    @ViewState private var expandedCatalogIDs: Set<String> = []
+    @ViewState private var categoryFilters: [String: ModelCategoryFilter] = [:]
+    @ViewState private var catalogQueries: [String: String] = [:]
+    @ViewState private var chatPickerQuery = ""
     @ViewState private var keyDraft = KeychainDraft()
     @ViewState private var keyAccount = "OPENAI_API_KEY"
     @ViewState private var showLegacyKeys = false
@@ -19,6 +24,7 @@ struct CloudAccountsView: View {
         VStack(alignment: .leading, spacing: 20) {
             activePlannerCard
             connectedAccountsCard
+            specialistSlotsCard
             addConnectionPresetsCard
             brainAndChatGPTCard
             modelsDevCard
@@ -40,10 +46,11 @@ struct CloudAccountsView: View {
         }
     }
 
-    // MARK: - Active Planner Banner
+    // MARK: - Active Planner Banner & Chat Model Picker
 
     var activePlannerCard: some View {
-        StationGroupCard(title: "Active planner") {
+        let hasConnectedModels = state.connections.contains { !$0.allModels.isEmpty }
+        return StationGroupCard(title: "Active planner & Chat Model Picker") {
             HStack(alignment: .center, spacing: 12) {
                 VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 7) {
@@ -72,7 +79,114 @@ struct CloudAccountsView: View {
                 }
             }
             .padding(.vertical, 12)
+
+            if hasConnectedModels {
+                Divider().overlay(P.hairline)
+                chatModelPickerSection
+            }
         }
+    }
+
+    var chatModelPickerSection: some View {
+        let needle = chatPickerQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let chatChoices: [(conn: ProviderConnection, model: ProviderModelInfo)] = state.connections
+            .filter(\.enabled)
+            .flatMap { conn in
+                conn.enabledChatModels.compactMap { m -> (conn: ProviderConnection, model: ProviderModelInfo)? in
+                    if needle.isEmpty { return (conn, m) }
+                    let hay = "\(m.id) \(m.displayName) \(conn.name)".lowercased()
+                    return hay.contains(needle) ? (conn, m) : nil
+                }
+            }
+        let specialistHints = ProviderConnection.chatPickerSpecialistHints(
+            query: chatPickerQuery, connections: state.connections
+        )
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 7) {
+                Image(systemName: "magnifyingglass").font(.system(size: 11)).foregroundStyle(P.ink3)
+                TextField("Search connected chat models…", text: $chatPickerQuery)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12.5))
+                    .foregroundStyle(P.ink)
+                if !chatPickerQuery.isEmpty {
+                    Button { chatPickerQuery = "" } label: {
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 11)).foregroundStyle(P.ink3)
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Clear chat model search")
+                }
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).fill(P.surfaceSubtle))
+            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).stroke(P.hairlineStrong, lineWidth: 1))
+
+            if !needle.isEmpty {
+                if !chatChoices.isEmpty {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ForEach(Array(chatChoices.prefix(6).enumerated()), id: \.offset) { _, item in
+                            let isUsing: Bool = {
+                                if case .connection(let cid, let mid) = state.activePlanner {
+                                    return cid == item.conn.id && mid == item.model.id
+                                }
+                                return false
+                            }()
+                            HStack(spacing: 6) {
+                                Text(item.model.displayName)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .foregroundStyle(P.ink)
+                                    .lineLimit(1)
+                                Text("· \(item.conn.name)")
+                                    .font(T.caption)
+                                    .foregroundStyle(P.ink3)
+                                    .lineLimit(1)
+                                if item.model.vision == true {
+                                    StatusTag(text: "Vision", tone: .accent)
+                                }
+                                Spacer(minLength: 4)
+                                Button(isUsing ? "In use" : "Use") {
+                                    state.selectConnectionModel(connectionID: item.conn.id, modelID: item.model.id)
+                                }
+                                .buttonStyle(SecondaryButton())
+                                .disabled(isUsing)
+                            }
+                            .padding(.vertical, 2)
+                        }
+                    }
+                } else if specialistHints.isEmpty {
+                    Text("No matching chat models across connected providers.")
+                        .font(T.callout)
+                        .foregroundStyle(P.ink3)
+                }
+
+                if !specialistHints.isEmpty {
+                    VStack(alignment: .leading, spacing: 6) {
+                        ForEach(specialistHints.prefix(5)) { hint in
+                            HStack(alignment: .center, spacing: 8) {
+                                Image(systemName: "arrow.triangle.branch")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(P.action)
+                                Text(hint.message)
+                                    .font(T.caption)
+                                    .foregroundStyle(P.ink2)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                Spacer(minLength: 4)
+                                Button("Use in \(hint.slot.shortLabel)") {
+                                    state.selectSpecialistSlot(hint.slot, connectionID: hint.connectionID, modelID: hint.modelID)
+                                }
+                                .buttonStyle(LinkButton(color: P.action))
+                            }
+                            .padding(.horizontal, 9)
+                            .padding(.vertical, 6)
+                            .background(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).fill(P.surfaceSubtle))
+                            .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).stroke(P.hairline, lineWidth: 1))
+                        }
+                    }
+                }
+            }
+        }
+        .padding(.vertical, 10)
     }
 
     // MARK: - Connected APIs & Local Servers
@@ -84,7 +198,7 @@ struct CloudAccountsView: View {
                     Text("No API or local server connections added yet.")
                         .font(.system(size: 13, weight: .medium))
                         .foregroundStyle(P.ink2)
-                    Text("Pick any provider preset below (Anthropic, OpenAI, Gemini, OpenRouter, DeepSeek, Groq, Mistral, xAI, Together, Ollama, LM Studio, vLLM, or any OpenAI-compatible URL).")
+                    Text("Pick any provider preset below (SiliconFlow, OpenRouter, Google Gemini, Anthropic, OpenAI, xAI, DeepSeek, KIE, Groq, Mistral, Together, Ollama, LM Studio, vLLM, or any OpenAI-compatible URL).")
                         .font(T.callout)
                         .foregroundStyle(P.ink3)
                         .fixedSize(horizontal: false, vertical: true)
@@ -105,8 +219,12 @@ struct CloudAccountsView: View {
             return nil
         }()
         let allModels = conn.allModels
-        let currentPick = selectedModels[conn.id] ?? activeModelID ?? allModels.first?.id ?? ""
+        let chatModels = conn.enabledChatModels
+        let menuModels = chatModels.isEmpty ? conn.enabledModels : chatModels
+        let currentPick = selectedModels[conn.id] ?? activeModelID ?? menuModels.first?.id ?? allModels.first?.id ?? ""
         let keySaved = conn.keyless || state.keyIsSaved(conn.keychainAccount)
+        let summary = conn.capabilitySummary
+        let isExpanded = expandedCatalogIDs.contains(conn.id)
 
         return VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .center, spacing: 10) {
@@ -177,12 +295,13 @@ struct CloudAccountsView: View {
                 .font(T.mono)
                 .frame(maxWidth: 270)
                 .help("Enter any model ID accepted by this server.")
-                if !allModels.isEmpty {
+                if !menuModels.isEmpty {
                     Menu("Models") {
-                        ForEach(allModels) { m in
+                        ForEach(menuModels) { m in
                             let ctxNote = m.contextLength.map { " · \($0 / 1000)k" } ?? ""
                             let visNote = m.vision == true ? " · Vision" : ""
-                            Button("\(m.displayName)\(ctxNote)\(visNote)") { selectedModels[conn.id] = m.id }
+                            let badgeNote = m.capabilityBadges.isEmpty ? "" : " [\(m.capabilityBadges.joined(separator: ", "))]"
+                            Button("\(m.displayName)\(ctxNote)\(visNote)\(badgeNote)") { selectedModels[conn.id] = m.id }
                         }
                     }.fixedSize()
                 }
@@ -195,16 +314,250 @@ struct CloudAccountsView: View {
                 .disabled(currentPick.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || isUsingThis)
 
                 Spacer(minLength: 0)
-                if !conn.models.isEmpty {
-                    Text("\(conn.models.count) model\(conn.models.count == 1 ? "" : "s")")
+            }
+
+            if !allModels.isEmpty {
+                HStack(spacing: 8) {
+                    Text(summary.formatted)
                         .font(T.caption)
                         .foregroundStyle(P.ink3)
+                        .lineLimit(2)
+                    Spacer(minLength: 4)
+                    if conn.hasUncheckedAvailableModels {
+                        Button("Enable all available") {
+                            state.enableAllConnectionModels(id: conn.id)
+                        }
+                        .buttonStyle(LinkButton(color: P.action))
+                    }
+                    Button(isExpanded ? "Hide catalog" : "Browse models (\(allModels.count))") {
+                        if isExpanded {
+                            expandedCatalogIDs.remove(conn.id)
+                        } else {
+                            expandedCatalogIDs.insert(conn.id)
+                        }
+                    }
+                    .buttonStyle(LinkButton(color: P.ink2))
                 }
+            }
+
+            if isExpanded && !allModels.isEmpty {
+                connectionCatalogSection(conn)
             }
         }
         .padding(.vertical, 12)
         .overlay(alignment: .bottom) {
             if divider { Divider().overlay(P.hairline) }
+        }
+    }
+
+    func connectionCatalogSection(_ conn: ProviderConnection) -> some View {
+        let activeCategory = categoryFilters[conn.id] ?? .all
+        let query = catalogQueries[conn.id] ?? ""
+        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let filtered = conn.models(in: activeCategory).filter { m in
+            if needle.isEmpty { return true }
+            let hay = "\(m.id) \(m.displayName) \(m.capabilityBadges.joined(separator: " "))".lowercased()
+            return hay.contains(needle)
+        }
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(ModelCategoryFilter.allCases) { cat in
+                            let count = conn.models(in: cat).count
+                            let active = activeCategory == cat
+                            Button {
+                                categoryFilters[conn.id] = cat
+                            } label: {
+                                Text(count > 0 && cat != .all ? "\(cat.title) (\(count))" : cat.title)
+                                    .font(.system(size: 11, weight: active ? .semibold : .medium))
+                                    .foregroundStyle(active ? P.onAccent : P.ink2)
+                                    .padding(.horizontal, 8)
+                                    .frame(height: 22)
+                                    .background(RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .fill(active ? P.action : P.surfaceMuted))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                HStack(spacing: 5) {
+                    Image(systemName: "magnifyingglass").font(.system(size: 10)).foregroundStyle(P.ink3)
+                    TextField("Filter…", text: Binding(
+                        get: { query },
+                        set: { catalogQueries[conn.id] = $0 }
+                    ))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 11.5))
+                    .frame(width: 110)
+                    if !query.isEmpty {
+                        Button { catalogQueries[conn.id] = "" } label: {
+                            Image(systemName: "xmark.circle.fill").font(.system(size: 10)).foregroundStyle(P.ink3)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .frame(height: 22)
+                .background(Capsule().fill(P.surface))
+                .overlay(Capsule().stroke(P.hairlineStrong, lineWidth: 1))
+            }
+
+            if filtered.isEmpty {
+                Text("No models in \(activeCategory.title) match this filter.")
+                    .font(T.caption)
+                    .foregroundStyle(P.ink3)
+                    .padding(.vertical, 6)
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(Array(filtered.enumerated()), id: \.1.id) { idx, m in
+                            catalogModelRow(conn: conn, model: m, divider: idx < filtered.count - 1)
+                        }
+                    }
+                }
+                .frame(maxHeight: 220)
+                .background(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).fill(P.surfaceSubtle))
+                .overlay(RoundedRectangle(cornerRadius: Theme.Radius.field, style: .continuous).stroke(P.hairline, lineWidth: 1))
+            }
+        }
+        .padding(.top, 4)
+    }
+
+    func catalogModelRow(conn: ProviderConnection, model m: ProviderModelInfo, divider: Bool) -> some View {
+        let enabled = conn.isModelEnabled(m.id)
+        let badges = m.capabilityBadges
+        let caps = m.resolvedCapabilities
+        let primarySlot = ModelCapabilityClassifier.primarySpecialistSlot(for: caps)
+
+        return HStack(alignment: .center, spacing: 8) {
+            Toggle("", isOn: Binding(
+                get: { enabled },
+                set: { state.setConnectionModelEnabled(connectionID: conn.id, modelID: m.id, enabled: $0) }
+            ))
+            .toggleStyle(.checkbox)
+            .labelsHidden()
+            .accessibilityLabel("Enable \(m.displayName)")
+
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 5) {
+                    Text(m.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(enabled ? P.ink : P.ink3)
+                        .lineLimit(1)
+                    if let ctx = m.contextLength, ctx > 0 {
+                        Text("\(ctx / 1000)k")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(P.ink3)
+                    }
+                    if m.vision == true {
+                        capabilityBadgeTag("Vision", tone: .accent)
+                    }
+                    ForEach(badges, id: \.self) { badge in
+                        capabilityBadgeTag(badge, tone: badgeTone(for: badge))
+                    }
+                }
+                if m.displayName != m.id {
+                    Text(m.id)
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(P.ink3)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 4)
+
+            if caps.chat {
+                Button("Use") {
+                    selectedModels[conn.id] = m.id
+                    state.selectConnectionModel(connectionID: conn.id, modelID: m.id)
+                }
+                .buttonStyle(LinkButton(color: P.action))
+            } else if let slot = primarySlot, slot != .speech || conn.supportsSpeechExecution {
+                Button("Assign \(slot.shortLabel)") {
+                    state.selectSpecialistSlot(slot, connectionID: conn.id, modelID: m.id)
+                }
+                .buttonStyle(LinkButton(color: P.action))
+            }
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 6)
+        .overlay(alignment: .bottom) {
+            if divider { Divider().overlay(P.hairline) }
+        }
+    }
+
+    func badgeTone(for badge: String) -> StatusTag.Tone {
+        switch badge {
+        case "Chat": return .good
+        case "Image", "Image edit": return .accent
+        case "Video", "Video I2V": return .warn
+        case "Voice": return .accent
+        case "Embed", "Rerank", "Decision": return .neutral
+        default: return .neutral
+        }
+    }
+
+    func capabilityBadgeTag(_ text: String, tone: StatusTag.Tone) -> some View {
+        let color: Color = {
+            switch tone {
+            case .neutral: return P.ink2
+            case .good: return P.success
+            case .warn: return P.warning
+            case .bad: return P.danger
+            case .accent: return P.action
+            }
+        }()
+        return Text(text)
+            .font(.system(size: 10, weight: .semibold))
+            .foregroundStyle(color)
+            .padding(.horizontal, 5)
+            .frame(height: 17)
+            .background(RoundedRectangle(cornerRadius: 4, style: .continuous).fill(P.surface))
+            .overlay(RoundedRectangle(cornerRadius: 4, style: .continuous).stroke(tone == .neutral ? P.hairlineStrong : color, lineWidth: 0.8))
+    }
+
+    // MARK: - Specialist Model Slots (Image, Video, Voice/TTS, Embedding, Rerank)
+
+    @ViewBuilder
+    var specialistSlotsCard: some View {
+        let populatedSlots = SpecialistSlotKind.allCases.filter { !state.availableSpecialistChoices(for: $0).isEmpty }
+        if !populatedSlots.isEmpty {
+            StationGroupCard(title: "Specialist model slots") {
+                ForEach(Array(populatedSlots.enumerated()), id: \.1.id) { idx, slot in
+                    let choices = state.availableSpecialistChoices(for: slot)
+                    let current = state.specialistSlots[slot]
+                    let currentModel: (connection: ProviderConnection, model: ProviderModelInfo)? = current.flatMap { sel in
+                        choices.first { $0.connection.id == sel.connectionID && $0.model.id == sel.modelID }
+                    }
+                    let summaryHelp: String = {
+                        if let currentModel {
+                            let badges = currentModel.model.capabilityBadges.joined(separator: " · ")
+                            return "\(currentModel.connection.name) · \(currentModel.model.displayName)" + (badges.isEmpty ? "" : " (\(badges))")
+                        }
+                        return "\(choices.count) dynamically discovered model\(choices.count == 1 ? "" : "s") available."
+                    }()
+                    StationFieldRow(label: slot.title, help: summaryHelp, divider: idx < populatedSlots.count - 1) {
+                        HStack(spacing: 6) {
+                            Menu(currentModel?.model.displayName ?? "Select model") {
+                                ForEach(Array(choices.enumerated()), id: \.offset) { _, choice in
+                                    let badges = choice.model.capabilityBadges.joined(separator: ", ")
+                                    let suffix = badges.isEmpty ? "" : " [\(badges)]"
+                                    Button("\(choice.model.displayName) · \(choice.connection.name)\(suffix)") {
+                                        state.selectSpecialistSlot(slot, connectionID: choice.connection.id, modelID: choice.model.id)
+                                    }
+                                }
+                            }
+                            .fixedSize()
+                            if current != nil {
+                                Button("Clear") { state.clearSpecialistSlot(slot) }
+                                    .buttonStyle(LinkButton(color: P.ink3))
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 

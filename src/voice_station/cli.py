@@ -384,6 +384,12 @@ KEY_ENV_FOR = {
     "gemini": "GEMINI_API_KEY",
     "openrouter": "OPENROUTER_API_KEY",
     "deepseek": "DEEPSEEK_API_KEY",
+    "siliconflow": "SILICONFLOW_API_KEY",
+    "kie": "KIE_API_KEY",
+    "xai": "XAI_API_KEY",
+    "groq": "GROQ_API_KEY",
+    "mistral": "MISTRAL_API_KEY",
+    "together": "TOGETHER_API_KEY",
     "vercel": "AI_GATEWAY_API_KEY",
 }
 
@@ -397,6 +403,12 @@ APP_PROVIDERS = {
     "anthropic": "anthropic",
     "gemini": "gemini",
     "deepseek": "deepseek",
+    "siliconflow": "siliconflow",
+    "kie": "kie",
+    "xai": "xai",
+    "groq": "groq",
+    "mistral": "mistral",
+    "together": "together",
     "vercel": "vercel",
     "vercel ai gateway": "vercel",
     "local": "ollama",
@@ -1399,31 +1411,130 @@ def cmd_bench(args) -> int:
 
 
 # ---------------------------------------------------------------------- models
+_DISCOVERY_PROVIDERS = (
+    "openrouter",
+    "vercel",
+    "siliconflow",
+    "siliconflow-cn",
+    "gemini",
+    "anthropic",
+    "openai",
+    "openai-responses",
+    "xai",
+    "deepseek",
+    "kie",
+    "groq",
+    "mistral",
+    "together",
+    "ollama",
+    "lmstudio",
+    "vllm",
+    "openai-compatible",
+)
+
+
+def _discovery_kind_for_vendor(vendor: str) -> str:
+    if vendor == "anthropic":
+        return "anthropic"
+    if vendor == "gemini":
+        return "gemini"
+    if vendor == "openai-responses":
+        return "openai-responses"
+    return "openai-compat"
+
+
 def cmd_models(args) -> int:
-    """Public model list of OpenRouter or Vercel AI Gateway, no key sent."""
+    """List models from a public catalog (OpenRouter/Vercel) or live dynamic provider discovery."""
     from . import catalog
 
     cfg = _config_from_args(args)
+    vendor = args.catalog_vendor
+    category = getattr(args, "category", "all") or "all"
+    search = (getattr(args, "search", None) or "").strip()
+    discover_all = bool(getattr(args, "all", False))
+
+    # Preserve exact unauthenticated public catalog behavior for OpenRouter / Vercel by default.
+    if vendor in catalog.CATALOG_VENDORS and not discover_all and category == "all" and not search:
+        try:
+            cat = catalog.load(vendor, cfg, refresh=args.refresh)
+        except (catalog.CatalogError, ValueError) as exc:
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+        models = cat.filtered(vision=args.vision, tools=args.tools)
+        if args.json:
+            print(json.dumps(catalog.to_json(cat, models), indent=1))
+            return 0
+        wants = " and ".join(w for w, on in (("take images", args.vision), ("call tools", args.tools)) if on)
+        print(
+            f"{cat.vendor} models{' that ' + wants if wants else ''}: {len(models)} of {len(cat.models)} "
+            f"(catalog from {cat.date}, {cat.source})"
+        )
+        for m in models:
+            mark = "  tested with Voice Station" if m.tested else ""
+            caps = ",".join(c for c, on in (("images", m.vision), ("tools", m.tools)) if on) or "-"
+            print(f"  {cat.vendor}:{m.id:<48} {caps:<13}{mark}")
+        if not args.vision or not args.tools:
+            print(f"Voice Station needs both: voice-station models --provider {cat.vendor} --vision --tools")
+        return 0
+
+    from .providers import discovery
+
+    key_vendor = "openai" if vendor == "openai-responses" else vendor
+    kind = _discovery_kind_for_vendor(vendor)
     try:
-        cat = catalog.load(args.catalog_vendor, cfg, refresh=args.refresh)
-    except (catalog.CatalogError, ValueError) as exc:
+        base_url = cfg.base_url(key_vendor)
+        discovered = asyncio.run(
+            discovery.discover_models(
+                base_url=base_url,
+                kind=kind,
+                preset=vendor,
+                api_key=cfg.api_key(key_vendor),
+                extra_headers=cfg.safe_extra_headers(),
+            )
+        )
+    except Exception as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
-    models = cat.filtered(vision=args.vision, tools=args.tools)
-    if args.json:
-        print(json.dumps(catalog.to_json(cat, models), indent=1))
-        return 0
-    wants = " and ".join(w for w, on in (("take images", args.vision), ("call tools", args.tools)) if on)
-    print(
-        f"{cat.vendor} models{' that ' + wants if wants else ''}: {len(models)} of {len(cat.models)} "
-        f"(catalog from {cat.date}, {cat.source})"
+
+    filtered = [m for m in discovered if discovery.matches_category(m, category)]
+    if args.vision:
+        filtered = [m for m in filtered if m.vision is True]
+    if search:
+        needle = search.lower()
+        filtered = [
+            m
+            for m in filtered
+            if needle in m.id.lower()
+            or needle in m.display_name.lower()
+            or any(needle in b.lower() for b in discovery.capability_badges(m))
+        ]
+
+    summary = discovery.capability_summary(discovered)
+    hints = (
+        discovery.chat_picker_specialist_hints(search, [(vendor, discovered)])
+        if search and category == "chat"
+        else []
     )
-    for m in models:
-        mark = "  tested with Voice Station" if m.tested else ""
-        caps = ",".join(c for c, on in (("images", m.vision), ("tools", m.tools)) if on) or "-"
-        print(f"  {cat.vendor}:{m.id:<48} {caps:<13}{mark}")
-    if not args.vision or not args.tools:
-        print(f"Voice Station needs both: voice-station models --provider {cat.vendor} --vision --tools")
+    if args.json:
+        out = {
+            "vendor": vendor,
+            "category": category,
+            "summary": summary,
+            "models": [{**m.to_dict(), "badges": discovery.capability_badges(m)} for m in filtered],
+            "specialist_hints": [{"model_id": h.model_id, "slot": h.slot_label, "message": h.message} for h in hints],
+        }
+        print(json.dumps(out, indent=1))
+        return 0
+
+    print(f"{vendor}: {discovery.format_capability_summary(summary)}")
+    for m in filtered:
+        badges = ", ".join(discovery.capability_badges(m)) or "-"
+        vis = " · Vision" if m.vision else ""
+        print(f"  {vendor}:{m.id:<48} [{badges}]{vis}")
+    if hints:
+        print("Specialist models matching your search:")
+        for h in hints:
+            print(f"  hint: {h.message}")
     return 0
 
 
@@ -1505,11 +1616,19 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--stt-language", metavar="CODE", help=STT_LANGUAGE_HELP)
     d.set_defaults(func=cmd_doctor)
 
-    m = sub.add_parser("models", help="list a provider's public models (OpenRouter, Vercel AI Gateway); no key is sent")
+    m = sub.add_parser("models", help="list or dynamically discover models for any supported provider")
     m.add_argument("--config", help="TOML config path")
-    m.add_argument("--provider", dest="catalog_vendor", required=True, choices=["openrouter", "vercel"])
+    m.add_argument("--provider", dest="catalog_vendor", required=True, choices=list(_DISCOVERY_PROVIDERS))
     m.add_argument("--vision", action="store_true", help="only models that take images")
     m.add_argument("--tools", action="store_true", help="only models that call tools")
+    m.add_argument("--all", action="store_true", help="discover all models and specialist workflows live")
+    m.add_argument(
+        "--category",
+        default="all",
+        choices=["all", "chat", "image", "video", "voice", "search"],
+        help="filter discovered models by capability category",
+    )
+    m.add_argument("--search", help="filter models by query (shows specialist hints when searching chat)")
     m.add_argument("--json", action="store_true", help="machine-readable output (for the app's model picker)")
     m.add_argument("--refresh", action="store_true", help="fetch now instead of using the cache (24 h)")
     m.set_defaults(func=cmd_models)

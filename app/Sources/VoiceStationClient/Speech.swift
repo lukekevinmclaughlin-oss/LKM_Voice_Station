@@ -31,12 +31,22 @@ public struct SpeechSettings: Equatable, Sendable {
     public var voice: String?
     /// 0...1, 0.5 is normal speed.
     public var rate: Double = 0.5
+    /// Optional dynamically discovered cloud TTS endpoint (defaults to OpenAI `/v1/audio/speech`).
+    public var cloudEndpoint: URL?
+    /// Optional dynamically discovered cloud TTS model ID (defaults to `gpt-4o-mini-tts`).
+    public var cloudModel: String?
+    /// True when the cloud TTS route targets SiliconFlow (formats `model:voice`).
+    public var isSiliconFlow: Bool = false
 
-    public init(enabled: Bool = false, engine: Engine = .system, voice: String? = nil, rate: Double = 0.5) {
+    public init(enabled: Bool = false, engine: Engine = .system, voice: String? = nil, rate: Double = 0.5,
+                cloudEndpoint: URL? = nil, cloudModel: String? = nil, isSiliconFlow: Bool = false) {
         self.enabled = enabled
         self.engine = engine
         self.voice = voice
         self.rate = rate
+        self.cloudEndpoint = cloudEndpoint
+        self.cloudModel = cloudModel
+        self.isSiliconFlow = isSiliconFlow
     }
 
     public static let cloudVoices = ["alloy", "ash", "coral", "echo", "fable", "nova", "onyx", "sage", "shimmer"]
@@ -44,13 +54,23 @@ public struct SpeechSettings: Equatable, Sendable {
 
 public enum Speech {
     /// The engine for these settings, or nil when voice is off. The cloud
-    /// voice needs an OpenAI key; without one the on-device voice speaks.
+    /// voice needs an API key; without one the on-device voice speaks.
     public static func make(_ s: SpeechSettings, openAIKey: () -> String?) -> SpeechEngine? {
         guard s.enabled else { return nil }
         let local = SystemSpeech(voice: s.engine == .system ? s.voice : nil, rate: s.rate)
         if s.engine == .openai, let key = openAIKey()?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
-            let voice = s.voice.flatMap { SpeechSettings.cloudVoices.contains($0) ? $0 : nil } ?? "alloy"
-            return OpenAISpeech(key: key, voice: voice, rate: s.rate, fallback: local)
+            let endpoint = s.cloudEndpoint ?? OpenAISpeech.endpoint
+            let model = s.cloudModel?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+                ? s.cloudModel!.trimmingCharacters(in: .whitespacesAndNewlines)
+                : OpenAISpeech.model
+            let voice: String
+            if s.isSiliconFlow || s.cloudModel != nil {
+                voice = s.voice ?? ""
+            } else {
+                voice = s.voice.flatMap { SpeechSettings.cloudVoices.contains($0) ? $0 : nil } ?? "alloy"
+            }
+            return OpenAISpeech(key: key, voice: voice, rate: s.rate, fallback: local,
+                                endpoint: endpoint, model: model, isSiliconFlow: s.isSiliconFlow)
         }
         let selected = s.engine == .system ? s.voice : nil
         if let root = NaturalVoices.root,
@@ -145,6 +165,9 @@ public final class OpenAISpeech: SpeechEngine {
     let key: String
     let voice: String
     let speed: Double
+    let endpointURL: URL
+    let modelID: String
+    let isSiliconFlow: Bool
     let sink: PCMSink
     let fetch: Fetch
     let fallback: SpeechEngine?
@@ -157,23 +180,31 @@ public final class OpenAISpeech: SpeechEngine {
     private var generation = 0
 
     public init(key: String, voice: String = "alloy", rate: Double = 0.5, sink: PCMSink = VoicePlayer(),
-                fallback: SpeechEngine? = nil, fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch) {
+                fallback: SpeechEngine? = nil, fetch: @escaping Fetch = OpenAISpeech.urlSessionFetch,
+                endpoint: URL = OpenAISpeech.endpoint, model: String = OpenAISpeech.model,
+                isSiliconFlow: Bool = false) {
         self.key = key
         self.voice = voice
         // 0.5 -> 1x; 0 -> 0.5x; 1 -> 2x (the API takes 0.25...4).
         self.speed = pow(2, (min(1, max(0, rate)) - 0.5) * 2)
+        self.endpointURL = endpoint
+        self.modelID = model
+        self.isSiliconFlow = isSiliconFlow
         self.sink = sink
         self.fallback = fallback
         self.fetch = fetch
     }
 
     public func request(for text: String) -> URLRequest {
-        var r = URLRequest(url: Self.endpoint)
+        var r = URLRequest(url: endpointURL)
         r.httpMethod = "POST"
         r.timeoutInterval = 20
         r.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
         r.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        let body: [String: Any] = ["model": Self.model, "input": text, "voice": voice, "response_format": "pcm",
+        let resolvedVoice = ProviderMediaClient.formatSpeechVoice(
+            modelID: modelID, voice: voice, isSiliconFlow: isSiliconFlow
+        )
+        let body: [String: Any] = ["model": modelID, "input": text, "voice": resolvedVoice, "response_format": "pcm",
                                    "speed": (speed * 100).rounded() / 100]
         r.httpBody = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys])
         return r

@@ -21,6 +21,8 @@ public enum Disclosure {
         case "mistral": return "Mistral"
         case "xai": return "xAI"
         case "together": return "Together AI"
+        case "siliconflow", "siliconflow-cn": return "SiliconFlow"
+        case "kie": return "KIE"
         case "jev", "typesafe": return "TypeSafe"  // the Jev safety check
         default: return nil
         }

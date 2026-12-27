@@ -1,7 +1,7 @@
 import Foundation
 import VoiceStationCore
 
-/// Live model discovery for any saved API or local server connection.
+/// Live dynamic model discovery for any saved API or local server connection.
 public enum ProviderClient {
     public enum ClientError: LocalizedError {
         case invalidURL
@@ -18,6 +18,29 @@ public enum ProviderClient {
         }
     }
 
+    public typealias PageFetcher = (
+        _ request: URLRequest,
+        _ completion: @escaping (Result<(status: Int, data: Data), Error>) -> Void
+    ) -> Void
+
+    public static let defaultMaxPages = 10
+
+    /// SiliconFlow parallel discovery queries: bare `/models` plus all subtype and type filters.
+    public static let siliconFlowQueries: [(key: String?, value: String?)] = [
+        (nil, nil),
+        ("sub_type", "chat"),
+        ("sub_type", "text-to-image"),
+        ("sub_type", "image-to-image"),
+        ("sub_type", "text-to-video"),
+        ("sub_type", "image-to-video"),
+        ("sub_type", "text-to-speech"),
+        ("sub_type", "embedding"),
+        ("sub_type", "reranker"),
+        ("type", "image"),
+        ("type", "video"),
+        ("type", "audio"),
+    ]
+
     /// Do not forward custom headers or credentials to a second URL.
     private final class DirectRequest: NSObject, URLSessionTaskDelegate {
         func urlSession(_ session: URLSession, task: URLSessionTask,
@@ -28,44 +51,23 @@ public enum ProviderClient {
         }
     }
 
-    /// Query `/models` on `connection` (OpenAI-compat, Anthropic, or Gemini Native) and return discovered models.
-    public static func fetchModels(connection: ProviderConnection, apiKey: String?,
-                                   completion: @escaping (Result<[ProviderModelInfo], Error>) -> Void) {
-        let base = connection.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
-            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        guard ProviderValidation.validateBaseURL(base) == nil else {
-            DispatchQueue.main.async { completion(.failure(ClientError.invalidURL)) }
-            return
-        }
+    private static let queryValueAllowed: CharacterSet = {
+        var set = CharacterSet.urlQueryAllowed
+        set.remove(charactersIn: "&=+#")
+        return set
+    }()
 
-        let endpointString: String
-        switch connection.effectiveKind {
-        case .anthropic, .openaiCompat, .openaiResponses:
-            endpointString = base.hasSuffix("/models") ? base : "\(base)/models"
-        case .gemini:
-            endpointString = base.hasSuffix("/models") ? base : "\(base)/models?pageSize=200"
-        }
+    private static func encodeQueryValue(_ value: String) -> String {
+        value.addingPercentEncoding(withAllowedCharacters: queryValueAllowed) ?? value
+    }
 
-        guard let url = URL(string: endpointString) else {
-            DispatchQueue.main.async { completion(.failure(ClientError.invalidURL)) }
-            return
-        }
-
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = TimeInterval(connection.timeoutSeconds ?? 15)
-        cfg.timeoutIntervalForResource = TimeInterval(connection.timeoutSeconds ?? 20)
-        if connection.isLoopback { cfg.connectionProxyDictionary = [:] }
-
+    private static func buildRequest(url: URL, connection: ProviderConnection, cleanKey: String) -> URLRequest {
         var req = URLRequest(url: url)
         req.httpMethod = "GET"
         req.setValue("application/json", forHTTPHeaderField: "Accept")
-
-        // Custom headers (blocked secret headers never applied here)
         for (k, v) in connection.headers where !ProviderValidation.blockedHeaderNames.contains(k.lowercased()) {
             req.setValue(v, forHTTPHeaderField: k)
         }
-
-        let cleanKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         if !cleanKey.isEmpty {
             switch connection.effectiveKind {
             case .anthropic:
@@ -79,64 +81,613 @@ public enum ProviderClient {
         } else if connection.effectiveKind == .anthropic {
             req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
         }
+        return req
+    }
 
-        cfg.httpShouldSetCookies = false
-        cfg.urlCredentialStorage = nil
-        let session = URLSession(configuration: cfg, delegate: DirectRequest(), delegateQueue: nil)
-        session.dataTask(with: req) { data, resp, err in
-            defer { session.finishTasksAndInvalidate() }
-            if let err {
-                let scrubbed = BrainLaunch.redact(err.localizedDescription, secrets: cleanKey.isEmpty ? [] : [cleanKey])
-                DispatchQueue.main.async { completion(.failure(ClientError.decodingFailed(scrubbed))) }
-                return
-            }
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if (300...399).contains(status) {
-                DispatchQueue.main.async {
-                    completion(.failure(ClientError.http(status, "Use the final API base URL. Model listing cannot follow redirects.")))
+    private static func defaultFetcher(connection: ProviderConnection, cleanKey: String) -> PageFetcher {
+        return { req, done in
+            let cfg = URLSessionConfiguration.ephemeral
+            cfg.timeoutIntervalForRequest = TimeInterval(connection.timeoutSeconds ?? 15)
+            cfg.timeoutIntervalForResource = TimeInterval(connection.timeoutSeconds ?? 20)
+            if connection.isLoopback { cfg.connectionProxyDictionary = [:] }
+            cfg.httpShouldSetCookies = false
+            cfg.urlCredentialStorage = nil
+            let session = URLSession(configuration: cfg, delegate: DirectRequest(), delegateQueue: nil)
+            session.dataTask(with: req) { data, resp, err in
+                defer { session.finishTasksAndInvalidate() }
+                if let err {
+                    let scrubbed = BrainLaunch.redact(err.localizedDescription, secrets: cleanKey.isEmpty ? [] : [cleanKey])
+                    done(.failure(ClientError.decodingFailed(scrubbed)))
+                    return
                 }
+                let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                if (300...399).contains(status) {
+                    done(.failure(ClientError.http(status, "Use the final API base URL. Model listing cannot follow redirects.")))
+                    return
+                }
+                guard (200...299).contains(status), let data else {
+                    let rawBody = data.map { String(decoding: $0.prefix(300), as: UTF8.self) } ?? ""
+                    let scrubbed = BrainLaunch.redact(rawBody.trimmingCharacters(in: .whitespacesAndNewlines),
+                                                      secrets: cleanKey.isEmpty ? [] : [cleanKey])
+                    done(.failure(ClientError.http(status, scrubbed)))
+                    return
+                }
+                done(.success((status: status, data: data)))
+            }.resume()
+        }
+    }
+
+    /// Query `/models` on `connection` (SiliconFlow multi-subtype, Gemini paginated, Anthropic paginated,
+    /// or OpenAI-compatible) and return 100% of discovered models with workflow metadata.
+    public static func fetchModels(connection: ProviderConnection, apiKey: String?,
+                                   completion: @escaping (Result<[ProviderModelInfo], Error>) -> Void) {
+        fetchModels(connection: connection, apiKey: apiKey, maxPages: defaultMaxPages, fetchPage: nil, completion: completion)
+    }
+
+    /// Testable overload allowing an injected `fetchPage` transport and custom `maxPages` cap.
+    public static func fetchModels(connection: ProviderConnection, apiKey: String?,
+                                   maxPages: Int = defaultMaxPages,
+                                   fetchPage: PageFetcher? = nil,
+                                   completion: @escaping (Result<[ProviderModelInfo], Error>) -> Void) {
+        let base = connection.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard ProviderValidation.validateBaseURL(base) == nil else {
+            DispatchQueue.main.async { completion(.failure(ClientError.invalidURL)) }
+            return
+        }
+        let modelsBase = base.hasSuffix("/models") ? base : "\(base)/models"
+        let cleanKey = apiKey?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let fetcher = fetchPage ?? defaultFetcher(connection: connection, cleanKey: cleanKey)
+        let pageCap = max(1, min(50, maxPages))
+        let kind = connection.effectiveKind
+
+        // 1. SiliconFlow: parallel bare /models + subtype & type queries
+        if (kind == .openaiCompat || kind == .openaiResponses) && connection.isSiliconFlow {
+            let group = DispatchGroup()
+            let lock = NSLock()
+            var slotResults: [Result<[ProviderModelInfo], Error>?] = Array(repeating: nil, count: siliconFlowQueries.count)
+
+            for (idx, query) in siliconFlowQueries.enumerated() {
+                let endpoint: String
+                if let k = query.key, let v = query.value {
+                    endpoint = "\(modelsBase)?\(k)=\(encodeQueryValue(v))"
+                } else {
+                    endpoint = modelsBase
+                }
+                guard let url = URL(string: endpoint) else { continue }
+                let req = buildRequest(url: url, connection: connection, cleanKey: cleanKey)
+                group.enter()
+                fetcher(req) { res in
+                    let mapped: Result<[ProviderModelInfo], Error> = res.map { payload in
+                        parseModelsPage(
+                            data: payload.data,
+                            kind: kind,
+                            subtypeHint: query,
+                            preset: "siliconflow",
+                            deferFallback: true
+                        ).models
+                    }
+                    lock.lock()
+                    slotResults[idx] = mapped
+                    lock.unlock()
+                    group.leave()
+                }
+            }
+
+            group.notify(queue: .main) {
+                let bareResult: Result<[ProviderModelInfo], Error>? = slotResults.first ?? nil
+                var batches: [[ProviderModelInfo]] = []
+                for item in slotResults {
+                    if case .success(let list)? = item {
+                        batches.append(list)
+                    }
+                }
+                if batches.isEmpty {
+                    if case .failure(let bareErr)? = bareResult {
+                        completion(.failure(bareErr))
+                    } else {
+                        completion(.success([]))
+                    }
+                    return
+                }
+                if case .failure(let bareErr)? = bareResult,
+                   case ClientError.http(let code, _) = bareErr,
+                   (code == 401 || code == 403),
+                   batches.allSatisfy(\.isEmpty) {
+                    completion(.failure(bareErr))
+                    return
+                }
+                completion(.success(mergeDiscoveredModels(batches)))
+            }
+            return
+        }
+
+        // 2. Paginated discovery for Gemini (pageSize=1000 + nextPageToken), Anthropic (limit=1000 + after_id),
+        // and OpenAI/compat gateways (with safe page cap & cycle detection).
+        func fetchNextPage(pageIndex: Int, cursor: String?, seenCursors: Set<String>, accumulated: [[ProviderModelInfo]]) {
+            let endpoint: String
+            switch kind {
+            case .gemini:
+                if let cursor, !cursor.isEmpty {
+                    endpoint = "\(modelsBase)?pageSize=1000&pageToken=\(encodeQueryValue(cursor))"
+                } else {
+                    endpoint = "\(modelsBase)?pageSize=1000"
+                }
+            case .anthropic:
+                if let cursor, !cursor.isEmpty {
+                    let (_, cursorVal) = splitCursor(cursor)
+                    endpoint = "\(modelsBase)?limit=1000&after_id=\(encodeQueryValue(cursorVal))"
+                } else {
+                    endpoint = "\(modelsBase)?limit=1000"
+                }
+            case .openaiCompat, .openaiResponses:
+                if pageIndex == 0 || (cursor?.isEmpty ?? true) {
+                    endpoint = modelsBase
+                } else if let cursor {
+                    let (param, cursorVal) = splitCursor(cursor)
+                    let sep = modelsBase.contains("?") ? "&" : "?"
+                    endpoint = "\(modelsBase)\(sep)\(param)=\(encodeQueryValue(cursorVal))"
+                } else {
+                    endpoint = modelsBase
+                }
+            }
+
+            guard let url = URL(string: endpoint) else {
+                DispatchQueue.main.async { completion(.failure(ClientError.invalidURL)) }
                 return
             }
-            guard (200...299).contains(status), let data else {
-                let rawBody = data.map { String(decoding: $0.prefix(300), as: UTF8.self) } ?? ""
-                let scrubbed = BrainLaunch.redact(rawBody.trimmingCharacters(in: .whitespacesAndNewlines),
-                                                  secrets: cleanKey.isEmpty ? [] : [cleanKey])
-                DispatchQueue.main.async { completion(.failure(ClientError.http(status, scrubbed))) }
-                return
+            let req = buildRequest(url: url, connection: connection, cleanKey: cleanKey)
+            fetcher(req) { res in
+                switch res {
+                case .failure(let err):
+                    if accumulated.isEmpty {
+                        DispatchQueue.main.async { completion(.failure(err)) }
+                    } else {
+                        DispatchQueue.main.async { completion(.success(mergeDiscoveredModels(accumulated))) }
+                    }
+                case .success(let payload):
+                    let page = parseModelsPage(data: payload.data, kind: kind, preset: connection.preset)
+                    var nextAcc = accumulated
+                    nextAcc.append(page.models)
+                    if let nextCursor = page.nextCursor, !nextCursor.isEmpty,
+                       pageIndex + 1 < pageCap, !seenCursors.contains(nextCursor) {
+                        var nextSeen = seenCursors
+                        nextSeen.insert(nextCursor)
+                        fetchNextPage(pageIndex: pageIndex + 1, cursor: nextCursor, seenCursors: nextSeen, accumulated: nextAcc)
+                    } else {
+                        DispatchQueue.main.async { completion(.success(mergeDiscoveredModels(nextAcc))) }
+                    }
+                }
             }
-            let parsed = parseModelsResponse(data: data, kind: connection.effectiveKind)
-            DispatchQueue.main.async { completion(.success(parsed)) }
-        }.resume()
+        }
+
+        fetchNextPage(pageIndex: 0, cursor: nil, seenCursors: [], accumulated: [])
+    }
+
+    private static func splitCursor(_ raw: String) -> (param: String, value: String) {
+        if let colon = raw.firstIndex(of: ":") {
+            let param = String(raw[..<colon])
+            let val = String(raw[raw.index(after: colon)...])
+            if param == "after_id" || param == "pageToken" || param == "page_token" {
+                return (param, val)
+            }
+        }
+        return ("after_id", raw)
     }
 
     public static func parseModelsResponse(data: Data, kind: ProviderKind) -> [ProviderModelInfo] {
-        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        let page = parseModelsPage(data: data, kind: kind)
+        return mergeDiscoveredModels([page.models])
+    }
+
+    public static func parseModelsPage(data: Data, kind: ProviderKind,
+                                       subtypeHint: (key: String?, value: String?) = (nil, nil),
+                                       preset: String = "",
+                                       deferFallback: Bool = false) -> (models: [ProviderModelInfo], nextCursor: String?) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return ([], nil) }
         var out: [ProviderModelInfo] = []
 
-        if kind == .gemini, let models = obj["models"] as? [[String: Any]] {
-            for row in models {
-                guard let rawName = row["name"] as? String else { continue }
-                let id = rawName.hasPrefix("models/") ? String(rawName.dropFirst(7)) : rawName
-                if let methods = row["supportedGenerationMethods"] as? [String],
-                   !methods.contains("generateContent") { continue }
-                let display = row["displayName"] as? String
-                let ctx = row["inputTokenLimit"] as? Int
-                out.append(ProviderModelInfo(id: id, name: display, contextLength: ctx, vision: true))
-            }
-        } else if let rows = (obj["data"] as? [[String: Any]]) ?? (obj["models"] as? [[String: Any]]) {
-            for row in rows {
-                guard let id = (row["id"] as? String) ?? (row["name"] as? String), !id.isEmpty else { continue }
-                let display = (row["display_name"] as? String) ?? (row["name"] as? String)
-                let ctx = (row["context_length"] as? Int) ?? (row["max_context_length"] as? Int)
-                var vision: Bool? = nil
-                if let arch = row["architecture"] as? [String: Any],
-                   let inputs = arch["input_modalities"] as? [String] {
-                    vision = inputs.contains("image")
+        if kind == .gemini {
+            if let models = obj["models"] as? [[String: Any]] {
+                for row in models {
+                    if let parsed = classifyGeminiRow(row) {
+                        out.append(parsed)
+                    }
                 }
-                out.append(ProviderModelInfo(id: id, name: display, contextLength: ctx, vision: vision))
+            }
+            let nextToken = (obj["nextPageToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            return (out, nextToken?.isEmpty == false ? nextToken : nil)
+        }
+
+        if let rows = (obj["data"] as? [[String: Any]]) ?? (obj["models"] as? [[String: Any]]) {
+            for row in rows {
+                if let parsed = classifyOpenAIRow(row, subtypeHint: subtypeHint, preset: preset, deferFallback: deferFallback) {
+                    out.append(parsed)
+                }
             }
         }
-        return out.sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
+
+        var nextCursor: String? = nil
+        if (obj["has_more"] as? Bool) == true,
+           let lastID = (obj["last_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !lastID.isEmpty {
+            nextCursor = "after_id:\(lastID)"
+        }
+        if nextCursor == nil,
+           let tok = (obj["nextPageToken"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !tok.isEmpty {
+            nextCursor = "pageToken:\(tok)"
+        }
+        if nextCursor == nil,
+           let tok = (obj["next_page_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !tok.isEmpty {
+            nextCursor = "page_token:\(tok)"
+        }
+        return (out, nextCursor)
+    }
+
+    private static func classifyGeminiRow(_ row: [String: Any]) -> ProviderModelInfo? {
+        guard let rawName = row["name"] as? String else { return nil }
+        let trimmed = rawName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let id = trimmed.hasPrefix("models/") ? String(trimmed.dropFirst(7)) : trimmed
+        let display = (row["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ctx = row["inputTokenLimit"] as? Int
+        let methods = Set((row["supportedGenerationMethods"] as? [String]) ?? [])
+        let lower = id.lowercased()
+
+        let supportsGenerate = methods.contains("generateContent")
+        let supportsEmbed = methods.contains("embedContent") || methods.contains("batchEmbedContents") || methods.contains("embedText")
+        let supportsPredict = methods.contains("predict") || methods.contains("predictLongRunning") || methods.contains("generateImages")
+
+        var workflows: [ModelWorkflow] = []
+        var videoInputs: [VideoInputMode] = []
+        var chat = false
+        var vision: Bool? = nil
+
+        if ModelCapabilityClassifier.looksLikeTypedDecision(modelID: id) {
+            workflows.append(.typedDecision)
+            chat = false
+            vision = false
+        } else if supportsEmbed || ModelCapabilityClassifier.looksLikeEmbedding(modelID: id) {
+            workflows.append(.embedding)
+            chat = false
+            vision = false
+        } else if lower.contains("veo") || (supportsPredict && lower.contains("video")) {
+            workflows.append(.videoGeneration)
+            videoInputs = [.text, .image]
+            chat = false
+            vision = false
+        } else if lower.contains("imagen") || methods.contains("generateImages") {
+            workflows.append(.imageGeneration)
+            chat = false
+            vision = false
+        } else if ModelCapabilityClassifier.looksLikeSpeechTTS(modelID: id) {
+            workflows.append(.speech)
+            chat = false
+            vision = false
+        } else if ModelCapabilityClassifier.looksLikeGeminiMultimodalImage(modelID: id) {
+            workflows = [.imageGeneration, .imageEditing]
+            chat = supportsGenerate
+            vision = true
+        } else if supportsGenerate || methods.isEmpty {
+            let inferred = ModelCapabilityClassifier.inferFromID(id)
+            workflows = inferred.workflows
+            videoInputs = inferred.videoInputs
+            chat = inferred.chat
+            vision = chat && !lower.hasPrefix("gemma-2")
+        } else {
+            let inferred = ModelCapabilityClassifier.inferFromID(id)
+            workflows = inferred.workflows
+            videoInputs = inferred.videoInputs
+            chat = false
+            vision = false
+        }
+
+        let orderedWF = ModelCapabilityClassifier.orderedWorkflows(workflows)
+        let orderedVI = orderedWF.contains(.videoGeneration) ? ModelCapabilityClassifier.orderedVideoInputs(videoInputs) : []
+        return ProviderModelInfo(
+            id: id,
+            name: display?.isEmpty == false ? display : nil,
+            contextLength: ctx,
+            vision: vision,
+            workflows: orderedWF,
+            videoInputs: orderedVI.isEmpty ? nil : orderedVI,
+            chat: chat
+        )
+    }
+
+    private static func classifyOpenAIRow(_ row: [String: Any],
+                                          subtypeHint: (key: String?, value: String?),
+                                          preset: String,
+                                          deferFallback: Bool) -> ProviderModelInfo? {
+        guard let rawID = (row["id"] as? String) ?? (row["name"] as? String) else { return nil }
+        let id = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !id.isEmpty else { return nil }
+        let rawDisplay = (row["display_name"] as? String) ?? (row["name"] as? String)
+        let display = rawDisplay?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ctx = (row["context_length"] as? Int)
+            ?? (row["max_context_length"] as? Int)
+            ?? (row["context_window"] as? Int)
+            ?? (row["inputTokenLimit"] as? Int)
+
+        var vision: Bool? = nil
+        var workflows: [ModelWorkflow] = []
+        var videoInputs: [VideoInputMode] = []
+        var explicitChat: Bool? = nil
+        var hasExplicitSignal = false
+
+        func applyModalities(inputs: [String], outputs: [String]) {
+            let inLower = inputs.map { $0.lowercased() }
+            let outLower = outputs.map { $0.lowercased() }
+            if !inLower.isEmpty && vision == nil {
+                vision = inLower.contains("image")
+            }
+            if !outLower.isEmpty {
+                hasExplicitSignal = true
+                if outLower.contains("image") {
+                    workflows.append(.imageGeneration)
+                    if inLower.contains("image") {
+                        workflows.append(.imageEditing)
+                    }
+                }
+                if outLower.contains("video") {
+                    workflows.append(.videoGeneration)
+                    if inLower.contains("image") { videoInputs.append(.image) }
+                    if inLower.contains("text") || inLower.isEmpty { videoInputs.append(.text) }
+                }
+                if outLower.contains("audio") && !outLower.contains("text") {
+                    workflows.append(.speech)
+                }
+                if outLower.contains("embeddings") || outLower.contains("embedding") {
+                    workflows.append(.embedding)
+                }
+                if explicitChat == nil {
+                    explicitChat = outLower.contains("text")
+                }
+            }
+        }
+
+        if let arch = row["architecture"] as? [String: Any] {
+            applyModalities(
+                inputs: (arch["input_modalities"] as? [String]) ?? [],
+                outputs: (arch["output_modalities"] as? [String]) ?? []
+            )
+        }
+        if let mods = row["modalities"] as? [String: Any] {
+            applyModalities(
+                inputs: (mods["input"] as? [String]) ?? [],
+                outputs: (mods["output"] as? [String]) ?? []
+            )
+        }
+
+        let rowSub = ((row["sub_type"] as? String) ?? (row["subtype"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let rowType = ((row["type"] as? String) ?? "")
+            .trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let subHint = (subtypeHint.key == "sub_type" ? subtypeHint.value?.lowercased() : nil) ?? rowSub
+        let typeHint = (subtypeHint.key == "type" ? subtypeHint.value?.lowercased() : nil) ?? rowType
+
+        switch subHint {
+        case "chat":
+            hasExplicitSignal = true
+            explicitChat = true
+        case "text-to-image":
+            hasExplicitSignal = true
+            workflows.append(.imageGeneration)
+            explicitChat = false
+        case "image-to-image":
+            hasExplicitSignal = true
+            workflows.append(.imageEditing)
+            explicitChat = false
+        case "text-to-video":
+            hasExplicitSignal = true
+            workflows.append(.videoGeneration)
+            videoInputs.append(.text)
+            explicitChat = false
+        case "image-to-video":
+            hasExplicitSignal = true
+            workflows.append(.videoGeneration)
+            videoInputs.append(.image)
+            explicitChat = false
+        case "text-to-speech":
+            hasExplicitSignal = true
+            workflows.append(.speech)
+            explicitChat = false
+        case "embedding":
+            hasExplicitSignal = true
+            workflows.append(.embedding)
+            explicitChat = false
+        case "reranker", "rerank":
+            hasExplicitSignal = true
+            workflows.append(.rerank)
+            explicitChat = false
+        default:
+            switch typeHint {
+            case "image":
+                hasExplicitSignal = true
+                workflows.append(.imageGeneration)
+                if ModelCapabilityClassifier.looksLikeImageEdit(modelID: id) {
+                    workflows.append(.imageEditing)
+                }
+                explicitChat = false
+            case "video":
+                hasExplicitSignal = true
+                workflows.append(.videoGeneration)
+                explicitChat = false
+            case "audio":
+                hasExplicitSignal = true
+                if !ModelCapabilityClassifier.looksLikeASROnly(modelID: id) {
+                    workflows.append(.speech)
+                }
+                explicitChat = false
+            default:
+                break
+            }
+        }
+
+        if deferFallback && !hasExplicitSignal {
+            return ProviderModelInfo(
+                id: id,
+                name: display?.isEmpty == false ? display : nil,
+                contextLength: ctx,
+                vision: vision,
+                workflows: nil,
+                videoInputs: nil,
+                chat: nil
+            )
+        }
+
+        if !hasExplicitSignal {
+            let inferred = ModelCapabilityClassifier.inferFromID(id)
+            workflows.append(contentsOf: inferred.workflows)
+            videoInputs.append(contentsOf: inferred.videoInputs)
+            explicitChat = inferred.chat
+        }
+
+        if workflows.contains(.imageGeneration) && ModelCapabilityClassifier.looksLikeImageEdit(modelID: id) {
+            workflows.append(.imageEditing)
+        }
+
+        if vision == nil && explicitChat == true && ModelCapabilityClassifier.looksLikeVision(modelID: id) {
+            vision = true
+        }
+
+        let orderedWF = ModelCapabilityClassifier.orderedWorkflows(workflows)
+        let orderedVI: [VideoInputMode]?
+        if orderedWF.contains(.videoGeneration) {
+            if !videoInputs.isEmpty {
+                orderedVI = ModelCapabilityClassifier.orderedVideoInputs(videoInputs)
+            } else if deferFallback {
+                orderedVI = nil
+            } else {
+                let inferredVI = ModelCapabilityClassifier.inferFromID(id).videoInputs
+                orderedVI = inferredVI.isEmpty ? [.text, .image] : inferredVI
+            }
+        } else {
+            orderedVI = nil
+        }
+
+        var chatFinal = explicitChat ?? orderedWF.isEmpty
+        if preset == "anthropic" && orderedWF.isEmpty {
+            chatFinal = true
+            if vision == nil && ModelCapabilityClassifier.looksLikeVision(modelID: id) {
+                vision = true
+            }
+        }
+
+        return ProviderModelInfo(
+            id: id,
+            name: display?.isEmpty == false ? display : nil,
+            contextLength: ctx,
+            vision: vision,
+            workflows: orderedWF,
+            videoInputs: orderedVI,
+            chat: chatFinal
+        )
+    }
+
+    private static func mergeEntry(_ existing: ProviderModelInfo?, _ incoming: ProviderModelInfo) -> ProviderModelInfo {
+        guard let existing else { return incoming }
+        let name: String? = (existing.name != nil && existing.name != existing.id) ? existing.name : incoming.name
+        let ctx: Int?
+        switch (existing.contextLength, incoming.contextLength) {
+        case let (a?, b?): ctx = max(a, b)
+        case let (a?, nil): ctx = a
+        case let (nil, b?): ctx = b
+        case (nil, nil): ctx = nil
+        }
+        let vision: Bool? = (existing.vision == true || incoming.vision == true) ? true : (existing.vision ?? incoming.vision)
+
+        let workflows: [ModelWorkflow]?
+        if existing.workflows != nil || incoming.workflows != nil {
+            workflows = ModelCapabilityClassifier.orderedWorkflows((existing.workflows ?? []) + (incoming.workflows ?? []))
+        } else {
+            workflows = nil
+        }
+
+        let videoInputs: [VideoInputMode]?
+        if existing.videoInputs != nil || incoming.videoInputs != nil {
+            videoInputs = ModelCapabilityClassifier.orderedVideoInputs((existing.videoInputs ?? []) + (incoming.videoInputs ?? []))
+        } else {
+            videoInputs = nil
+        }
+
+        let chat: Bool?
+        if existing.chat == true || incoming.chat == true {
+            chat = true
+        } else if existing.chat == false || incoming.chat == false {
+            chat = false
+        } else {
+            chat = nil
+        }
+
+        return ProviderModelInfo(
+            id: existing.id,
+            name: name,
+            contextLength: ctx,
+            vision: vision,
+            workflows: workflows,
+            videoInputs: videoInputs,
+            chat: chat
+        )
+    }
+
+    private static func finalizeMerged(_ model: ProviderModelInfo) -> ProviderModelInfo {
+        let inferred = ModelCapabilityClassifier.inferFromID(model.id)
+        var workflows: [ModelWorkflow]
+        let videoInputs: [VideoInputMode]?
+        let chat: Bool
+
+        if model.workflows == nil && model.chat == nil {
+            workflows = inferred.workflows
+            videoInputs = inferred.videoInputs.isEmpty ? nil : inferred.videoInputs
+            chat = inferred.chat
+        } else {
+            workflows = ModelCapabilityClassifier.orderedWorkflows(model.workflows ?? [])
+            if workflows.contains(.imageGeneration)
+                && ModelCapabilityClassifier.looksLikeImageEdit(modelID: model.id)
+                && !workflows.contains(.imageEditing) {
+                workflows = ModelCapabilityClassifier.orderedWorkflows(workflows + [.imageEditing])
+            }
+            if workflows.contains(.videoGeneration) {
+                if let vi = model.videoInputs, !vi.isEmpty {
+                    videoInputs = ModelCapabilityClassifier.orderedVideoInputs(vi)
+                } else {
+                    videoInputs = inferred.videoInputs.isEmpty ? [.text, .image] : inferred.videoInputs
+                }
+            } else {
+                videoInputs = nil
+            }
+            chat = model.chat ?? (workflows.isEmpty && inferred.chat)
+        }
+
+        var vision = model.vision
+        if vision == nil && chat && ModelCapabilityClassifier.looksLikeVision(modelID: model.id) {
+            vision = true
+        }
+
+        return ProviderModelInfo(
+            id: model.id,
+            name: model.name,
+            contextLength: model.contextLength,
+            vision: vision,
+            workflows: workflows,
+            videoInputs: videoInputs,
+            chat: chat
+        )
+    }
+
+    public static func mergeDiscoveredModels(_ batches: [[ProviderModelInfo]]) -> [ProviderModelInfo] {
+        var merged: [String: ProviderModelInfo] = [:]
+        for batch in batches {
+            for m in batch where !m.id.isEmpty {
+                merged[m.id] = mergeEntry(merged[m.id], m)
+            }
+        }
+        return merged.values
+            .map(finalizeMerged)
+            .sorted { $0.id.localizedCaseInsensitiveCompare($1.id) == .orderedAscending }
     }
 }
 

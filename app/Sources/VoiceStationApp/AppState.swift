@@ -269,6 +269,14 @@ final class AppState: ObservableObject {
             }
         }
     }
+    /// Selected specialist models per workflow (Image, Image edit, Video, Voice/TTS, Embedding, Rerank).
+    @Published var specialistSlots: SpecialistModelSelection {
+        didSet {
+            if let data = try? JSONEncoder().encode(specialistSlots) {
+                defaults.set(data, forKey: "specialistModelSlots")
+            }
+        }
+    }
     /// Local LLM discovery folders, download folder, context window, idle TTL, polite mode and OOM recovery.
     @Published var localSettings: LocalRuntimeSettings {
         didSet {
@@ -328,22 +336,51 @@ final class AppState: ObservableObject {
 
     var replyEngine: SpeechSettings.Engine { usesLocalLive ? .system : voiceEngine }
 
+    var activeSpeechSpecialist: (connection: ProviderConnection, modelID: String)? {
+        guard !usesLocalLive, replyEngine == .openai,
+              let choice = specialistSlots[.speech],
+              let conn = connections.first(where: { $0.id == choice.connectionID && $0.enabled }),
+              conn.supportsSpeechExecution else { return nil }
+        return (conn, choice.modelID)
+    }
+
+    func cloudSpeechAPIKey() -> String? {
+        if let spec = activeSpeechSpecialist {
+            return spec.connection.keyless ? "keyless" : KeychainStore.read(account: spec.connection.keychainAccount)
+        }
+        return KeychainStore.read(account: "OPENAI_API_KEY")
+    }
+
     var speechSettings: SpeechSettings {
-        SpeechSettings(enabled: voiceOn, engine: replyEngine,
-                       voice: voiceName.isEmpty || (usesLocalLive && voiceEngine != .system) ? nil : voiceName,
-                       rate: voiceRate)
+        if let spec = activeSpeechSpecialist {
+            let base = spec.connection.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+            let endpoint = ProviderValidation.validateBaseURL(base) == nil ? URL(string: "\(base)/audio/speech") : nil
+            return SpeechSettings(
+                enabled: voiceOn,
+                engine: replyEngine,
+                voice: voiceName.isEmpty ? nil : voiceName,
+                rate: voiceRate,
+                cloudEndpoint: endpoint,
+                cloudModel: spec.modelID,
+                isSiliconFlow: spec.connection.isSiliconFlow
+            )
+        }
+        return SpeechSettings(enabled: voiceOn, engine: replyEngine,
+                              voice: voiceName.isEmpty || (usesLocalLive && voiceEngine != .system) ? nil : voiceName,
+                              rate: voiceRate)
     }
 
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
         if !liveVoice { talkOverReplies(false) }
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        session?.setSpeech(speechSettings, key: { self.cloudSpeechAPIKey() })
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
     /// the picked voice. No microphone, no brain. The cloud voice sends only
-    /// this line to OpenAI, and only with its key saved; otherwise it plays on this Mac.
+    /// this line to OpenAI (or the selected connected TTS provider), and only with its key saved; otherwise it plays on this Mac.
     static let testReplyText = "Hi, I'm Voice Station. Hold the talk keys and tell me what to do."
     var testVoice: SpeechEngine?
 
@@ -351,7 +388,7 @@ final class AppState: ObservableObject {
         testVoice?.stop()
         var s = speechSettings
         s.enabled = true
-        testVoice = Speech.make(s, openAIKey: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        testVoice = Speech.make(s, openAIKey: { self.cloudSpeechAPIKey() })
         testVoice?.speak(text)
     }
 
@@ -656,6 +693,8 @@ final class AppState: ObservableObject {
             .flatMap { try? JSONDecoder().decode([ProviderConnection].self, from: $0) } ?? []
         activePlanner = d.data(forKey: "activePlanner")
             .flatMap { try? JSONDecoder().decode(ActivePlannerSelection.self, from: $0) } ?? .builtin
+        specialistSlots = d.data(forKey: "specialistModelSlots")
+            .flatMap { try? JSONDecoder().decode(SpecialistModelSelection.self, from: $0) } ?? SpecialistModelSelection()
         localSettings = d.data(forKey: "localRuntimeSettings")
             .flatMap { try? JSONDecoder().decode(LocalRuntimeSettings.self, from: $0) } ?? LocalRuntimeSettings()
         modelsDevEnabled = d.object(forKey: "modelsDevEnabled") as? Bool ?? true

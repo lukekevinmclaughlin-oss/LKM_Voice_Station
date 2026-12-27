@@ -89,9 +89,13 @@ private func makeSparseFile(at url: URL, sizeBytes: UInt64) throws {
     ]}
     """
     let parsedGemini = ProviderClient.parseModelsResponse(data: Data(geminiJSON.utf8), kind: .gemini)
-    #expect(parsedGemini.count == 1)
-    #expect(parsedGemini[0].id == "gemini-2.5-flash")
-    #expect(parsedGemini[0].contextLength == 1048576)
+    #expect(parsedGemini.count == 2)
+    let flash = parsedGemini.first { $0.id == "gemini-2.5-flash" }
+    #expect(flash?.contextLength == 1048576)
+    #expect(flash?.supportsChat == true)
+    let embed = parsedGemini.first { $0.id == "embedding-001" }
+    #expect(embed?.effectiveWorkflows == [.embedding])
+    #expect(embed?.supportsChat == false)
 }
 
 @Test func huggingFaceNormalizesRepoInput() {

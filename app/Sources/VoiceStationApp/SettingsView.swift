@@ -49,7 +49,7 @@ struct SettingsView: View {
             switch self {
             case .general: return "general custom instructions focus responsiveness appearance theme dark manta light accent mode speed buddy overlay drawing cursor startup login updates onboarding"
             case .voice: return "local live voice mic microphone speech stt whisper parakeet language speak replies tts rate"
-            case .cloud: return "cloud accounts models brain url provider api key keychain openai anthropic gemini openrouter deepseek groq mistral xai together ollama lmstudio vllm custom headers chatgpt codex models.dev"
+            case .cloud: return "cloud accounts models brain url provider api key keychain openai anthropic gemini openrouter siliconflow deepseek groq mistral xai together kie ollama lmstudio vllm custom headers chatgpt codex models.dev image video tts speech voice embedding rerank"
             case .localModels: return "models folders local llm gguf mlx llama.cpp llama-server folder load scan hugging face download token context ttl polite oom memory fit ai station alpha lm studio"
             case .safety: return "safety confirm risky countdown drive mode stop esc pointer tolerance"
             case .privacy: return "privacy screen private app share capture memory notes permissions accessibility recording microphone"
@@ -686,6 +686,31 @@ struct SettingsView: View {
                         Text("Fast").font(T.caption).foregroundStyle(P.ink3)
                     }
                     .disabled(!state.voiceOn)
+                }
+                let connectedSpeechChoices = state.availableSpecialistChoices(for: .speech)
+                if !connectedSpeechChoices.isEmpty {
+                    let chosenSpeech = state.specialistSlots[.speech]
+                    let activeSpeech = chosenSpeech.flatMap { sel in
+                        connectedSpeechChoices.first { $0.connection.id == sel.connectionID && $0.model.id == sel.modelID }
+                    }
+                    StationFieldRow(
+                        label: "Connected TTS model",
+                        help: activeSpeech.map { "\($0.connection.name) · \($0.model.displayName)" }
+                            ?? "\(connectedSpeechChoices.count) dynamically discovered cloud speech model\(connectedSpeechChoices.count == 1 ? "" : "s") available."
+                    ) {
+                        HStack(spacing: 6) {
+                            Menu(activeSpeech?.model.displayName ?? "Auto") {
+                                Button("Auto") { state.clearSpecialistSlot(.speech) }
+                                Divider()
+                                ForEach(Array(connectedSpeechChoices.enumerated()), id: \.offset) { _, choice in
+                                    Button("\(choice.model.displayName) · \(choice.connection.name)") {
+                                        state.selectSpecialistSlot(.speech, connectionID: choice.connection.id, modelID: choice.model.id)
+                                    }
+                                }
+                            }
+                            .fixedSize()
+                        }
+                    }
                 }
                 StationFieldRow(label: "Test voice", help: "Speaks one sample line in the chosen voice.", divider: false) {
                     Button("Play a test reply") { state.playTestReply() }
