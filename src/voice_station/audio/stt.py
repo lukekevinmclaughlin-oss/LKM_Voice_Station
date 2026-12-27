@@ -79,7 +79,13 @@ def language_name(code: str | None) -> str:
     return LANGUAGES.get(base, base)
 
 
-VENDOR_LABELS = {"openai": "OpenAI", "groq": "Groq", "deepseek": "DeepSeek", "gemini": "Gemini"}
+VENDOR_LABELS = {
+    "openai": "OpenAI",
+    "groq": "Groq",
+    "deepseek": "DeepSeek",
+    "gemini": "Gemini",
+    "siliconflow": "SiliconFlow",
+}
 
 
 class MissingSTTKey(RuntimeError):
@@ -425,7 +431,7 @@ def make_stt(spec: str, config: Config) -> STT:
         return OffSTT()
     if vendor == LOCAL_VENDOR:
         return LocalWhisper(model, config.base_url_unchecked(LOCAL_VENDOR), language)
-    if vendor in {"openai", "groq", "openai-compatible"}:
+    if vendor in {"openai", "groq", "siliconflow", "siliconflow-cn", "openai-compatible"}:
         return OpenAITranscription(model, config.api_key(vendor), config.base_url(vendor), vendor, language)
     if vendor == "deepseek":
         return DeepSeekTranscription(config.api_key("deepseek"), config.base_url("deepseek"))

@@ -269,6 +269,14 @@ final class AppState: ObservableObject {
             }
         }
     }
+    /// Selected specialist models per workflow (Image, Image edit, Video, Voice/TTS, Embedding, Rerank).
+    @Published var specialistSlots: SpecialistModelSelection {
+        didSet {
+            if let data = try? JSONEncoder().encode(specialistSlots) {
+                defaults.set(data, forKey: "specialistModelSlots")
+            }
+        }
+    }
     /// Local LLM discovery folders, download folder, context window, idle TTL, polite mode and OOM recovery.
     @Published var localSettings: LocalRuntimeSettings {
         didSet {
@@ -328,22 +336,53 @@ final class AppState: ObservableObject {
 
     var replyEngine: SpeechSettings.Engine { usesLocalLive ? .system : voiceEngine }
 
+    var activeSpeechSpecialist: (connection: ProviderConnection, modelID: String, endpoint: URL)? {
+        guard !usesLocalLive, replyEngine == .openai,
+              let choice = specialistSlots[.speech],
+              let conn = connections.first(where: { $0.id == choice.connectionID && $0.enabled }),
+              conn.supportsSpeechExecution,
+              conn.isModelEnabled(choice.modelID) else { return nil }
+        let base = conn.baseUrl.trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard ProviderValidation.validateBaseURL(base) == nil,
+              let endpoint = URL(string: "\(base)/audio/speech") else { return nil }
+        return (conn, choice.modelID, endpoint)
+    }
+
+    func cloudSpeechAPIKey() -> String? {
+        if let spec = activeSpeechSpecialist {
+            return spec.connection.keyless ? "keyless" : KeychainStore.read(account: spec.connection.keychainAccount)
+        }
+        return KeychainStore.read(account: "OPENAI_API_KEY")
+    }
+
     var speechSettings: SpeechSettings {
-        SpeechSettings(enabled: voiceOn, engine: replyEngine,
-                       voice: voiceName.isEmpty || (usesLocalLive && voiceEngine != .system) ? nil : voiceName,
-                       rate: voiceRate)
+        if let spec = activeSpeechSpecialist {
+            return SpeechSettings(
+                enabled: voiceOn,
+                engine: replyEngine,
+                voice: voiceName.isEmpty ? nil : voiceName,
+                rate: voiceRate,
+                cloudEndpoint: spec.endpoint,
+                cloudModel: spec.modelID,
+                isSiliconFlow: spec.connection.isSiliconFlow
+            )
+        }
+        return SpeechSettings(enabled: voiceOn, engine: replyEngine,
+                              voice: voiceName.isEmpty || (usesLocalLive && voiceEngine != .system) ? nil : voiceName,
+                              rate: voiceRate)
     }
 
     /// The running session keeps its engine; swap it for the new settings.
     func speechChanged() {
         if !liveVoice { talkOverReplies(false) }
         session?.speakLive = liveVoice
-        session?.setSpeech(speechSettings, key: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        session?.setSpeech(speechSettings, key: { [weak self] in self?.cloudSpeechAPIKey() })
     }
 
     /// "Play a test reply" (onboarding and Settings > Voice): one fixed line in
     /// the picked voice. No microphone, no brain. The cloud voice sends only
-    /// this line to OpenAI, and only with its key saved; otherwise it plays on this Mac.
+    /// this line to OpenAI (or the selected connected TTS provider), and only with its key saved; otherwise it plays on this Mac.
     static let testReplyText = "Hi, I'm Voice Station. Hold the talk keys and tell me what to do."
     var testVoice: SpeechEngine?
 
@@ -351,7 +390,7 @@ final class AppState: ObservableObject {
         testVoice?.stop()
         var s = speechSettings
         s.enabled = true
-        testVoice = Speech.make(s, openAIKey: { KeychainStore.read(account: "OPENAI_API_KEY") })
+        testVoice = Speech.make(s, openAIKey: { self.cloudSpeechAPIKey() })
         testVoice?.speak(text)
     }
 
@@ -656,6 +695,8 @@ final class AppState: ObservableObject {
             .flatMap { try? JSONDecoder().decode([ProviderConnection].self, from: $0) } ?? []
         activePlanner = d.data(forKey: "activePlanner")
             .flatMap { try? JSONDecoder().decode(ActivePlannerSelection.self, from: $0) } ?? .builtin
+        specialistSlots = d.data(forKey: "specialistModelSlots")
+            .flatMap { try? JSONDecoder().decode(SpecialistModelSelection.self, from: $0) } ?? SpecialistModelSelection()
         localSettings = d.data(forKey: "localRuntimeSettings")
             .flatMap { try? JSONDecoder().decode(LocalRuntimeSettings.self, from: $0) } ?? LocalRuntimeSettings()
         modelsDevEnabled = d.object(forKey: "modelsDevEnabled") as? Bool ?? true
@@ -806,15 +847,16 @@ final class AppState: ObservableObject {
     /// Live is on), OpenAI when its key is saved (speech-to-text and the
     /// safety check), and whoever the connected brain reported it uses.
     func recipients(includeLive: Bool) -> [String] {
+        var out: [String]
         switch activePlanner {
         case .builtin:
-            return Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive && !usesLocalLive ? LiveProviders.forApp(liveProvider) : nil,
-                                         openAIKey: !usesLocalLive && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
-                                         voiceLocal: voiceStaysLocal, decider: usesLocalLive ? "local" : deciderSpec,
-                                         brainSpecs: brainReportsSpecs,
-                                         baseURL: { self.brainBaseURL(vendor: $0) })
+            out = Disclosure.recipients(provider: provider, model: model, liveProvider: includeLive && !usesLocalLive ? LiveProviders.forApp(liveProvider) : nil,
+                                        openAIKey: !usesLocalLive && KeychainStore.has(account: "OPENAI_API_KEY"), localBaseURL: localBaseURL,
+                                        voiceLocal: voiceStaysLocal, decider: usesLocalLive ? "local" : deciderSpec,
+                                        brainSpecs: brainReportsSpecs,
+                                        baseURL: { self.brainBaseURL(vendor: $0) })
         case .connection(let cid, let mid):
-            var out: [String] = []
+            out = []
             func add(_ name: String?) { if let name, !out.contains(name) { out.append(name) } }
             if let conn = connections.first(where: { $0.id == cid }), let hostName = conn.disclosureRecipient {
                 if let routed = Disclosure.modelCompany(mid), routed != hostName {
@@ -836,15 +878,18 @@ final class AppState: ObservableObject {
                 if usesLocalLive && session?.config.ownerToken != nil && spec == providerSpec { continue }
                 add(Disclosure.recipient(spec: spec, baseURL: { self.brainBaseURL(vendor: $0) }))
             }
-            return out
         case .localModel:
-            var out: [String] = []
+            out = []
             for spec in brainReportsSpecs where !spec.hasPrefix("local-engine:") {
                 if let name = Disclosure.recipient(spec: spec, baseURL: { self.brainBaseURL(vendor: $0) }),
                    !out.contains(name) { out.append(name) }
             }
-            return out
         }
+        if voiceOn, let speechRecipient = activeSpeechSpecialist?.connection.disclosureRecipient,
+           !out.contains(speechRecipient) {
+            out.append(speechRecipient)
+        }
+        return out
     }
 
     /// Where the Local (Ollama) model runs, as the brain will read it.
@@ -1268,7 +1313,7 @@ final class AppState: ObservableObject {
         cfg.micDeviceID = chosenMicrophone
         cfg.speech = speechSettings
         // Read only when the cloud voice is picked; it stays in this process.
-        cfg.speechKey = { KeychainStore.read(account: "OPENAI_API_KEY") }
+        cfg.speechKey = { [weak self] in self?.cloudSpeechAPIKey() }
         // Push to talk's last path: Apple's speech, on this Mac only.
         cfg.onDeviceSpeech = AppleOnDeviceSpeech()
         cfg.speechLocale = SpeechFallback.locale(voiceLanguage: voiceLanguage)

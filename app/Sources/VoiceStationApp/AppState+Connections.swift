@@ -109,6 +109,7 @@ extension AppState {
             AppState.keyPresence.clear()
         }
         connections.removeAll { $0.id == id }
+        specialistSlots.removeConnection(id: id)
         if case .connection(let cid, _) = activePlanner, cid == id {
             activePlanner = .builtin
             brainSettingsChanged()
@@ -127,7 +128,7 @@ extension AppState {
                   self.connections[idx].effectiveKind == conn.effectiveKind else { return }
             switch result {
             case .success(var models):
-                // Enrich context/vision metadata from models.dev cache if enabled
+                // Enrich context/vision metadata from models.dev cache if enabled (preserving dynamic workflows).
                 if self.modelsDevEnabled, let meta = self.modelsDevMeta {
                     for i in models.indices {
                         if let entry = meta.models[models[i].id] {
@@ -137,12 +138,49 @@ extension AppState {
                         }
                     }
                 }
-                self.connections[idx].models = models
+                self.connections[idx].applyRefreshedModels(models)
                 self.connections[idx].lastError = nil
             case .failure(let err):
                 self.connections[idx].lastError = err.localizedDescription
             }
         }
+    }
+
+    func setConnectionModelEnabled(connectionID: String, modelID: String, enabled: Bool) {
+        guard let idx = connections.firstIndex(where: { $0.id == connectionID }) else { return }
+        connections[idx].setModelEnabled(modelID, enabled: enabled)
+    }
+
+    func enableAllConnectionModels(id: String) {
+        guard let idx = connections.firstIndex(where: { $0.id == id }) else { return }
+        connections[idx].enableAllAvailableModels()
+    }
+
+    func selectSpecialistSlot(_ slot: SpecialistSlotKind, connectionID: String, modelID: String) {
+        let trimmed = modelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let idx = connections.firstIndex(where: { $0.id == connectionID }) else { return }
+        if slot == .speech && !connections[idx].supportsSpeechExecution { return }
+        if !connections[idx].isModelEnabled(trimmed) {
+            connections[idx].setModelEnabled(trimmed, enabled: true)
+        }
+        specialistSlots[slot] = SpecialistSlotChoice(connectionID: connectionID, modelID: trimmed)
+        if slot == .speech { speechChanged() }
+    }
+
+    func clearSpecialistSlot(_ slot: SpecialistSlotKind) {
+        specialistSlots[slot] = nil
+        if slot == .speech { speechChanged() }
+    }
+
+    func availableSpecialistChoices(for slot: SpecialistSlotKind) -> [(connection: ProviderConnection, model: ProviderModelInfo)] {
+        var out: [(connection: ProviderConnection, model: ProviderModelInfo)] = []
+        for conn in connections where conn.enabled {
+            for m in conn.enabledModels(for: slot) {
+                out.append((connection: conn, model: m))
+            }
+        }
+        return out
     }
 
     func selectConnectionModel(connectionID: String, modelID: String) {

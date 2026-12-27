@@ -154,9 +154,14 @@ struct OnboardingModelSources: View {
                 TextField("Model ID", text: $modelID).textFieldStyle(.roundedBorder)
                     .accessibilityLabel("API model ID")
                     .accessibilityHint("Enter the model ID used by this server or choose one from Models")
-                if !connection.allModels.isEmpty {
+                let chatChoices = connection.enabledChatModels
+                let menuChoices = chatChoices.isEmpty ? connection.enabledModels : chatChoices
+                if !menuChoices.isEmpty {
                     Menu("Models") {
-                        ForEach(connection.allModels) { m in Button(m.id) { modelID = m.id } }
+                        ForEach(menuChoices) { m in
+                            let suffix = m.capabilityBadges.isEmpty ? "" : " [\(m.capabilityBadges.joined(separator: ", "))]"
+                            Button("\(m.displayName)\(suffix)") { modelID = m.id }
+                        }
                     }.fixedSize()
                 }
                 Button(active ? "In use" : "Use model") {

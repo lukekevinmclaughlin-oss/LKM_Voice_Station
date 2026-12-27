@@ -79,3 +79,32 @@ import VoiceStationCore
     current.events.localSpeechReady()
     #expect(!state.localSpeechReady)
 }
+
+@MainActor @Test func connectedCloudSpeechSpecialistValidatesEndpointEnabledModelAndDisclosure() throws {
+    let state = onboardingState()
+    var sf = ProviderConnection.from(preset: try #require(ProviderPreset.named("siliconflow")))
+    sf.models = [ProviderModelInfo(id: "FunAudioLLM/CosyVoice2-0.5B", workflows: [.speech], chat: false)]
+    sf.setModelEnabled("FunAudioLLM/CosyVoice2-0.5B", enabled: false)
+    state.connections = [sf]
+    state.voiceEngine = .openai
+    state.voiceOn = true
+
+    // Selecting the specialist slot automatically enables the model on its connection
+    state.selectSpecialistSlot(.speech, connectionID: sf.id, modelID: "FunAudioLLM/CosyVoice2-0.5B")
+    #expect(state.connections[0].isModelEnabled("FunAudioLLM/CosyVoice2-0.5B"))
+    #expect(state.speechSettings.cloudEndpoint?.absoluteString == "https://api.siliconflow.com/v1/audio/speech")
+    #expect(state.speechSettings.cloudModel == "FunAudioLLM/CosyVoice2-0.5B")
+    #expect(state.speechSettings.isSiliconFlow)
+    #expect(state.recipients(includeLive: false).contains("SiliconFlow"))
+
+    // Unchecking the model disables activeSpeechSpecialist cleanly
+    state.setConnectionModelEnabled(connectionID: sf.id, modelID: "FunAudioLLM/CosyVoice2-0.5B", enabled: false)
+    #expect(state.activeSpeechSpecialist == nil)
+    #expect(state.speechSettings.cloudEndpoint == nil)
+
+    // Malformed / remote cleartext baseUrl never leaks specialist key to api.openai.com
+    state.setConnectionModelEnabled(connectionID: sf.id, modelID: "FunAudioLLM/CosyVoice2-0.5B", enabled: true)
+    state.connections[0].baseUrl = "http://api.siliconflow.com/v1"
+    #expect(state.activeSpeechSpecialist == nil)
+    #expect(state.speechSettings.cloudEndpoint == nil)
+}
